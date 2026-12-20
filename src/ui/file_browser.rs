@@ -1,7 +1,9 @@
 //! A small embedded file browser, the "Files" tab of the sidebar: shortcuts
 //! to the folders the user keeps their documents in ("Places"), and below
-//! them the current folder - pick a `.pdf`/`.inkpdf` file and it opens
-//! straight into a tab, no dialog.
+//! them the current folder - a clickable path ("Home > Uni > Analysis")
+//! that says where you are, then its folders and its documents in two
+//! groups. Pick a `.pdf`/`.inkpdf` file and it opens straight into a tab,
+//! no dialog.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -12,7 +14,7 @@ use gtk::prelude::*;
 
 use crate::engine::document::FILE_EXTENSION;
 use crate::ui::canvas::Relative;
-use crate::ui::widgets::{ROW_GAP, hint, icon_button, list_row, section, tab_column};
+use crate::ui::widgets::{ROW_GAP, caption, hint, icon_button, list_row, section, tab_column};
 use crate::ui::window::{MenuItem, WindowUi, add_secondary_click, show_menu};
 
 pub struct FileBrowser {
@@ -28,8 +30,13 @@ struct Browser {
     places: gtk::Box,
     /// The current folder's rows.
     entries: gtk::Box,
-    path_label: gtk::Label,
-    up: gtk::Button,
+    /// The path to the current folder, one button per folder on the way.
+    crumbs: gtk::Box,
+    crumbs_scroller: gtk::ScrolledWindow,
+    /// Back to the folder shown before this one.
+    back: gtk::Button,
+    /// The folders shown before the current one, most recent last.
+    history: RefCell<Vec<PathBuf>>,
     /// Pins the current folder to Places, or unpins it.
     pin: gtk::Button,
 }
@@ -40,20 +47,28 @@ impl FileBrowser {
         let places_section = section("Places");
         places_section.append(&places);
 
-        let path_label = gtk::Label::builder().xalign(0.0).hexpand(true).build();
-        path_label.add_css_class("rl-title");
-        path_label.set_ellipsize(gtk::pango::EllipsizeMode::Start);
-
-        let up = icon_button("go-up-symbolic", "Up one folder");
-        up.add_css_class("rl-small");
-        up.set_valign(gtk::Align::Center);
+        // The location bar: back, the path, and the pin.
+        let back = icon_button("go-previous-symbolic", "Back");
+        back.add_css_class("rl-small");
+        back.set_valign(gtk::Align::Center);
+        let crumbs = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        // External = scrollable without a visible bar: a deep path scrolls
+        // (kept at its end, the current folder) instead of widening the
+        // sidebar.
+        let crumbs_scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::External)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .hexpand(true)
+            .child(&crumbs)
+            .build();
         let pin = icon_button("non-starred-symbolic", "Add this folder to Places");
         pin.add_css_class("rl-small");
         pin.set_valign(gtk::Align::Center);
 
-        let header = gtk::Box::new(gtk::Orientation::Horizontal, ROW_GAP);
-        header.append(&up);
-        header.append(&path_label);
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        header.add_css_class("rl-location");
+        header.append(&back);
+        header.append(&crumbs_scroller);
         header.append(&pin);
 
         let entries = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -63,7 +78,7 @@ impl FileBrowser {
             .child(&entries)
             .build();
 
-        let folder_section = section("Folder");
+        let folder_section = section("Location");
         folder_section.set_vexpand(true);
         folder_section.append(&header);
         folder_section.append(&scroller);
@@ -77,18 +92,22 @@ impl FileBrowser {
             dir: RefCell::new(glib::home_dir()),
             places,
             entries,
-            path_label,
-            up,
+            crumbs,
+            crumbs_scroller,
+            back,
+            history: RefCell::new(Vec::new()),
             pin,
         });
         {
             let this = browser.clone();
-            browser.up.connect_clicked(move |_| {
-                let parent = this.dir.borrow().parent().map(Path::to_path_buf);
-                if let Some(parent) = parent {
-                    this.go(parent);
-                }
-            });
+            browser.back.connect_clicked(move |_| this.go_back());
+        }
+        {
+            // The mouse's back button goes back too.
+            let this = browser.clone();
+            let click = gtk::GestureClick::builder().button(8).build();
+            click.connect_pressed(move |_, _, _, _| this.go_back());
+            widget.add_controller(click);
         }
         {
             let this = browser.clone();
@@ -105,10 +124,21 @@ impl FileBrowser {
 }
 
 impl Browser {
-    /// Makes `dir` the folder on show.
+    /// Makes `dir` the folder on show; Back returns to the one before.
     fn go(self: &Rc<Self>, dir: PathBuf) {
-        *self.dir.borrow_mut() = dir;
+        let previous = self.dir.replace(dir.clone());
+        if previous != dir {
+            self.history.borrow_mut().push(previous);
+        }
         self.show();
+    }
+
+    fn go_back(self: &Rc<Self>) {
+        let previous = self.history.borrow_mut().pop();
+        if let Some(previous) = previous {
+            *self.dir.borrow_mut() = previous;
+            self.show();
+        }
     }
 
     fn set_pinned(self: &Rc<Self>, folder: &Path, pinned: bool) {
@@ -122,19 +152,50 @@ impl Browser {
         let pinned = self.ui.places();
         let standard = standard_places();
 
-        // --- Places: the standard folders, then the pinned ones.
+        // --- Places: the standard folders, then the pinned ones. The one
+        // you are in (or deepest inside of) is marked.
         clear(&self.places);
+        let extra: Vec<&PathBuf> = pinned.iter().filter(|p| standard.iter().all(|(_, _, s)| s != *p)).collect();
+        let all_places = standard.iter().map(|(_, _, p)| p).chain(extra.iter().copied());
+        let here = enclosing_place(all_places, &dir);
         for (icon, name, path) in &standard {
-            self.places.append(&self.place_row(icon, name, path, &dir, false));
+            self.places.append(&self.place_row(icon, name, path, here.as_ref(), false));
         }
-        for path in pinned.iter().filter(|p| standard.iter().all(|(_, _, s)| s != *p)) {
-            self.places.append(&self.place_row("folder-symbolic", &folder_name(path), path, &dir, true));
+        for path in extra {
+            self.places.append(&self.place_row("folder-symbolic", &folder_name(path), path, here.as_ref(), true));
         }
 
-        // --- the folder itself
-        self.path_label.set_text(&folder_name(&dir));
-        self.path_label.set_tooltip_text(Some(&dir.display().to_string()));
-        self.up.set_sensitive(dir.parent().is_some());
+        // --- where you are: the path, one button per folder
+        clear(&self.crumbs);
+        let trail = crumbs(&dir, &glib::home_dir());
+        let last = trail.len().saturating_sub(1);
+        for (i, (name, path)) in trail.into_iter().enumerate() {
+            if i > 0 {
+                let sep = gtk::Image::from_icon_name("go-next-symbolic");
+                sep.add_css_class("rl-crumb-sep");
+                self.crumbs.append(&sep);
+            }
+            let crumb = gtk::Button::builder().label(&name).focus_on_click(false).build();
+            crumb.add_css_class("rl-btn");
+            crumb.add_css_class("rl-crumb");
+            crumb.set_tooltip_text(Some(&path.display().to_string()));
+            if i == last {
+                crumb.add_css_class("current");
+            } else {
+                let this = self.clone();
+                crumb.connect_clicked(move |_| this.go(path.clone()));
+            }
+            self.crumbs.append(&crumb);
+        }
+        {
+            // Keep the end of a long path - the current folder - in view.
+            let scroller = self.crumbs_scroller.clone();
+            glib::idle_add_local_once(move || {
+                let adj = scroller.hadjustment();
+                adj.set_value(adj.upper() - adj.page_size());
+            });
+        }
+        self.back.set_sensitive(!self.history.borrow().is_empty());
         let is_standard = standard.iter().any(|(_, _, s)| *s == dir);
         let is_pinned = pinned.contains(&dir);
         self.pin.set_visible(!is_standard);
@@ -143,17 +204,26 @@ impl Browser {
         self.pin.set_tooltip_text(Some(tip));
         self.pin.update_property(&[gtk::accessible::Property::Label(tip)]);
 
+        // --- what is in it: folders, then documents, each under a heading
         clear(&self.entries);
         let found = list_dir_entries(&dir);
         if found.is_empty() {
-            let empty = hint("No folders or PDF documents here.");
+            let empty = hint("This folder has no folders or PDF documents.");
             empty.set_margin_top(ROW_GAP);
             self.entries.append(&empty);
         }
-        for (path, is_dir) in found {
+        let folders = found.iter().filter(|(_, is_dir)| *is_dir).count();
+        let documents = found.len() - folders;
+        for (i, (path, is_dir)) in found.into_iter().enumerate() {
+            if i == 0 || i == folders {
+                let (title, count) = if is_dir { ("Folders", folders) } else { ("Documents", documents) };
+                let heading = caption(&format!("{title} \u{b7} {count}"));
+                heading.add_css_class("rl-list-heading");
+                self.entries.append(&heading);
+            }
             let name = folder_name(&path);
-            let row = list_row(if is_dir { "folder-symbolic" } else { "x-office-document-symbolic" }, &name);
-            row.set_tooltip_text(Some(&name));
+            let row = if is_dir { folder_row(&path, &name) } else { document_row(&path, &name) };
+            row.set_tooltip_text(Some(&path.display().to_string()));
             {
                 let this = self.clone();
                 let path = path.clone();
@@ -180,10 +250,10 @@ impl Browser {
 
     /// One row of Places. `removable`: a folder the user pinned (the
     /// standard ones stay), so right-clicking offers to take it out again.
-    fn place_row(self: &Rc<Self>, icon: &str, name: &str, path: &Path, current: &Path, removable: bool) -> gtk::Button {
+    fn place_row(self: &Rc<Self>, icon: &str, name: &str, path: &Path, here: Option<&PathBuf>, removable: bool) -> gtk::Button {
         let row = list_row(icon, name);
         row.set_tooltip_text(Some(&path.display().to_string()));
-        if path == current {
+        if here.is_some_and(|here| here == path) {
             row.add_css_class("on");
         }
         {
@@ -237,6 +307,98 @@ impl Browser {
         }
         items
     }
+}
+
+/// A folder in the list: its name, how much is in it, and an arrow that
+/// says a click goes into it.
+fn folder_row(path: &Path, name: &str) -> gtk::Button {
+    let count = list_dir_entries(path).len();
+    let meta = match count {
+        0 => "Empty".to_string(),
+        1 => "1 item".to_string(),
+        n => format!("{n} items"),
+    };
+    entry_row("folder-symbolic", "rl-folder", name, &[meta], true)
+}
+
+/// A document in the list: its name, its type and when it last changed.
+fn document_row(path: &Path, name: &str) -> gtk::Button {
+    let is_inkpdf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case(FILE_EXTENSION));
+    let (icon, kind) = if is_inkpdf { ("document-edit-symbolic", "INKPDF") } else { ("x-office-document-symbolic", "PDF") };
+    let mut meta = vec![kind.to_string()];
+    if let Some(changed) = modified_label(path) {
+        meta.push(changed);
+    }
+    entry_row(icon, "rl-document", name, &meta, false)
+}
+
+/// One row of the folder list. `meta`: muted details on the right - the
+/// first of a document's is its type, shown as a small badge.
+fn entry_row(icon: &str, class: &str, name: &str, meta: &[String], opens_folder: bool) -> gtk::Button {
+    let image = gtk::Image::from_icon_name(icon);
+    image.add_css_class("rl-entry-icon");
+    let label = gtk::Label::new(Some(name));
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    label.add_css_class("rl-entry-name");
+    let face = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    face.append(&image);
+    face.append(&label);
+    for (i, text) in meta.iter().enumerate() {
+        let detail = gtk::Label::new(Some(text));
+        detail.add_css_class(if i == 0 && !opens_folder { "rl-badge" } else { "rl-meta" });
+        detail.set_valign(gtk::Align::Center);
+        face.append(&detail);
+    }
+    if opens_folder {
+        let arrow = gtk::Image::from_icon_name("go-next-symbolic");
+        arrow.add_css_class("rl-entry-arrow");
+        face.append(&arrow);
+    }
+    let button = gtk::Button::builder().child(&face).focus_on_click(false).build();
+    button.add_css_class("rl-btn");
+    button.add_css_class("rl-row");
+    button.add_css_class(class);
+    button.update_property(&[gtk::accessible::Property::Label(name)]);
+    button
+}
+
+/// When `path` last changed, short: the time if today, else the date.
+fn modified_label(path: &Path) -> Option<String> {
+    let changed = std::fs::metadata(path).ok()?.modified().ok()?;
+    let secs = changed.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let then = glib::DateTime::from_unix_local(secs as i64).ok()?;
+    let now = glib::DateTime::now_local().ok()?;
+    let format = if then.ymd() == now.ymd() {
+        "%H:%M"
+    } else if then.year() == now.year() {
+        "%-d %b"
+    } else {
+        "%-d %b %Y"
+    };
+    then.format(format).ok().map(|s| s.to_string())
+}
+
+/// The path to `dir` as (name, folder) steps: from Home when `dir` is
+/// inside it, else from the file system root.
+fn crumbs(dir: &Path, home: &Path) -> Vec<(String, PathBuf)> {
+    let (mut trail, rest) = match dir.strip_prefix(home) {
+        Ok(rest) => (vec![("Home".to_string(), home.to_path_buf())], rest.to_path_buf()),
+        Err(_) => (vec![("/".to_string(), PathBuf::from("/"))], dir.strip_prefix("/").unwrap_or(dir).to_path_buf()),
+    };
+    let mut at = trail[0].1.clone();
+    for part in rest.components() {
+        at.push(part);
+        trail.push((part.as_os_str().to_string_lossy().into_owned(), at.clone()));
+    }
+    trail
+}
+
+/// The place `dir` is in: the place itself, or the deepest one it is
+/// inside of.
+fn enclosing_place<'a>(places: impl Iterator<Item = &'a PathBuf>, dir: &Path) -> Option<PathBuf> {
+    places.filter(|place| dir.starts_with(place)).max_by_key(|place| place.components().count()).cloned()
 }
 
 fn clear(list: &gtk::Box) {
@@ -296,6 +458,32 @@ fn list_dir_entries(dir: &std::path::Path) -> Vec<(PathBuf, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crumbs_start_at_home_inside_it() {
+        let trail = crumbs(Path::new("/home/me/Uni/Analysis"), Path::new("/home/me"));
+        let names: Vec<&str> = trail.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Home", "Uni", "Analysis"]);
+        assert_eq!(trail[1].1, PathBuf::from("/home/me/Uni"));
+    }
+
+    #[test]
+    fn crumbs_start_at_the_root_outside_home() {
+        let trail = crumbs(Path::new("/mnt/usb"), Path::new("/home/me"));
+        let names: Vec<&str> = trail.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["/", "mnt", "usb"]);
+        assert_eq!(crumbs(Path::new("/"), Path::new("/home/me")).len(), 1);
+    }
+
+    #[test]
+    fn the_deepest_enclosing_place_is_marked() {
+        let places = [PathBuf::from("/home/me"), PathBuf::from("/home/me/Documents")];
+        let here = |dir: &str| enclosing_place(places.iter(), Path::new(dir));
+        assert_eq!(here("/home/me/Documents/Uni"), Some(places[1].clone()));
+        assert_eq!(here("/home/me/Music"), Some(places[0].clone()));
+        assert_eq!(here("/home/me/DocumentsOld"), Some(places[0].clone()));
+        assert_eq!(here("/tmp"), None);
+    }
 
     #[test]
     fn list_dir_entries_shows_dirs_and_pdf_inkpdf_only() {

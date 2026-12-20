@@ -196,6 +196,30 @@ checkbutton.rl-check label { margin-left: 6px; }
 .rl-mono { font-family: monospace; font-size: 12px; }
 .rl-hint { font-size: 12px; color: @rl_mute; }
 .rl-title { font-weight: 600; }
+
+/* The file browser: the location bar (Home > Uni > Analysis) reads as
+   one field; folders and documents differ by icon, weight and details. */
+.rl-location { background-color: @rl_soft; border-radius: 10px; padding: 3px; }
+button.rl-btn.rl-crumb { min-height: 30px; padding: 0 8px; border-radius: 7px; color: @rl_mute; font-weight: 500; }
+button.rl-btn.rl-crumb:hover { background-color: alpha(@rl_ink, 0.07); color: @rl_ink; }
+button.rl-btn.rl-crumb.current,
+button.rl-btn.rl-crumb.current:hover { background: none; color: @rl_ink; font-weight: 600; }
+.rl-crumb-sep { color: @rl_mute; -gtk-icon-size: 12px; opacity: 0.7; }
+.rl-list-heading { margin: 12px 8px 4px 8px; }
+.rl-folder .rl-entry-icon { color: @rl_ink; }
+.rl-folder .rl-entry-name { font-weight: 500; }
+.rl-document .rl-entry-icon { color: @rl_mute; }
+.rl-entry-arrow { color: @rl_mute; -gtk-icon-size: 14px; }
+.rl-meta { font-size: 12px; color: @rl_mute; }
+.rl-badge {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: @rl_mute;
+  border: 1px solid @rl_line;
+  border-radius: 5px;
+  padding: 1px 5px;
+}
 .rl-sep { background-color: @rl_line; min-width: 1px; min-height: 1px; }
 
 entry.rl-entry { min-height: 36px; border-radius: 9px; }
