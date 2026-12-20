@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gtk::cairo;
@@ -480,6 +481,17 @@ impl History {
     /// Steps one entry: pops the target stack (redo if `forward`, else undo) and
     /// pushes `current` onto the opposite one. Returns the snapshot to apply, or
     /// `None` (leaving `current` untouched) when the target stack is empty.
+    /// Whether there is an entry to step to (redo if `forward`, else undo).
+    fn can_step(&self, forward: bool) -> bool {
+        !if forward { &self.redo } else { &self.undo }.is_empty()
+    }
+
+    /// The pages a step (redo if `forward`, else undo) just left: the top
+    /// of the opposite stack.
+    fn peek_opposite(&self, forward: bool) -> Option<&Vec<Page>> {
+        if forward { &self.undo } else { &self.redo }.last()
+    }
+
     fn step(&mut self, current: Vec<Page>, forward: bool) -> Option<Vec<Page>> {
         let (from, to) = if forward {
             (&mut self.redo, &mut self.undo)
@@ -1428,12 +1440,23 @@ impl Canvas {
         let Some(doc) = doc.as_mut() else {
             return false;
         };
-        let Some(prev) = history.step(doc.pages.clone(), forward) else {
+        if !history.can_step(forward) {
+            return false;
+        }
+        let current = std::mem::take(&mut doc.pages);
+        let Some(prev) = history.step(current, forward) else {
             return false;
         };
         doc.pages = prev;
         *selected = None;
-        cache.clear();
+        // Only the pages the step changed need rendering anew.
+        let now = &doc.pages;
+        let then = history.peek_opposite(forward);
+        for index in 0..now.len().max(then.map_or(0, Vec::len)) {
+            if then.and_then(|pages| pages.get(index)) != now.get(index) {
+                cache.remove(&index);
+            }
+        }
         true
     }
 
@@ -4436,7 +4459,12 @@ impl Canvas {
                         self.update_layout();
                     }
                 }
-                self.push_annotation(page, AnnotationKind::Stroke(StrokeAnnotation { points, color, width, pressures }));
+                self.push_annotation(page, AnnotationKind::Stroke(StrokeAnnotation {
+                    points: points.into(),
+                    color,
+                    width,
+                    pressures: pressures.into(),
+                }));
             }
             Draw::Shape { page, shape, start, end, color, width, .. } => {
                 // Ignore accidental zero-size shapes.
@@ -4635,9 +4663,7 @@ fn scale_annotation(kind: &AnnotationKind, anchor: (f64, f64), sx: f64, sy: f64)
         }
         AnnotationKind::Stroke(s) => {
             let mut s = s.clone();
-            for p in &mut s.points {
-                *p = map(p.0, p.1);
-            }
+            s.points = s.points.iter().map(|p| map(p.0, p.1)).collect();
             AnnotationKind::Stroke(s)
         }
         AnnotationKind::Shape(s) => {
@@ -5290,7 +5316,7 @@ fn char_at(text: &PageText, x: f64, y: f64, exact: bool) -> Option<usize> {
 fn highlight_stroke((x, y, w, h): Rect, color: Color) -> StrokeAnnotation {
     let cy = y + h / 2.0;
     let inset = (h / 4.0).min(w / 2.0);
-    StrokeAnnotation { points: vec![(x + inset, cy), (x + w - inset, cy)], color, width: h, pressures: Vec::new() }
+    StrokeAnnotation { points: Arc::from([(x + inset, cy), (x + w - inset, cy)]), color, width: h, pressures: Arc::default() }
 }
 
 /// Where `query` occurs in `text`, ignoring case and treating any run of
@@ -6524,10 +6550,7 @@ fn translate_annotation(kind: &AnnotationKind, dx: f64, dy: f64) -> AnnotationKi
         }
         AnnotationKind::Stroke(s) => {
             let mut s = s.clone();
-            for p in &mut s.points {
-                p.0 += dx;
-                p.1 += dy;
-            }
+            s.points = s.points.iter().map(|p| (p.0 + dx, p.1 + dy)).collect();
             AnnotationKind::Stroke(s)
         }
         AnnotationKind::Shape(s) => {
@@ -7208,16 +7231,16 @@ mod tests {
     fn a_highlight_is_a_straight_stroke_as_tall_as_the_line() {
         let stroke = highlight_stroke((10.0, 100.0, 60.0, 12.0), MARKER_COLOR);
         assert_eq!(stroke.width, 12.0);
-        assert_eq!(stroke.points, vec![(13.0, 106.0), (67.0, 106.0)]);
+        assert_eq!(*stroke.points, [(13.0, 106.0), (67.0, 106.0)]);
     }
 
     #[test]
     fn turning_a_page_four_times_brings_strokes_back() {
         let stroke = AnnotationKind::Stroke(StrokeAnnotation {
-            points: vec![(10.0, 20.0), (100.0, 300.0)],
+            points: Arc::from([(10.0, 20.0), (100.0, 300.0)]),
             color: Color::BLACK,
             width: 2.0,
-            pressures: Vec::new(),
+            pressures: Arc::default(),
         });
         // A4: each turn swaps the page's width and height.
         let (mut kind, mut w, mut h) = (stroke.clone(), 595.0, 842.0);
@@ -7361,10 +7384,10 @@ mod tests {
         page.annotations.push(Annotation {
             id: Uuid::new_v4(),
             kind: AnnotationKind::Stroke(StrokeAnnotation {
-                points: vec![(A4.0 - 10.0, 100.0), (A4.0 + 60.0, 100.0)],
+                points: Arc::from([(A4.0 - 10.0, 100.0), (A4.0 + 60.0, 100.0)]),
                 color: Color::BLACK,
                 width: 2.0,
-                pressures: Vec::new(),
+                pressures: Arc::default(),
             }),
         });
         // (and the line's ink, a point beyond its middle).
@@ -7539,6 +7562,33 @@ mod tests {
     }
 
     #[test]
+    fn undo_snapshots_share_stroke_points_and_step_both_ways() {
+        let mut page = a4_page();
+        let stroke = StrokeAnnotation {
+            points: (0..1000).map(|i| (i as f64, 0.0)).collect(),
+            color: Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+            width: 2.0,
+            pressures: Arc::default(),
+        };
+        page.annotations.push(Annotation { id: Uuid::new_v4(), kind: AnnotationKind::Stroke(stroke) });
+        let snapshot = vec![page.clone()];
+        let points = |pages: &[Page]| match &pages[0].annotations[0].kind {
+            AnnotationKind::Stroke(s) => s.points.clone(),
+            _ => unreachable!(),
+        };
+        assert!(Arc::ptr_eq(&points(&snapshot), &points(std::slice::from_ref(&page))));
+
+        let mut history = History::default();
+        assert!(!history.can_step(false));
+        history.record(snapshot);
+        assert!(history.can_step(false) && !history.can_step(true));
+        let back = history.step(vec![], false).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(history.peek_opposite(false).map(Vec::len), Some(0));
+        assert!(history.can_step(true));
+    }
+
+    #[test]
     fn a_spot_on_a_page_is_found_again_at_another_zoom() {
         let pages = vec![a4_page(), a4_page(), a4_page()];
         // A point a third down page 2, at 100% in an area 900 wide.
@@ -7642,10 +7692,10 @@ mod tests {
         page.annotations.push(Annotation {
             id: Uuid::new_v4(),
             kind: AnnotationKind::Stroke(StrokeAnnotation {
-                points: vec![(10.0, 10.0), (50.0, 10.0)],
+                points: Arc::from([(10.0, 10.0), (50.0, 10.0)]),
                 color: Color::BLACK,
                 width: 2.0,
-                pressures: Vec::new(),
+                pressures: Arc::default(),
             }),
         });
         page.annotations.push(Annotation {
@@ -7892,15 +7942,15 @@ mod tests {
     #[test]
     fn scale_annotation_scales_geometry_about_the_anchor() {
         let stroke = AnnotationKind::Stroke(StrokeAnnotation {
-            points: vec![(10.0, 10.0), (20.0, 30.0)],
+            points: Arc::from([(10.0, 10.0), (20.0, 30.0)]),
             color: Color::BLACK,
             width: 3.0,
-            pressures: Vec::new(),
+            pressures: Arc::default(),
         });
         let AnnotationKind::Stroke(scaled) = scale_annotation(&stroke, (10.0, 10.0), 2.0, 0.5) else {
             panic!("kind changed");
         };
-        assert_eq!(scaled.points, vec![(10.0, 10.0), (30.0, 20.0)]);
+        assert_eq!(*scaled.points, [(10.0, 10.0), (30.0, 20.0)]);
         assert_eq!(scaled.width, 3.0, "line width is not part of the geometry");
 
         let text = AnnotationKind::Text(TextAnnotation { x: 20.0, y: 20.0, size: 12.0, runs: vec![] });
@@ -8490,10 +8540,10 @@ mod tests {
     #[test]
     fn annotation_bounds_covers_all_kinds() {
         let stroke = AnnotationKind::Stroke(StrokeAnnotation {
-            points: vec![(2.0, 5.0), (8.0, 1.0), (4.0, 9.0)],
+            points: Arc::from([(2.0, 5.0), (8.0, 1.0), (4.0, 9.0)]),
             color: Color::BLACK,
             width: 2.0,
-            pressures: Vec::new(),
+            pressures: Arc::default(),
         });
         assert_eq!(annotation_bounds(&stroke), (2.0, 1.0, 6.0, 8.0));
 
@@ -8531,15 +8581,15 @@ mod tests {
     #[test]
     fn translate_annotation_shifts_every_kind() {
         let stroke = AnnotationKind::Stroke(StrokeAnnotation {
-            points: vec![(1.0, 1.0), (2.0, 2.0)],
+            points: Arc::from([(1.0, 1.0), (2.0, 2.0)]),
             color: Color::BLACK,
             width: 2.0,
-            pressures: Vec::new(),
+            pressures: Arc::default(),
         });
         let AnnotationKind::Stroke(s) = translate_annotation(&stroke, 10.0, -1.0) else {
             unreachable!()
         };
-        assert_eq!(s.points, vec![(11.0, 0.0), (12.0, 1.0)]);
+        assert_eq!(*s.points, [(11.0, 0.0), (12.0, 1.0)]);
 
         let shape = AnnotationKind::Shape(ShapeAnnotation {
             shape: ShapeKind::Line,
@@ -8578,10 +8628,10 @@ mod tests {
             width: 1.0,
         });
         let b = AnnotationKind::Stroke(StrokeAnnotation {
-            points: vec![(10.0, 10.0), (20.0, 15.0)],
+            points: Arc::from([(10.0, 10.0), (20.0, 15.0)]),
             color: Color::BLACK,
             width: 1.0,
-            pressures: Vec::new(),
+            pressures: Arc::default(),
         });
         assert_eq!(union_bounds(&[a, b]), (0.0, 0.0, 20.0, 15.0));
         assert_eq!(union_bounds(&[]), (0.0, 0.0, 0.0, 0.0));
@@ -8608,10 +8658,10 @@ mod tests {
     #[test]
     fn eraser_hits_strokes_and_shapes_not_text() {
         let stroke = AnnotationKind::Stroke(StrokeAnnotation {
-            points: vec![(0.0, 0.0), (10.0, 0.0)],
+            points: Arc::from([(0.0, 0.0), (10.0, 0.0)]),
             color: Color::BLACK,
             width: 2.0,
-            pressures: Vec::new(),
+            pressures: Arc::default(),
         });
         assert!(eraser_hits(&stroke, 5.0, 1.0, 1.0), "within radius+halfwidth");
         assert!(!eraser_hits(&stroke, 5.0, 10.0, 1.0), "too far");
@@ -8643,10 +8693,10 @@ mod tests {
         page.annotations.push(Annotation {
             id: Uuid::new_v4(),
             kind: AnnotationKind::Stroke(StrokeAnnotation {
-                points: vec![(10.0, 10.0), (200.0, 200.0)],
+                points: Arc::from([(10.0, 10.0), (200.0, 200.0)]),
                 color: Color::BLACK,
                 width: 4.0,
-                pressures: Vec::new(),
+                pressures: Arc::default(),
             }),
         });
         let mut cache = PageCache::default();
