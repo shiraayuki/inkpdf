@@ -516,6 +516,28 @@ pub struct ContentsEntry {
     pub top: Option<f64>,
 }
 
+/// A picture being cropped. It is taken off its page while this lasts
+/// (drawn by the crop overlay instead) and put back when cropping ends.
+struct CropOp {
+    page: usize,
+    /// Where it sat in the page's annotations.
+    index: usize,
+    annotation: Annotation,
+    /// The whole picture's box on the page, uncropped.
+    full: Rect,
+    /// The box being kept.
+    keep: Rect,
+    /// A drag under way: what it moves (a handle 0-7 clockwise from the
+    /// top left corner, or `CROP_MOVE` for the whole box) and the kept box
+    /// when it began.
+    drag: Option<(usize, Rect)>,
+}
+
+/// `CropOp::drag` moving the whole kept box.
+const CROP_MOVE: usize = 8;
+/// The smallest kept box, in page points.
+const CROP_MIN: f64 = 8.0;
+
 /// Told (current hit, number of hits) when a search changes.
 type SearchListener = Rc<dyn Fn(Option<(usize, usize)>)>;
 
@@ -544,6 +566,7 @@ struct State {
     /// turns), the boxes turned with the page; cleared with the document.
     page_texts: HashMap<(usize, usize, usize), Rc<PageText>>,
     search: Option<Search>,
+    crop: Option<CropOp>,
     /// The tables of contents of the embedded PDFs read so far, by source.
     outlines: HashMap<usize, Rc<Vec<OutlineEntry>>>,
     /// PDF text picked out with the Select tool (or being highlighted), and
@@ -768,6 +791,7 @@ impl Canvas {
             cache: HashMap::new(),
             page_texts: HashMap::new(),
             search: None,
+            crop: None,
             outlines: HashMap::new(),
             pdf_selection: None,
             pdf_selecting: false,
@@ -1018,7 +1042,17 @@ impl Canvas {
     /// `document()`, this neither clones it nor commits an active text edit,
     /// so it is safe to call from a change listener.
     pub fn differs_from(&self, other: Option<&Document>) -> bool {
-        match (self.state.borrow().doc.as_ref(), other) {
+        let st = self.state.borrow();
+        // A picture being cropped is off its page meanwhile: compare with
+        // it back in place.
+        if let (Some(op), Some(doc)) = (st.crop.as_ref(), st.doc.as_ref()) {
+            let mut whole = doc.clone();
+            if let Some(page) = whole.pages.get_mut(op.page) {
+                page.annotations.insert(op.index.min(page.annotations.len()), op.annotation.clone());
+            }
+            return other != Some(&whole);
+        }
+        match (st.doc.as_ref(), other) {
             (Some(current), Some(other)) => current != other,
             (Some(_), None) => true,
             (None, _) => false,
@@ -1952,6 +1986,30 @@ impl Canvas {
 
     fn on_click(&self, n_press: i32, x: f64, y: f64, ctrl: bool) {
         self.area.grab_focus();
+        // While cropping, clicks belong to the crop: a double-click keeps
+        // it. (A press elsewhere already ended it in `on_drag_begin`.)
+        if self.state.borrow().crop.is_some() {
+            if n_press == 2 {
+                self.finish_crop(true);
+            }
+            return;
+        }
+        // A double-click on a picture crops it.
+        if n_press == 2
+            && matches!(self.state.borrow().tool, Tool::Lasso | Tool::Select)
+            && self.state.borrow().editing.is_none()
+            && let Some((page, index)) = self.annotation_hit(x, y)
+            && self.is_picture(page, index)
+        {
+            {
+                let mut st = self.state.borrow_mut();
+                st.lasso_start = None;
+                st.lasso_press = None;
+                st.drag_start = None;
+            }
+            self.start_crop(page, index);
+            return;
+        }
         if !self.state.borrow().pdf_selecting {
             self.clear_pdf_selection();
         }
@@ -2251,6 +2309,15 @@ impl Canvas {
     }
 
     fn on_key(&self, keyval: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
+        // While cropping: Enter keeps the crop, Escape drops it.
+        if self.state.borrow().crop.is_some() {
+            match keyval {
+                gdk::Key::Return | gdk::Key::KP_Enter => self.finish_crop(true),
+                gdk::Key::Escape => self.finish_crop(false),
+                _ => return glib::Propagation::Proceed,
+            }
+            return glib::Propagation::Stop;
+        }
         // Undo/redo work in every mode (any active edit is committed first).
         if state.contains(gdk::ModifierType::CONTROL_MASK) {
             let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
@@ -2365,6 +2432,7 @@ impl Canvas {
     }
 
     fn commit_editing(&self) {
+        self.finish_crop(true);
         let editing = self.state.borrow_mut().editing.take();
         let Some(ed) = editing else {
             return;
@@ -2409,6 +2477,7 @@ impl Canvas {
     }
 
     fn cancel_editing(&self) {
+        self.finish_crop(true);
         self.state.borrow_mut().edit_baseline = None;
         let editing = self.state.borrow_mut().editing.take();
         if let Some(ed) = editing {
@@ -2425,6 +2494,15 @@ impl Canvas {
 
     fn on_drag_begin(&self, x: f64, y: f64) {
         self.state.borrow_mut().drag_start = None;
+
+        // While cropping, a press on the picture's handles or inside the
+        // kept part changes the crop; one elsewhere keeps it and ends.
+        if self.state.borrow().crop.is_some() {
+            if !self.begin_crop_drag(x, y) {
+                self.finish_crop(true);
+            }
+            return;
+        }
 
         // The highlighter started on PDF text highlights that text, line by
         // line (Alt draws freely instead).
@@ -2509,6 +2587,11 @@ impl Canvas {
     }
 
     fn on_drag_update(&self, offset_x: f64, offset_y: f64) {
+        if self.state.borrow().crop.as_ref().is_some_and(|op| op.drag.is_some()) {
+            self.update_crop_drag(offset_x, offset_y);
+            return;
+        }
+
         // Picking out PDF text: extend it to the pointer.
         if self.state.borrow().pdf_selecting {
             let (x, y) = {
@@ -3311,6 +3394,145 @@ impl Canvas {
         }
     }
 
+    /// The one picture selected, if exactly one picture is: its page and
+    /// index.
+    fn selected_picture(&self) -> Option<(usize, usize)> {
+        let (page, ids) = self.selection()?;
+        let [id] = ids.as_slice() else {
+            return None;
+        };
+        let st = self.state.borrow();
+        let annotations = &st.doc.as_ref()?.pages.get(page)?.annotations;
+        let index = annotations.iter().position(|a| a.id == *id)?;
+        matches!(annotations[index].kind, AnnotationKind::Image(_)).then_some((page, index))
+    }
+
+    /// Whether the annotation at (`page`, `index`) is a picture.
+    fn is_picture(&self, page: usize, index: usize) -> bool {
+        let st = self.state.borrow();
+        st.doc
+            .as_ref()
+            .and_then(|d| d.pages.get(page))
+            .and_then(|p| p.annotations.get(index))
+            .is_some_and(|a| matches!(a.kind, AnnotationKind::Image(_)))
+    }
+
+    /// Whether exactly one picture is selected (so it can be cropped).
+    pub fn can_crop_selection(&self) -> bool {
+        self.selected_picture().is_some()
+    }
+
+    /// Starts cropping the selected picture, if exactly one is selected.
+    pub fn crop_selection(&self) {
+        if let Some((page, index)) = self.selected_picture() {
+            self.start_crop(page, index);
+        }
+    }
+
+    /// Starts cropping the picture at (`page`, `index`): it shows whole,
+    /// dimmed outside the part kept, with handles to change that part;
+    /// Enter or a click elsewhere keeps the crop, Escape drops it.
+    fn start_crop(&self, page: usize, index: usize) {
+        self.commit_editing();
+        if !self.is_picture(page, index) {
+            return;
+        }
+        let mut st = self.state.borrow_mut();
+        let Some(annotation) = remove_annotation_at(&mut st.doc, page, index) else {
+            return;
+        };
+        let AnnotationKind::Image(img) = &annotation.kind else {
+            return;
+        };
+        let (full, keep) = (uncropped_box(img), (img.x, img.y, img.width, img.height));
+        st.crop = Some(CropOp { page, index, annotation, full, keep, drag: None });
+        st.selected = None;
+        st.lasso_selected = None;
+        st.cache.remove(&page);
+        drop(st);
+        self.area.queue_draw();
+    }
+
+    /// Ends cropping: with `keep`, the picture shows just the kept part
+    /// (one undo step, if it changed); otherwise as it was. Either way it
+    /// goes back where it was, selected.
+    fn finish_crop(&self, keep: bool) {
+        let Some(op) = self.state.borrow_mut().crop.take() else {
+            return;
+        };
+        let CropOp { page, index, annotation, full, keep: kept, .. } = op;
+        let id = annotation.id;
+        let cropped = match &annotation.kind {
+            AnnotationKind::Image(img) if keep => {
+                let cropped = cropped_picture(img, full, kept);
+                (cropped != *img).then_some(cropped)
+            }
+            _ => None,
+        };
+        let put_back = |canvas: &Self, annotation: Annotation| {
+            let mut st = canvas.state.borrow_mut();
+            if let Some(p) = st.doc.as_mut().and_then(|d| d.pages.get_mut(page)) {
+                p.annotations.insert(index.min(p.annotations.len()), annotation);
+            }
+        };
+        put_back(self, annotation);
+        if let Some(cropped) = cropped {
+            // The undo step holds the picture as it was.
+            self.record_change();
+            let mut st = self.state.borrow_mut();
+            if let Some(a) = st.doc.as_mut().and_then(|d| d.pages.get_mut(page)).and_then(|p| p.annotations.iter_mut().find(|a| a.id == id)) {
+                a.kind = AnnotationKind::Image(cropped);
+            }
+        }
+        {
+            let mut st = self.state.borrow_mut();
+            st.cache.remove(&page);
+            if st.tool == Tool::Lasso {
+                st.lasso_selected = Some((page, vec![id]));
+            } else {
+                st.selected = Some((page, id));
+            }
+        }
+        self.area.queue_draw();
+    }
+
+    /// While cropping: starts a drag on a handle or inside the kept box.
+    /// Returns false for a press elsewhere.
+    fn begin_crop_drag(&self, x: f64, y: f64) -> bool {
+        let Some((page, lx, ly)) = self.page_hit(x, y) else {
+            return false;
+        };
+        let mut st = self.state.borrow_mut();
+        let reach = HANDLE_REACH / st.zoom;
+        let Some(op) = st.crop.as_mut().filter(|op| op.page == page) else {
+            return false;
+        };
+        let (kx, ky, kw, kh) = op.keep;
+        let what = crop_handles(op.keep)
+            .iter()
+            .position(|&(hx, hy)| (lx - hx).abs() <= reach && (ly - hy).abs() <= reach)
+            .or_else(|| (lx >= kx && lx <= kx + kw && ly >= ky && ly <= ky + kh).then_some(CROP_MOVE));
+        let Some(what) = what else {
+            return false;
+        };
+        op.drag = Some((what, op.keep));
+        st.draw_origin = (x, y);
+        true
+    }
+
+    /// While cropping: follows a drag that began with `begin_crop_drag`.
+    fn update_crop_drag(&self, offset_x: f64, offset_y: f64) {
+        let mut st = self.state.borrow_mut();
+        let z = st.zoom;
+        if let Some(op) = st.crop.as_mut()
+            && let Some((what, start)) = op.drag
+        {
+            op.keep = dragged_crop(what, start, op.full, offset_x / z, offset_y / z);
+        }
+        drop(st);
+        self.area.queue_draw();
+    }
+
     /// Gives the keyboard focus to the pages.
     pub fn focus(&self) {
         self.area.grab_focus();
@@ -3408,6 +3630,10 @@ impl Canvas {
 
 
     fn on_drag_end(&self) {
+        if let Some(op) = self.state.borrow_mut().crop.as_mut() {
+            op.drag = None;
+            return;
+        }
         if self.state.borrow().pdf_selecting {
             self.end_pdf_selection();
             return;
@@ -3731,7 +3957,7 @@ impl Canvas {
         }
 
         self.record_change();
-        self.push_annotation(page, AnnotationKind::Image(ImageAnnotation { x, y, width: w, height: h, bytes }));
+        self.push_annotation(page, AnnotationKind::Image(ImageAnnotation { x, y, width: w, height: h, bytes, crop: None }));
         {
             let mut st = self.state.borrow_mut();
             let id = st
@@ -4172,6 +4398,7 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) {
         doc,
         pdf,
         search,
+        crop,
         page_texts,
         pdf_selection,
         marker_color,
@@ -4234,6 +4461,9 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) {
             if let Some(search) = search.as_ref() {
                 draw_search_hits(ctx, search, i, z);
             }
+            if let Some(op) = crop.as_ref().filter(|op| op.page == i) {
+                draw_crop(ctx, op, z);
+            }
             if let Some(selection) = pdf_selection.filter(|s| s.page == i)
                 && let PageKind::Pdf { page_index, source, turns } = page.kind
                 && let Some(text) = page_texts.get(&(source, page_index, turns))
@@ -4268,6 +4498,104 @@ fn draw_search_hits(c: &cairo::Context, search: &Search, page: usize, zoom: f64)
                 let _ = c.fill();
             }
         }
+    }
+}
+
+/// The box the whole of `img` would take, uncropped, at its current scale.
+fn uncropped_box(img: &ImageAnnotation) -> Rect {
+    let (cx, cy, cw, ch) = img.crop.unwrap_or((0.0, 0.0, 1.0, 1.0));
+    let (w, h) = (img.width / cw.max(1e-6), img.height / ch.max(1e-6));
+    (img.x - cx * w, img.y - cy * h, w, h)
+}
+
+/// `img` showing the part `keep` of its uncropped box `full`.
+fn cropped_picture(img: &ImageAnnotation, full: Rect, keep: Rect) -> ImageAnnotation {
+    let (fx, fy, fw, fh) = full;
+    let (kx, ky, kw, kh) = keep;
+    let whole = (kx - fx).abs() < 1e-6 && (ky - fy).abs() < 1e-6 && (kw - fw).abs() < 1e-6 && (kh - fh).abs() < 1e-6;
+    ImageAnnotation {
+        x: kx,
+        y: ky,
+        width: kw,
+        height: kh,
+        bytes: img.bytes.clone(),
+        crop: (!whole).then(|| ((kx - fx) / fw, (ky - fy) / fh, kw / fw, kh / fh)),
+    }
+}
+
+/// The eight crop handles of box `keep`, clockwise from its top left.
+fn crop_handles((x, y, w, h): Rect) -> [(f64, f64); 8] {
+    let (mx, my, r, b) = (x + w / 2.0, y + h / 2.0, x + w, y + h);
+    [(x, y), (mx, y), (r, y), (r, my), (r, b), (mx, b), (x, b), (x, my)]
+}
+
+/// The kept box after dragging `what` (a handle, or `CROP_MOVE`) by
+/// (`dx`, `dy`) page points from `start`, kept inside `full` and at least
+/// `CROP_MIN` on a side.
+fn dragged_crop(what: usize, start: Rect, full: Rect, dx: f64, dy: f64) -> Rect {
+    let (fx, fy, fw, fh) = full;
+    let (fr, fb) = (fx + fw, fy + fh);
+    let (sx, sy, sw, sh) = start;
+    if what == CROP_MOVE {
+        let x = (sx + dx).clamp(fx, (fr - sw).max(fx));
+        let y = (sy + dy).clamp(fy, (fb - sh).max(fy));
+        return (x, y, sw, sh);
+    }
+    let (mut l, mut t, mut r, mut b) = (sx, sy, sx + sw, sy + sh);
+    let min_w = CROP_MIN.min(fw);
+    let min_h = CROP_MIN.min(fh);
+    // Which edges this handle moves.
+    let (left, top, right, bottom) = match what {
+        0 => (true, true, false, false),
+        1 => (false, true, false, false),
+        2 => (false, true, true, false),
+        3 => (false, false, true, false),
+        4 => (false, false, true, true),
+        5 => (false, false, false, true),
+        6 => (true, false, false, true),
+        _ => (true, false, false, false),
+    };
+    if left {
+        l = (l + dx).clamp(fx, r - min_w);
+    }
+    if right {
+        r = (r + dx).clamp(l + min_w, fr);
+    }
+    if top {
+        t = (t + dy).clamp(fy, b - min_h);
+    }
+    if bottom {
+        b = (b + dy).clamp(t + min_h, fb);
+    }
+    (l, t, r - l, b - t)
+}
+
+/// Draws a picture being cropped: whole and faded, the kept part over it
+/// at full strength, framed, with its eight handles.
+fn draw_crop(c: &cairo::Context, op: &CropOp, zoom: f64) {
+    let AnnotationKind::Image(img) = &op.annotation.kind else {
+        return;
+    };
+    let (fx, fy, fw, fh) = op.full;
+    let whole = ImageAnnotation { x: fx, y: fy, width: fw, height: fh, bytes: img.bytes.clone(), crop: None };
+    c.push_group();
+    draw_image(c, &whole);
+    let _ = c.pop_group_to_source();
+    let _ = c.paint_with_alpha(0.3);
+    draw_image(c, &cropped_picture(img, op.full, op.keep));
+
+    let (kx, ky, kw, kh) = op.keep;
+    c.set_line_width(1.5 / zoom);
+    c.set_source_rgb(0.81, 0.24, 0.13);
+    c.rectangle(kx, ky, kw, kh);
+    let _ = c.stroke();
+    let half = HANDLE_HALF / zoom;
+    for (hx, hy) in crop_handles(op.keep) {
+        c.rectangle(hx - half, hy - half, half * 2.0, half * 2.0);
+        c.set_source_rgb(1.0, 1.0, 1.0);
+        let _ = c.fill_preserve();
+        c.set_source_rgb(0.81, 0.24, 0.13);
+        let _ = c.stroke();
     }
 }
 
@@ -5388,12 +5716,20 @@ fn draw_image(c: &cairo::Context, img: &ImageAnnotation) {
         return;
     };
     let (nw, nh) = (pixbuf.width() as f64, pixbuf.height() as f64);
-    if nw <= 0.0 || nh <= 0.0 || img.width <= 0.0 || img.height <= 0.0 {
+    // The part shown, in the picture's pixels.
+    let (cx, cy, cw, ch) = img.crop.unwrap_or((0.0, 0.0, 1.0, 1.0));
+    let (sx, sy, sw, sh) = (cx * nw, cy * nh, cw * nw, ch * nh);
+    if sw <= 0.0 || sh <= 0.0 || img.width <= 0.0 || img.height <= 0.0 {
         return;
     }
     let _ = c.save();
+    if img.crop.is_some() {
+        c.rectangle(img.x, img.y, img.width, img.height);
+        c.clip();
+    }
     c.translate(img.x, img.y);
-    c.scale(img.width / nw, img.height / nh);
+    c.scale(img.width / sw, img.height / sh);
+    c.translate(-sx, -sy);
     use gtk::gdk::prelude::GdkCairoContextExt;
     c.set_source_pixbuf(&pixbuf, 0.0, 0.0);
     let _ = c.paint();
@@ -6228,6 +6564,7 @@ mod tests {
             width: 100.0,
             height: 50.0,
             bytes: std::sync::Arc::from(Vec::new()),
+            crop: None,
         });
         let AnnotationKind::Image(turned) = rotate_annotation(&image, true, 595.0, 842.0) else { panic!() };
         // Same size; its middle (50, 25) lands at (842 - 25, 50).
@@ -6257,6 +6594,74 @@ mod tests {
         let column = |x: f64| (0..3).map(move |i| ('a', (x, 10.0 * i as f64, x + 12.0, 10.0 * i as f64 + 10.0)));
         let chars: Vec<_> = column(100.0).chain(column(80.0)).collect();
         assert_eq!(line_boxes(&chars), vec![(100.0, 0.0, 12.0, 30.0), (80.0, 0.0, 12.0, 30.0)]);
+    }
+
+    fn picture(crop: Option<(f64, f64, f64, f64)>) -> ImageAnnotation {
+        ImageAnnotation { x: 100.0, y: 50.0, width: 40.0, height: 30.0, bytes: Vec::new().into(), crop }
+    }
+
+    #[test]
+    fn a_crop_keeps_the_picture_where_it_was_on_the_page() {
+        // Uncropped: the box is the whole picture.
+        assert_eq!(uncropped_box(&picture(None)), (100.0, 50.0, 40.0, 30.0));
+        // The right half of a picture: the whole one reaches out to the left.
+        let half = picture(Some((0.5, 0.0, 0.5, 1.0)));
+        assert_eq!(uncropped_box(&half), (60.0, 50.0, 80.0, 30.0));
+        // Keeping the top left quarter of the whole picture.
+        let full = (60.0, 50.0, 80.0, 30.0);
+        let quarter = cropped_picture(&half, full, (60.0, 50.0, 40.0, 15.0));
+        assert_eq!((quarter.x, quarter.y, quarter.width, quarter.height), (60.0, 50.0, 40.0, 15.0));
+        assert_eq!(quarter.crop, Some((0.0, 0.0, 0.5, 0.5)));
+        // Widening the crop to everything drops it.
+        assert_eq!(cropped_picture(&half, full, full).crop, None);
+    }
+
+    #[test]
+    fn a_cropped_picture_draws_only_the_part_kept() {
+        // A 20 x 10 picture: red on the left half, blue on the right.
+        let png = {
+            let surface = cairo::ImageSurface::create(cairo::Format::Rgb24, 20, 10).unwrap();
+            let c = cairo::Context::new(&surface).unwrap();
+            c.set_source_rgb(1.0, 0.0, 0.0);
+            c.rectangle(0.0, 0.0, 10.0, 10.0);
+            c.fill().unwrap();
+            c.set_source_rgb(0.0, 0.0, 1.0);
+            c.rectangle(10.0, 0.0, 10.0, 10.0);
+            c.fill().unwrap();
+            drop(c);
+            let mut png = Vec::new();
+            surface.write_to_png(&mut png).unwrap();
+            png
+        };
+        // Its right half, drawn into a 40 x 40 box.
+        let img = ImageAnnotation { x: 0.0, y: 0.0, width: 40.0, height: 40.0, bytes: png.into(), crop: Some((0.5, 0.0, 0.5, 1.0)) };
+        let mut target = cairo::ImageSurface::create(cairo::Format::ARgb32, 40, 40).unwrap();
+        {
+            let c = cairo::Context::new(&target).unwrap();
+            draw_image(&c, &img);
+        }
+        target.flush();
+        let stride = target.stride() as usize;
+        let data = target.data().unwrap();
+        // ARGB32 in memory: blue, green, red, alpha.
+        for x in [2, 20, 37] {
+            let px = &data[20 * stride + x * 4..20 * stride + x * 4 + 4];
+            assert!(px[0] > 200 && px[2] < 50, "pixel {x} should be blue, got {px:?}");
+        }
+    }
+
+    #[test]
+    fn crop_handles_stay_inside_the_picture_and_keep_a_minimum_size() {
+        let full = (0.0, 0.0, 100.0, 80.0);
+        // Dragging the top left corner past the picture stops at its edge.
+        assert_eq!(dragged_crop(0, full, full, -30.0, -30.0), full);
+        // Dragging the right edge past the left one leaves CROP_MIN.
+        assert_eq!(dragged_crop(3, full, full, -200.0, 0.0), (0.0, 0.0, CROP_MIN, 80.0));
+        // The bottom edge moves on its own.
+        assert_eq!(dragged_crop(5, full, full, 0.0, -20.0), (0.0, 0.0, 100.0, 60.0));
+        // Moving the kept box keeps it inside the picture.
+        let keep = (10.0, 10.0, 50.0, 40.0);
+        assert_eq!(dragged_crop(CROP_MOVE, keep, full, 100.0, -100.0), (50.0, 0.0, 50.0, 40.0));
     }
 
     #[test]
@@ -6688,6 +7093,7 @@ mod tests {
             width: 40.0,
             height: 20.0,
             bytes: tiny_png().into(),
+            crop: None,
         });
         let AnnotationKind::Image(scaled) = scale_annotation(&image, (10.0, 10.0), 1.5, 1.5) else {
             panic!("kind changed");
@@ -6794,6 +7200,7 @@ mod tests {
                 width: 100.0,
                 height: 100.0,
                 bytes: tiny_png().into(),
+                crop: None,
             }),
         });
 
@@ -7289,6 +7696,7 @@ mod tests {
             width: 20.0,
             height: 10.0,
             bytes: Vec::new().into(),
+            crop: None,
         });
         assert_eq!(annotation_bounds(&image), (3.0, 4.0, 20.0, 10.0));
         let moved = translate_annotation(&image, 2.0, -1.0);

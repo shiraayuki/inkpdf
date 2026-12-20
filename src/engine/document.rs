@@ -205,6 +205,11 @@ pub struct ImageAnnotation {
     pub width: f64,
     pub height: f64,
     pub bytes: std::sync::Arc<[u8]>,
+    /// The part of the picture shown, as fractions of its full width and
+    /// height: (x, y, width, height). `None`: all of it. The bytes stay
+    /// whole, so a crop can be undone or widened again later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<(f64, f64, f64, f64)>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

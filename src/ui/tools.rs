@@ -588,8 +588,16 @@ fn select_page(canvas: &Canvas, refreshers: &Refreshers) -> gtk::Box {
         let canvas = canvas.clone();
         delete.connect_clicked(move |_| canvas.delete_selection());
     }
+    // Crops a selected picture (a double-click on it does the same).
+    let crop = outline_button("Crop");
+    crop.set_tooltip_text(Some("Crop the selected picture (or double-click it); Enter keeps the crop, Escape drops it"));
+    {
+        let canvas = canvas.clone();
+        crop.connect_clicked(move |_| canvas.crop_selection());
+    }
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     footer.append(&count);
+    footer.append(&crop);
     footer.append(&delete);
     page.append(&footer);
 
@@ -603,6 +611,7 @@ fn select_page(canvas: &Canvas, refreshers: &Refreshers) -> gtk::Box {
         });
         restyle.set_sensitive(n > 0);
         delete.set_sensitive(n > 0);
+        crop.set_visible(canvas.can_crop_selection());
         // The same setting also lives in the sidebar's Settings tab.
         if touching.is_active() != canvas.select_touching() {
             touching.set_active(canvas.select_touching());
