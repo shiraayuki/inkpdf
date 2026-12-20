@@ -54,7 +54,7 @@ mod tests {
             extra_sources: Vec::new(),
             pages: vec![
                 Page {
-                    kind: PageKind::Pdf { page_index: 0, source: 0 },
+                    kind: PageKind::Pdf { page_index: 0, source: 0, turns: 0 },
                     width: 595.0,
                     height: 842.0,
                     annotations: vec![Annotation {

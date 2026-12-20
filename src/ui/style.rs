@@ -279,6 +279,7 @@ popover.rl-menu > contents {
 }
 
 button.rl-btn.rl-thumb { padding: 6px; border-radius: 11px; }
+button.rl-btn.rl-thumb:drop(active) { box-shadow: inset 0 0 0 2px @rl_accent; }
 button.rl-btn.rl-thumb.on,
 button.rl-btn.rl-thumb.on:hover { background-color: @rl_soft; color: @rl_ink; }
 button.rl-btn.rl-tile { padding: 6px 2px; border-radius: 10px; font-size: 11.5px; }

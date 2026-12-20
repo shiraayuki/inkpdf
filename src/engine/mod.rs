@@ -38,7 +38,7 @@ impl OpenDocument {
             .map(|i| {
                 let (w, h) = pdf.page_size(i);
                 Page {
-                    kind: PageKind::Pdf { page_index: i, source: 0 },
+                    kind: PageKind::Pdf { page_index: i, source: 0, turns: 0 },
                     width: w,
                     height: h,
                     annotations: Vec::new(),

@@ -526,9 +526,9 @@ impl PdfSelection {
 struct State {
     doc: Option<Document>,
     pdf: Option<PdfDocument>,
-    /// The text of PDF pages read so far, by page index; cleared with the
-    /// document.
-    page_texts: HashMap<usize, Rc<PageText>>,
+    /// The text of PDF pages read so far, by (source, page index, quarter
+    /// turns), the boxes turned with the page; cleared with the document.
+    page_texts: HashMap<(usize, usize, usize), Rc<PageText>>,
     search: Option<Search>,
     /// PDF text picked out with the Select tool (or being highlighted), and
     /// whether a drag is extending it right now.
@@ -1072,6 +1072,7 @@ impl Canvas {
         let changed = self.swap_history(false);
         if changed {
             self.update_layout();
+            self.pages_rearranged();
         }
     }
 
@@ -1081,6 +1082,7 @@ impl Canvas {
         let changed = self.swap_history(true);
         if changed {
             self.update_layout();
+            self.pages_rearranged();
         }
     }
 
@@ -1528,6 +1530,7 @@ impl Canvas {
             st.cache.clear();
         }
         self.update_layout();
+        self.pages_rearranged();
     }
 
     /// Embeds the PDF `bytes` and inserts all of its pages before or after
@@ -1579,6 +1582,7 @@ impl Canvas {
             st.lasso_selected = None;
         }
         self.update_layout();
+        self.pages_rearranged();
         Ok(first)
     }
 
@@ -1599,7 +1603,8 @@ impl Canvas {
         }
     }
 
-    fn remove_page(&self, index: usize) {
+    /// Removes page `index`.
+    pub fn remove_page(&self, index: usize) {
         self.cancel_editing();
         let valid = self.state.borrow().doc.as_ref().is_some_and(|d| index < d.pages.len());
         if !valid {
@@ -1615,6 +1620,82 @@ impl Canvas {
             st.cache.clear();
         }
         self.update_layout();
+        self.pages_rearranged();
+    }
+
+    /// Moves page `from` to position `to` (counted after it is taken out),
+    /// as one undo step, and keeps it in view.
+    pub fn move_page(&self, from: usize, to: usize) {
+        let count = self.page_count();
+        if from >= count || to >= count || from == to {
+            return;
+        }
+        self.cancel_editing();
+        self.record_change();
+        {
+            let mut st = self.state.borrow_mut();
+            if let Some(doc) = st.doc.as_mut() {
+                let page = doc.pages.remove(from);
+                doc.pages.insert(to, page);
+            }
+            st.selected = None;
+            st.lasso_selected = None;
+            st.cache.clear();
+        }
+        self.update_layout();
+        self.pages_rearranged();
+        self.scroll_to_page(to);
+    }
+
+    /// Puts a copy of page `index`, annotations and all, right after it.
+    pub fn duplicate_page(&self, index: usize) {
+        let Some(mut copy) = self.page_snapshot(index) else {
+            return;
+        };
+        for annotation in &mut copy.annotations {
+            annotation.id = Uuid::new_v4();
+        }
+        self.cancel_editing();
+        self.record_change();
+        {
+            let mut st = self.state.borrow_mut();
+            if let Some(doc) = st.doc.as_mut() {
+                doc.pages.insert(index + 1, copy);
+            }
+            st.cache.clear();
+        }
+        self.update_layout();
+        self.pages_rearranged();
+        self.scroll_to_page(index + 1);
+    }
+
+    /// Turns page `index` a quarter turn, its annotations with it (boxes of
+    /// text and pictures stay upright, moved with the page). A PDF page
+    /// turns its PDF; a blank page keeps its ruling level.
+    pub fn rotate_page(&self, index: usize, clockwise: bool) {
+        if index >= self.page_count() {
+            return;
+        }
+        self.cancel_editing();
+        self.record_change();
+        {
+            let mut st = self.state.borrow_mut();
+            if let Some(page) = st.doc.as_mut().and_then(|d| d.pages.get_mut(index)) {
+                let (w, h) = (page.width, page.height);
+                for annotation in &mut page.annotations {
+                    annotation.kind = rotate_annotation(&annotation.kind, clockwise, w, h);
+                }
+                if let PageKind::Pdf { turns, .. } = &mut page.kind {
+                    *turns = (*turns + if clockwise { 1 } else { 3 }) % 4;
+                }
+                (page.width, page.height) = (h, w);
+            }
+            st.selected = None;
+            st.lasso_selected = None;
+            st.cache.clear();
+        }
+        self.update_layout();
+        self.pages_rearranged();
     }
 
     pub fn zoom(&self) -> f64 {
@@ -2950,18 +3031,28 @@ impl Canvas {
 
     /// The text of page `index` if it is a PDF page (read once, then kept).
     pub fn page_text(&self, index: usize) -> Option<Rc<PageText>> {
-        if let Some(text) = self.state.borrow().page_texts.get(&index) {
-            return Some(text.clone());
-        }
-        let text = {
+        let (key, size) = {
             let st = self.state.borrow();
             let page = st.doc.as_ref()?.pages.get(index)?;
-            let PageKind::Pdf { page_index, source } = page.kind else {
+            let PageKind::Pdf { page_index, source, turns } = page.kind else {
                 return None;
             };
-            Rc::new(st.pdf.as_ref()?.page_text(source, page_index).ok()?)
+            ((source, page_index, turns), (page.width, page.height))
         };
-        self.state.borrow_mut().page_texts.insert(index, text.clone());
+        if let Some(text) = self.state.borrow().page_texts.get(&key) {
+            return Some(text.clone());
+        }
+        let (source, page_index, turns) = key;
+        let mut text = self.state.borrow().pdf.as_ref()?.page_text(source, page_index).ok()?;
+        // The boxes come in the unturned page's points.
+        let unturned = if turns % 2 == 1 { (size.1, size.0) } else { size };
+        for (_, (x1, y1, x2, y2)) in &mut text.chars {
+            let a = turn_point(turns, unturned, (*x1, *y1));
+            let b = turn_point(turns, unturned, (*x2, *y2));
+            (*x1, *y1, *x2, *y2) = (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
+        }
+        let text = Rc::new(text);
+        self.state.borrow_mut().page_texts.insert(key, text.clone());
         Some(text)
     }
 
@@ -2974,13 +3065,7 @@ impl Canvas {
             self.clear_search();
             return None;
         }
-        let pages = self.state.borrow().doc.as_ref().map_or(0, |d| d.pages.len());
-        let mut hits = Vec::new();
-        for page in 0..pages {
-            if let Some(text) = self.page_text(page) {
-                hits.extend(find_in_page_text(&text, query).into_iter().map(|rects| (page, rects)));
-            }
-        }
+        let hits = self.search_hits(query);
         let from = self.current_index();
         let current = hits.iter().position(|(page, _)| *page >= from).unwrap_or(0);
         let found = (!hits.is_empty()).then(|| (current, hits.len()));
@@ -2989,6 +3074,39 @@ impl Canvas {
         self.area.queue_draw();
         self.notify_search(found);
         found
+    }
+
+    /// Every hit of `query` in the document: its page and boxes.
+    fn search_hits(&self, query: &str) -> Vec<(usize, Vec<Rect>)> {
+        let pages = self.state.borrow().doc.as_ref().map_or(0, |d| d.pages.len());
+        let mut hits = Vec::new();
+        for page in 0..pages {
+            if let Some(text) = self.page_text(page) {
+                hits.extend(find_in_page_text(&text, query).into_iter().map(|rects| (page, rects)));
+            }
+        }
+        hits
+    }
+
+    /// After pages moved, turned, came or went: finds the search hits again
+    /// (staying near the current one, without scrolling) and lets go of
+    /// picked-out PDF text, whose page may be another now.
+    fn pages_rearranged(&self) {
+        self.state.borrow_mut().pdf_selection = None;
+        let Some(query) = self.search_query() else {
+            return;
+        };
+        let hits = self.search_hits(&query);
+        let found = {
+            let mut st = self.state.borrow_mut();
+            let Some(search) = st.search.as_mut() else {
+                return;
+            };
+            search.current = search.current.min(hits.len().saturating_sub(1));
+            search.hits = hits;
+            (!search.hits.is_empty()).then(|| (search.current, search.hits.len()))
+        };
+        self.notify_search(found);
     }
 
     /// Lets `listener` know (current hit, number of hits) whenever the
@@ -4029,7 +4147,8 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) {
                 draw_search_hits(ctx, search, i, z);
             }
             if let Some(selection) = pdf_selection.filter(|s| s.page == i)
-                && let Some(text) = page_texts.get(&i)
+                && let PageKind::Pdf { page_index, source, turns } = page.kind
+                && let Some(text) = page_texts.get(&(source, page_index, turns))
             {
                 draw_pdf_selection(ctx, text, &selection, *marker_color);
             }
@@ -4140,24 +4259,37 @@ fn find_in_page_text(text: &PageText, query: &str) -> Vec<Vec<Rect>> {
 }
 
 /// The boxes covering `chars`, one per line: characters whose boxes share
-/// most of their height belong to the same line. Whitespace adds nothing.
+/// most of their height belong to the same line - or, on a turned page
+/// where lines run up or down, most of their width. Whitespace adds nothing.
 fn line_boxes(chars: &[(char, (f64, f64, f64, f64))]) -> Vec<Rect> {
-    let mut lines: Vec<(f64, f64, f64, f64)> = Vec::new();
+    // Each line's box and how many characters it has.
+    let mut lines: Vec<((f64, f64, f64, f64), usize)> = Vec::new();
     for &(ch, (x1, y1, x2, y2)) in chars {
         if ch.is_whitespace() || x2 <= x1 || y2 <= y1 {
             continue;
         }
+        let (cx, cy) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
+        let same_line = |(line, count): &((f64, f64, f64, f64), usize)| {
+            let across = cy > line.1 && cy < line.3 && x1 >= line.0 - 1.0;
+            // A line running up or down: one character so far or taller
+            // than wide, the new one below or above it within its height.
+            let upright = *count == 1 || line.3 - line.1 >= line.2 - line.0;
+            let gap = (y1 - line.3).max(line.1 - y2);
+            let down = upright && cx > line.0 && cx < line.2 && gap < y2 - y1;
+            across || down
+        };
         match lines.last_mut() {
-            Some(line) if (y1 + y2) / 2.0 > line.1 && (y1 + y2) / 2.0 < line.3 && x1 >= line.0 - 1.0 => {
+            Some((line, count)) if same_line(&(*line, *count)) => {
+                *count += 1;
                 line.0 = line.0.min(x1);
                 line.1 = line.1.min(y1);
                 line.2 = line.2.max(x2);
                 line.3 = line.3.max(y2);
             }
-            _ => lines.push((x1, y1, x2, y2)),
+            _ => lines.push(((x1, y1, x2, y2), 1)),
         }
     }
-    lines.into_iter().map(|(x1, y1, x2, y2)| (x1, y1, x2 - x1, y2 - y1)).collect()
+    lines.into_iter().map(|((x1, y1, x2, y2), _)| (x1, y1, x2 - x1, y2 - y1)).collect()
 }
 
 /// Draws the snap grid over a page (page-point coordinates, context scaled
@@ -4257,17 +4389,22 @@ fn page_surface(
     {
         let c = cairo::Context::new(&surface).ok()?;
         match &page.kind {
-            PageKind::Pdf { page_index, source } => {
+            PageKind::Pdf { page_index, source, turns } => {
                 // poppler draws no page background, so lay down white first
                 // (also the fallback if the sandboxed worker fails to render
                 // for any reason - e.g. a malformed page).
                 c.set_source_rgb(1.0, 1.0, 1.0);
                 let _ = c.paint();
+                // A turned page is rendered unturned, then painted turned.
+                let (rw, rh) = if turns % 2 == 1 { (ph, pw) } else { (pw, ph) };
                 if let Some(pdf) = pdf
-                    && let Ok(rendered) = pdf.render_page_argb(*source, *page_index, pw, ph, zoom)
+                    && let Ok(rendered) = pdf.render_page_argb(*source, *page_index, rw, rh, zoom)
                 {
+                    let _ = c.save();
+                    turn_context(&c, *turns, pw as f64, ph as f64);
                     let _ = c.set_source_surface(&rendered, 0.0, 0.0);
                     let _ = c.paint();
+                    let _ = c.restore();
                 }
                 // The worker's raster is already at pixel size; everything
                 // drawn after it (the annotations) is in page points.
@@ -4319,12 +4456,15 @@ pub(crate) fn render_document_to_pdf_local(doc: &Document, path: &std::path::Pat
         }
         let c = cairo::Context::new(&surface)?;
         match &page.kind {
-            PageKind::Pdf { page_index, source } => {
+            PageKind::Pdf { page_index, source, turns } => {
                 // poppler draws no page background, so lay down white first.
                 c.set_source_rgb(1.0, 1.0, 1.0);
                 c.paint()?;
                 if let Some(poppler_page) = poppler_docs.get(*source).and_then(|d| d.page(*page_index as i32)) {
+                    c.save()?;
+                    turn_context(&c, *turns, page.width, page.height);
                     poppler_page.render(&c);
+                    c.restore()?;
                 }
             }
             PageKind::Blank { color, pattern, pattern_spacing } => {
@@ -5207,6 +5347,54 @@ fn annotation_bounds(kind: &AnnotationKind) -> (f64, f64, f64, f64) {
     }
 }
 
+/// Sets up `c` so that drawing an unturned page lands turned `turns`
+/// quarter turns clockwise inside a (`w` x `h`) turned page.
+fn turn_context(c: &cairo::Context, turns: usize, w: f64, h: f64) {
+    match turns % 4 {
+        1 => c.translate(w, 0.0),
+        2 => c.translate(w, h),
+        3 => c.translate(0.0, h),
+        _ => return,
+    }
+    c.rotate((turns % 4) as f64 * std::f64::consts::FRAC_PI_2);
+}
+
+/// Where point `p` of an unturned page of size `unturned` lands once the
+/// page is turned `turns` quarter turns clockwise.
+fn turn_point(turns: usize, (w, h): (f64, f64), (x, y): (f64, f64)) -> (f64, f64) {
+    match turns % 4 {
+        1 => (h - y, x),
+        2 => (w - x, h - y),
+        3 => (y, w - x),
+        _ => (x, y),
+    }
+}
+
+/// `kind` on a (`w` x `h`) page turned a quarter turn: strokes and shapes
+/// turn with it; text, formulas and pictures stay upright, their boxes
+/// moved so their middle lands where the turned middle does.
+fn rotate_annotation(kind: &AnnotationKind, clockwise: bool, w: f64, h: f64) -> AnnotationKind {
+    let turns = if clockwise { 1 } else { 3 };
+    let turn = |p: (f64, f64)| turn_point(turns, (w, h), p);
+    match kind {
+        AnnotationKind::Stroke(s) => {
+            let mut s = s.clone();
+            s.points = s.points.iter().map(|&p| turn(p)).collect();
+            AnnotationKind::Stroke(s)
+        }
+        AnnotationKind::Shape(s) => {
+            let mut s = s.clone();
+            ((s.x0, s.y0), (s.x1, s.y1)) = (turn((s.x0, s.y0)), turn((s.x1, s.y1)));
+            AnnotationKind::Shape(s)
+        }
+        _ => {
+            let (x, y, bw, bh) = annotation_bounds(kind);
+            let (cx, cy) = turn((x + bw / 2.0, y + bh / 2.0));
+            translate_annotation(kind, cx - bw / 2.0 - x, cy - bh / 2.0 - y)
+        }
+    }
+}
+
 fn bounds_of_points(points: &[(f64, f64)]) -> (f64, f64, f64, f64) {
     let Some(&(fx, fy)) = points.first() else {
         return (0.0, 0.0, 0.0, 0.0);
@@ -5920,6 +6108,70 @@ mod tests {
     }
 
     #[test]
+    fn turning_a_page_four_times_brings_strokes_back() {
+        let stroke = AnnotationKind::Stroke(StrokeAnnotation {
+            points: vec![(10.0, 20.0), (100.0, 300.0)],
+            color: Color::BLACK,
+            width: 2.0,
+            pressures: Vec::new(),
+        });
+        // A4: each turn swaps the page's width and height.
+        let (mut kind, mut w, mut h) = (stroke.clone(), 595.0, 842.0);
+        kind = rotate_annotation(&kind, true, w, h);
+        (w, h) = (h, w);
+        // A quarter turn clockwise: the top left corner goes to the top right.
+        let AnnotationKind::Stroke(s) = &kind else { panic!() };
+        assert_eq!(s.points[0], (842.0 - 20.0, 10.0));
+        for _ in 0..3 {
+            kind = rotate_annotation(&kind, true, w, h);
+            (w, h) = (h, w);
+        }
+        assert_eq!(kind, stroke);
+        // Counterclockwise undoes clockwise.
+        let there = rotate_annotation(&stroke, true, 595.0, 842.0);
+        assert_eq!(rotate_annotation(&there, false, 842.0, 595.0), stroke);
+    }
+
+    #[test]
+    fn turned_pictures_stay_upright_and_move_with_the_page() {
+        let image = AnnotationKind::Image(ImageAnnotation {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 50.0,
+            bytes: std::sync::Arc::from(Vec::new()),
+        });
+        let AnnotationKind::Image(turned) = rotate_annotation(&image, true, 595.0, 842.0) else { panic!() };
+        // Same size; its middle (50, 25) lands at (842 - 25, 50).
+        assert_eq!((turned.width, turned.height), (100.0, 50.0));
+        assert_eq!((turned.x + 50.0, turned.y + 25.0), (817.0, 50.0));
+    }
+
+    #[test]
+    fn turned_points_match_the_turned_drawing() {
+        // turn_context and turn_point agree for every turn.
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).unwrap();
+        let c = cairo::Context::new(&surface).unwrap();
+        let (w, h) = (200.0, 100.0);
+        for turns in 0..4 {
+            let (tw, th) = if turns % 2 == 1 { (h, w) } else { (w, h) };
+            c.identity_matrix();
+            turn_context(&c, turns, tw, th);
+            let (x, y) = c.user_to_device(30.0, 10.0);
+            let (ex, ey) = turn_point(turns, (w, h), (30.0, 10.0));
+            assert!((x - ex).abs() < 1e-9 && (y - ey).abs() < 1e-9, "turns {turns}");
+        }
+    }
+
+    #[test]
+    fn text_running_down_a_turned_page_makes_one_box_per_line() {
+        // Three characters stacked downwards, then a second such line.
+        let column = |x: f64| (0..3).map(move |i| ('a', (x, 10.0 * i as f64, x + 12.0, 10.0 * i as f64 + 10.0)));
+        let chars: Vec<_> = column(100.0).chain(column(80.0)).collect();
+        assert_eq!(line_boxes(&chars), vec![(100.0, 0.0, 12.0, 30.0), (80.0, 0.0, 12.0, 30.0)]);
+    }
+
+    #[test]
     fn search_finds_every_occurrence() {
         let text = page_text(&[("abab ab", 10.0)]);
         assert_eq!(find_in_page_text(&text, "ab").len(), 3);
@@ -6215,7 +6467,7 @@ mod tests {
     #[test]
     fn pdf_page_annotations_scale_with_zoom() {
         let page = Page {
-            kind: PageKind::Pdf { page_index: 0, source: 0 },
+            kind: PageKind::Pdf { page_index: 0, source: 0, turns: 0 },
             width: 200.0,
             height: 200.0,
             annotations: vec![Annotation {
@@ -6612,6 +6864,43 @@ mod tests {
         let data = surface.data().unwrap();
         let non_white = data.iter().filter(|&&b| b != 0xFF).count();
         assert!(non_white > 0, "the exported text annotation should show up when the PDF is re-rendered");
+    }
+
+    #[test]
+    fn a_turned_pdf_page_exports_turned() {
+        // A 100 x 200 pt PDF page with a black square in its top left corner.
+        let path = std::env::temp_dir().join(format!("inkpdf-turn-test-{}.pdf", Uuid::new_v4()));
+        {
+            let surface = cairo::PdfSurface::new(100.0, 200.0, &path).unwrap();
+            let c = cairo::Context::new(&surface).unwrap();
+            c.rectangle(0.0, 0.0, 20.0, 20.0);
+            c.fill().unwrap();
+            c.show_page().unwrap();
+            surface.finish();
+        }
+        let source: std::sync::Arc<[u8]> = std::fs::read(&path).unwrap().into();
+        let mut doc = Document::new();
+        doc.add_source(PdfSource { name: "turn.pdf".into(), bytes: source });
+        doc.pages.push(Page {
+            kind: PageKind::Pdf { page_index: 0, source: 0, turns: 1 },
+            width: 200.0,
+            height: 100.0,
+            annotations: Vec::new(),
+        });
+        render_document_to_pdf_local(&doc, &path).expect("export should succeed");
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+
+        let pdf = PdfDocument::from_bytes(bytes.into()).unwrap();
+        assert_eq!(pdf.page_size(0), (200.0, 100.0));
+        let mut surface = pdf.render_page_argb(0, 0, 200, 100, 1.0).unwrap();
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let dark = |x: usize, y: usize| data[y * stride + x * 4] < 0x80;
+        // Turned clockwise, the top left corner is now the top right.
+        assert!(dark(190, 10));
+        assert!(!dark(10, 10));
     }
 
     #[test]

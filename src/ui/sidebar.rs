@@ -668,7 +668,7 @@ fn rebuild_rows(
         column.append(&area);
         column.append(&number);
 
-        let tip = format!("Go to page {}", index + 1);
+        let tip = format!("Go to page {} (right-click for more, drag to move)", index + 1);
         let button = gtk::Button::builder().tooltip_text(&tip).focus_on_click(false).child(&column).build();
         button.add_css_class("rl-btn");
         button.add_css_class("rl-thumb");
@@ -677,6 +677,27 @@ fn rebuild_rows(
             let canvas = canvas.clone();
             button.connect_clicked(move |_| canvas.scroll_to_page(index));
         }
+        {
+            let canvas = canvas.clone();
+            let anchor = button.clone();
+            add_secondary_click(&button, move || show_page_menu(&canvas, &anchor, index));
+        }
+        // Drag a thumbnail onto another to move its page there.
+        let drag = gtk::DragSource::builder().actions(gtk::gdk::DragAction::MOVE).build();
+        drag.connect_prepare(move |_, _, _| Some(gtk::gdk::ContentProvider::for_value(&(index as u32).to_value())));
+        button.add_controller(drag);
+        let drop = gtk::DropTarget::new(u32::static_type(), gtk::gdk::DragAction::MOVE);
+        {
+            let canvas = canvas.clone();
+            drop.connect_drop(move |_, value, _, _| {
+                let Ok(from) = value.get::<u32>() else {
+                    return false;
+                };
+                canvas.move_page(from as usize, index);
+                true
+            });
+        }
+        button.add_controller(drop);
         // Top-aligned: pages of different heights in one row line up at the top.
         button.set_valign(gtk::Align::Start);
         list.attach(&button, (index % THUMB_COLUMNS) as i32, (index / THUMB_COLUMNS) as i32, 1, 1);
@@ -687,6 +708,26 @@ fn rebuild_rows(
         list.attach(&gtk::Box::new(gtk::Orientation::Horizontal, 0), column as i32, 0, 1, 1);
     }
     *rows.borrow_mut() = built;
+}
+
+/// The right-click menu of page `index`'s thumbnail.
+fn show_page_menu(canvas: &Canvas, anchor: &gtk::Button, index: usize) {
+    let count = canvas.page_count();
+    let action = |f: fn(&Canvas, usize)| -> Box<dyn Fn()> {
+        let canvas = canvas.clone();
+        Box::new(move || f(&canvas, index))
+    };
+    show_menu(
+        anchor,
+        vec![
+            ("Move earlier", index > 0, action(|c, i| c.move_page(i, i - 1))),
+            ("Move later", index + 1 < count, action(|c, i| c.move_page(i, i + 1))),
+            ("Duplicate", true, action(|c, i| c.duplicate_page(i))),
+            ("Rotate clockwise", true, action(|c, i| c.rotate_page(i, true))),
+            ("Rotate counterclockwise", true, action(|c, i| c.rotate_page(i, false))),
+            ("Delete", count > 1, action(|c, i| c.remove_page(i))),
+        ],
+    );
 }
 
 /// The thumbnail of page `index`, `width` device pixels wide: from the cache

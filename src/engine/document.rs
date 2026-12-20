@@ -95,6 +95,10 @@ pub enum PageKind {
         page_index: usize,
         #[serde(default, skip_serializing_if = "is_zero")]
         source: usize,
+        /// How many quarter turns clockwise the PDF page is shown turned
+        /// (0-3). `Page::width`/`height` are the turned size.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        turns: usize,
     },
     Blank {
         color: Color,
@@ -280,7 +284,7 @@ impl Document {
     pub fn insert_pdf_pages(&mut self, at: usize, source: usize, sizes: &[(f64, f64)]) {
         let at = at.min(self.pages.len());
         let pages = sizes.iter().enumerate().map(|(page_index, &(width, height))| Page {
-            kind: PageKind::Pdf { page_index, source },
+            kind: PageKind::Pdf { page_index, source, turns: 0 },
             width,
             height,
             annotations: Vec::new(),
@@ -357,8 +361,8 @@ mod tests {
 
         let widths: Vec<f64> = doc.pages.iter().map(|p| p.width).collect();
         assert_eq!(widths, [10.0, 100.0, 300.0, 20.0]);
-        assert_eq!(doc.pages[1].kind, PageKind::Pdf { page_index: 0, source: 2 });
-        assert_eq!(doc.pages[2].kind, PageKind::Pdf { page_index: 1, source: 2 });
+        assert_eq!(doc.pages[1].kind, PageKind::Pdf { page_index: 0, source: 2, turns: 0 });
+        assert_eq!(doc.pages[2].kind, PageKind::Pdf { page_index: 1, source: 2, turns: 0 });
     }
 
     #[test]
@@ -375,7 +379,7 @@ mod tests {
         // ...and such an old file (no new fields at all) still loads.
         let old = r#"{"source":null,"pages":[{"kind":{"Pdf":{"page_index":3}},"width":1.0,"height":2.0,"annotations":[]}]}"#;
         let loaded: Document = serde_json::from_str(old).unwrap();
-        assert_eq!(loaded.pages[0].kind, PageKind::Pdf { page_index: 3, source: 0 });
+        assert_eq!(loaded.pages[0].kind, PageKind::Pdf { page_index: 3, source: 0, turns: 0 });
         assert!(loaded.extra_sources.is_empty());
     }
 }
