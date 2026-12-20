@@ -954,8 +954,23 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
         .build();
     split_view.set_show_sidebar(browse);
     {
-        // The part of the top bar over the sidebar follows it.
+        // The part of the top bar over the sidebar follows it. The sidebar
+        // button moves along with the tool rail: over it in the canvas's
+        // part of the bar while the sidebar is open, at the window's edge
+        // while it is closed.
+        let toggle = sidebar_toggle.clone();
         let fit = move |shown: bool| {
+            let target = if shown { &topbar_main } else { &topbar_side };
+            if toggle.parent().as_ref() != Some(target.upcast_ref::<gtk::Widget>()) {
+                if let Some(parent) = toggle.parent().and_downcast::<gtk::Box>() {
+                    parent.remove(&toggle);
+                }
+                if shown {
+                    topbar_main.prepend(&toggle);
+                } else {
+                    topbar_side.append(&toggle);
+                }
+            }
             topbar_side.set_size_request(if shown { SIDEBAR_WIDTH as i32 } else { -1 }, -1);
             if shown {
                 topbar_side.add_css_class("open");
