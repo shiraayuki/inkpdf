@@ -505,6 +505,9 @@ struct Search {
 /// An (x, y, width, height) box in page points.
 type Rect = (f64, f64, f64, f64);
 
+/// Told (current hit, number of hits) when a search changes.
+type SearchListener = Rc<dyn Fn(Option<(usize, usize)>)>;
+
 /// A run of PDF text picked out on `page`, from character `anchor` (where
 /// the drag began) to `head` (where it is now), indexes into the page's
 /// `PageText`. `highlight`: made with the highlighter, so it becomes
@@ -535,7 +538,7 @@ struct State {
     pdf_selection: Option<PdfSelection>,
     pdf_selecting: bool,
     /// Told (current hit, number of hits) whenever the search changes.
-    search_listener: Option<Rc<dyn Fn(Option<(usize, usize)>)>>,
+    search_listener: Option<SearchListener>,
     zoom: f64,
     /// Rendered pages keyed by index; cleared on zoom or structure change.
     cache: HashMap<usize, cairo::ImageSurface>,
@@ -3068,7 +3071,7 @@ impl Canvas {
         let hits = self.search_hits(query);
         let from = self.current_index();
         let current = hits.iter().position(|(page, _)| *page >= from).unwrap_or(0);
-        let found = (!hits.is_empty()).then(|| (current, hits.len()));
+        let found = (!hits.is_empty()).then_some((current, hits.len()));
         self.state.borrow_mut().search = Some(Search { query: query.to_string(), hits, current });
         self.reveal_search_hit();
         self.area.queue_draw();
@@ -3104,7 +3107,7 @@ impl Canvas {
             };
             search.current = search.current.min(hits.len().saturating_sub(1));
             search.hits = hits;
-            (!search.hits.is_empty()).then(|| (search.current, search.hits.len()))
+            (!search.hits.is_empty()).then_some((search.current, search.hits.len()))
         };
         self.notify_search(found);
     }
@@ -4261,15 +4264,15 @@ fn find_in_page_text(text: &PageText, query: &str) -> Vec<Vec<Rect>> {
 /// The boxes covering `chars`, one per line: characters whose boxes share
 /// most of their height belong to the same line - or, on a turned page
 /// where lines run up or down, most of their width. Whitespace adds nothing.
-fn line_boxes(chars: &[(char, (f64, f64, f64, f64))]) -> Vec<Rect> {
-    // Each line's box and how many characters it has.
-    let mut lines: Vec<((f64, f64, f64, f64), usize)> = Vec::new();
+fn line_boxes(chars: &[(char, Rect)]) -> Vec<Rect> {
+    // Each line's box (x1, y1, x2, y2) and how many characters it has.
+    let mut lines: Vec<(Rect, usize)> = Vec::new();
     for &(ch, (x1, y1, x2, y2)) in chars {
         if ch.is_whitespace() || x2 <= x1 || y2 <= y1 {
             continue;
         }
         let (cx, cy) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
-        let same_line = |(line, count): &((f64, f64, f64, f64), usize)| {
+        let same_line = |(line, count): &(Rect, usize)| {
             let across = cy > line.1 && cy < line.3 && x1 >= line.0 - 1.0;
             // A line running up or down: one character so far or taller
             // than wide, the new one below or above it within its height.

@@ -134,10 +134,13 @@ pub fn run_render_worker() -> ! {
     }
 }
 
+/// A character's box: (x1, y1, x2, y2).
+type CharBox = (f32, f32, f32, f32);
+
 /// The text of page `page_index` and one box per character of it, as
 /// poppler lays them out (top-left origin, page points). The text layout
 /// call isn't wrapped by poppler-rs, so it goes through the C API.
-fn page_text(doc: Option<&poppler::Document>, page_index: usize) -> Result<(String, Vec<(f32, f32, f32, f32)>)> {
+fn page_text(doc: Option<&poppler::Document>, page_index: usize) -> Result<(String, Vec<CharBox>)> {
     use gtk::glib::translate::ToGlibPtr;
     let doc = doc.ok_or_else(|| anyhow::anyhow!("no PDF loaded"))?;
     let page = doc.page(page_index as i32).ok_or_else(|| anyhow::anyhow!("page index out of range"))?;
