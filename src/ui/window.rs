@@ -1355,6 +1355,13 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
         .default_height(DEFAULT_HEIGHT)
         .content(&content)
         .build();
+    // Which of GTK's renderers draws the window (Vulkan, OpenGL, cairo) says
+    // much about how fast it can be, so the timings start with it.
+    window.connect_realize(|window| {
+        if let Some(renderer) = window.renderer() {
+            crate::perf!("renderer: {}", renderer.type_().name());
+        }
+    });
 
     let ui = WindowUi {
         window: window.clone(),

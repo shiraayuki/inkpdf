@@ -691,11 +691,19 @@ fn modified_label(path: &Path) -> Option<String> {
 }
 
 /// The path to `dir` as (name, folder) steps: from Home when `dir` is
-/// inside it, else from the file system root.
+/// inside it, else from the file system root - "/", or on Windows the
+/// drive ("D:\\").
 fn crumbs(dir: &Path, home: &Path) -> Vec<(String, PathBuf)> {
     let (mut trail, rest) = match dir.strip_prefix(home) {
         Ok(rest) => (vec![("Home".to_string(), home.to_path_buf())], rest.to_path_buf()),
-        Err(_) => (vec![("/".to_string(), PathBuf::from("/"))], dir.strip_prefix("/").unwrap_or(dir).to_path_buf()),
+        Err(_) => {
+            let root: PathBuf = dir
+                .components()
+                .take_while(|part| matches!(part, std::path::Component::Prefix(_) | std::path::Component::RootDir))
+                .collect();
+            let rest = dir.strip_prefix(&root).unwrap_or(dir).to_path_buf();
+            (vec![(root.display().to_string(), root)], rest)
+        }
     };
     let mut at = trail[0].1.clone();
     for part in rest.components() {
@@ -730,10 +738,11 @@ fn folder_name(path: &Path) -> String {
 }
 
 /// The places every user has: Home, and Documents and Downloads where the
-/// system knows them and they exist. (icon, name, folder)
-fn standard_places() -> Vec<(&'static str, &'static str, PathBuf)> {
+/// system knows them and they exist; on Windows also the drives. (icon,
+/// name, folder)
+fn standard_places() -> Vec<(&'static str, String, PathBuf)> {
     let home = glib::home_dir();
-    let mut places = vec![("user-home-symbolic", "Home", home.clone())];
+    let mut places = vec![("user-home-symbolic", "Home".to_string(), home.clone())];
     let special = [
         ("folder-documents-symbolic", "Documents", glib::UserDirectory::Documents),
         ("folder-download-symbolic", "Downloads", glib::UserDirectory::Downloads),
@@ -743,10 +752,37 @@ fn standard_places() -> Vec<(&'static str, &'static str, PathBuf)> {
             && path != home
             && path.is_dir()
         {
-            places.push((icon, name, path));
+            places.push((icon, name.to_string(), path));
         }
     }
+    #[cfg(windows)]
+    for drive in drives() {
+        let name = format!("Drive {}", drive.display().to_string().trim_end_matches('\\'));
+        places.push(("drive-harddisk-symbolic", name, drive));
+    }
     places
+}
+
+/// The drives worth listing - fixed, removable (USB sticks) and network
+/// ones - as their roots ("C:\\"). Told from what Windows knows of them,
+/// without touching a drive (an empty card reader would take its time).
+#[cfg(windows)]
+fn drives() -> Vec<PathBuf> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    // GetDriveTypeW's DRIVE_REMOVABLE, DRIVE_FIXED and DRIVE_REMOTE.
+    const SHOWN: [u32; 3] = [2, 3, 4];
+    // SAFETY: takes no arguments, returns a bit per drive letter.
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask & (1 << i) != 0)
+        .filter_map(|i| {
+            let root = format!("{}:\\", char::from(b'A' + i));
+            let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+            // SAFETY: a NUL-terminated wide string that outlives the call.
+            let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
+            SHOWN.contains(&kind).then(|| PathBuf::from(root))
+        })
+        .collect()
 }
 
 /// Lists `dir`'s entries for the browser: directories first, then
@@ -778,7 +814,7 @@ fn count_dir_entries(dir: &std::path::Path, show_hidden: bool) -> usize {
 /// directory listing itself - only a link is followed to see what it is.
 fn shown_entry(entry: &std::fs::DirEntry, show_hidden: bool) -> Option<bool> {
     let name = entry.file_name();
-    if !show_hidden && name.as_encoded_bytes().starts_with(b".") {
+    if !show_hidden && (name.as_encoded_bytes().starts_with(b".") || hidden_by_windows(entry)) {
         return None;
     }
     let kind = entry.file_type().ok()?;
@@ -789,6 +825,21 @@ fn shown_entry(entry: &std::fs::DirEntry, show_hidden: bool) -> Option<bool> {
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf") || ext.eq_ignore_ascii_case(FILE_EXTENSION));
     is_doc.then_some(false)
+}
+
+/// Whether Windows marks `entry` hidden or as part of the system (as it
+/// does AppData or desktop.ini). On Windows a directory listing already
+/// carries the attributes, so this costs no extra look at the disk.
+#[cfg(windows)]
+fn hidden_by_windows(entry: &std::fs::DirEntry) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    // FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM
+    entry.metadata().is_ok_and(|m| m.file_attributes() & (0x2 | 0x4) != 0)
+}
+
+#[cfg(not(windows))]
+fn hidden_by_windows(_entry: &std::fs::DirEntry) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -822,6 +873,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn list_dir_entries_shows_dirs_and_pdf_inkpdf_only() {
         let root = std::env::temp_dir().join(format!("inkpdf-browser-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("zsubdir")).unwrap();

@@ -5724,18 +5724,35 @@ fn ann_glyphs(t: &TextAnnotation) -> Vec<Glyph> {
         .collect()
 }
 
+/// The font family to ask cairo for, for a family a document names.
+/// Documents keep the generic names ("Sans", "Serif", "Monospace") that
+/// fontconfig resolves on Linux; Windows' font system doesn't know them, so
+/// there they are taken to the fonts every Windows has. Files stay the same
+/// on both.
+fn system_family(family: &str) -> &str {
+    if cfg!(windows) {
+        match family.to_ascii_lowercase().as_str() {
+            "sans" | "sans-serif" => return "Segoe UI",
+            "serif" => return "Times New Roman",
+            "monospace" | "mono" => return "Consolas",
+            _ => {}
+        }
+    }
+    family
+}
+
 /// Selects a glyph's font family, slant, and weight on the context.
 fn apply_glyph_font(c: &cairo::Context, size: f64, style: &TextStyle) {
     let slant = if style.italic { cairo::FontSlant::Italic } else { cairo::FontSlant::Normal };
     let weight = if style.bold { cairo::FontWeight::Bold } else { cairo::FontWeight::Normal };
-    c.select_font_face(&style.font, slant, weight);
+    c.select_font_face(system_family(&style.font), slant, weight);
     c.set_font_size(size);
 }
 
 /// Reference (ascent, line height) at `size` from the default font, so every glyph
 /// on a line shares one baseline regardless of its family or weight.
 fn line_metrics(c: &cairo::Context, size: f64) -> (f64, f64) {
-    c.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+    c.select_font_face(system_family("Sans"), cairo::FontSlant::Normal, cairo::FontWeight::Normal);
     c.set_font_size(size);
     match c.font_extents() {
         Ok(e) => (e.ascent(), e.height().max(1.0)),
@@ -6802,7 +6819,7 @@ fn select_font(c: &cairo::Context, bold: bool, italic: bool, mono: bool) {
     let family = if mono { "Monospace" } else { "Sans" };
     let slant = if italic { cairo::FontSlant::Italic } else { cairo::FontSlant::Normal };
     let weight = if bold { cairo::FontWeight::Bold } else { cairo::FontWeight::Normal };
-    c.select_font_face(family, slant, weight);
+    c.select_font_face(system_family(family), slant, weight);
 }
 
 fn measure_text(c: &cairo::Context, text: &str, size: f64, bold: bool, italic: bool, mono: bool) -> f64 {
