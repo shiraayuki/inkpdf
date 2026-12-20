@@ -36,6 +36,11 @@ const TOUCHPAD_ZOOM_RATE: f64 = 0.01;
 const ZOOM_SETTLE: Duration = Duration::from_millis(160);
 const TEXT_SIZE: f64 = 16.0;
 const MIN_BOX_WIDTH: f64 = 4.0;
+/// The narrowest a Markdown or LaTeX source wraps while typed, in points,
+/// however near the page's edge its box starts.
+const MIN_WRAP: f64 = 120.0;
+/// The room kept between a wrapping source and the page's edge, in points.
+const EDIT_EDGE_GAP: f64 = 8.0;
 /// Squared pixel distance a press must move before it counts as a drag (not a click).
 const DRAG_THRESHOLD_SQ: f64 = 9.0;
 const LATEX_MIN_SIZE: f64 = 4.0;
@@ -112,12 +117,46 @@ struct TextEdit {
     /// Selection anchor (glyph index); the selection spans anchor..cursor.
     anchor: Option<usize>,
     id: Uuid,
-    /// The annotation this edit replaces, kept so Escape can restore it.
+    /// The annotation this edit replaces (restored if the edit is abandoned).
     original: Option<Annotation>,
     kind: TextEditKind,
+    /// Where typed lines wrap, in points from the box's left edge: Markdown
+    /// and LaTeX sources wrap at the page's right edge while being typed (the
+    /// box shows the rendered result once done); plain text doesn't wrap.
+    wrap: f64,
 }
 
 impl TextEdit {
+    /// The wrap width for a box of `kind` at `x` on a page `page_width`
+    /// wide: up to the page's edge, but never narrower than `MIN_WRAP`.
+    fn wrap_for(kind: TextEditKind, x: f64, page_width: Option<f64>) -> f64 {
+        match (kind, page_width) {
+            (TextEditKind::Markdown | TextEditKind::Latex, Some(width)) => (width - x - EDIT_EDGE_GAP).max(MIN_WRAP),
+            _ => f64::INFINITY,
+        }
+    }
+
+    /// The box's lines laid out, wrapped where the edit wraps.
+    fn laid_out(&self, c: &cairo::Context) -> TextLayout {
+        layout(c, self.size, &self.glyphs, self.wrap)
+    }
+
+    /// The box's (width, height) in points.
+    fn extent(&self) -> (f64, f64) {
+        with_scratch(
+            |c| {
+                let l = self.laid_out(c);
+                (l.max_width.max(MIN_BOX_WIDTH), l.line_height * l.line_count as f64)
+            },
+            (MIN_BOX_WIDTH, self.size),
+        )
+    }
+
+    /// The glyph index nearest to (dx, dy), relative to the box's top left.
+    fn cursor_at(&self, dx: f64, dy: f64) -> usize {
+        with_scratch(|c| cursor_in_layout(&self.laid_out(c), dx, dy), 0)
+    }
+
     /// The selected glyph range, if any (non-empty).
     fn selection(&self) -> Option<(usize, usize)> {
         self.anchor
@@ -3316,7 +3355,7 @@ impl Canvas {
         if ed.page != page {
             return false;
         }
-        let (w, h) = measure_glyphs(ed.size, &ed.glyphs);
+        let (w, h) = ed.extent();
         lx >= ed.x && lx <= ed.x + w && ly >= ed.y && ly <= ed.y + h
     }
 
@@ -3348,6 +3387,7 @@ impl Canvas {
                 (true, Some(page_size)) => st.snap.point((lx, y), page_size),
                 _ => (lx, y),
             };
+            let wrap = TextEdit::wrap_for(kind, lx, page_size.map(|(w, _)| w));
             st.editing = Some(TextEdit {
                 page,
                 x: lx,
@@ -3359,6 +3399,7 @@ impl Canvas {
                 id: Uuid::new_v4(),
                 original: None,
                 kind,
+                wrap,
             });
         }
         self.area.queue_draw();
@@ -3395,6 +3436,8 @@ impl Canvas {
             let mut st = self.state.borrow_mut();
             let cursor = glyphs.len();
             st.selected = None;
+            let page_width = st.doc.as_ref().and_then(|d| d.pages.get(page)).map(|p| p.width);
+            let wrap = TextEdit::wrap_for(kind, x, page_width);
             st.editing = Some(TextEdit {
                 page,
                 x,
@@ -3406,6 +3449,7 @@ impl Canvas {
                 id,
                 original: Some(annotation),
                 kind,
+                wrap,
             });
             st.cache.remove(&page);
         }
@@ -3646,6 +3690,11 @@ impl Canvas {
                         source: ed.plain_text(),
                     }),
                 };
+                // A box that came out wider than the room to the page's
+                // right edge (a rendered formula, say) moves left to fit.
+                let (bx, _, bw, _) = annotation_bounds(&kind);
+                let over = (bx + bw + EDIT_EDGE_GAP - page.width).min(bx);
+                let kind = if over > 0.0 { translate_annotation(&kind, -over, 0.0) } else { kind };
                 page.annotations.push(Annotation { id: ed.id, kind });
             }
             st.cache.remove(&ed.page);
@@ -3731,9 +3780,9 @@ impl Canvas {
                     let st = self.state.borrow();
                     match st.editing.as_ref() {
                         Some(ed) if ed.page == page => {
-                            let (w, h) = measure_glyphs(ed.size, &ed.glyphs);
+                            let (w, h) = ed.extent();
                             if lx >= ed.x && lx <= ed.x + w && ly >= ed.y && ly <= ed.y + h {
-                                Some(cursor_at(ed.size, &ed.glyphs, lx - ed.x, ly - ed.y))
+                                Some(ed.cursor_at(lx - ed.x, ly - ed.y))
                             } else {
                                 None
                             }
@@ -3821,7 +3870,7 @@ impl Canvas {
                 if let Some(ed) = st.editing.as_mut()
                     && ed.page == page
                 {
-                    let pos = cursor_at(ed.size, &ed.glyphs, lx - ed.x, ly - ed.y);
+                    let pos = ed.cursor_at(lx - ed.x, ly - ed.y);
                     ed.cursor = pos;
                 }
                 drop(st);
@@ -5856,26 +5905,51 @@ struct TextLayout {
     line_count: usize,
 }
 
-fn layout(c: &cairo::Context, size: f64, glyphs: &[Glyph]) -> TextLayout {
+/// Lays the glyphs out in lines: a new line at each newline, and where a
+/// line would grow wider than `wrap`, at its last space (or, in a word
+/// longer than the line, before the glyph that doesn't fit).
+fn layout(c: &cairo::Context, size: f64, glyphs: &[Glyph], wrap: f64) -> TextLayout {
     let (_ascent, line_height) = line_metrics(c, size);
     let mut positions = Vec::with_capacity(glyphs.len() + 1);
     let mut x = 0.0_f64;
     let mut line = 0usize;
-    let mut max_width = 0.0_f64;
+    // Where the current line starts, and where it could break (the position
+    // after its last space), as indices into `positions`.
+    let mut line_start = 0usize;
+    let mut break_at: Option<usize> = None;
     positions.push((0.0, 0));
-    for g in glyphs {
+    for (i, g) in glyphs.iter().enumerate() {
         if g.ch == '\n' {
-            max_width = max_width.max(x);
             line += 1;
             x = 0.0;
-        } else {
-            apply_glyph_font(c, size, &g.style);
-            let adv = c.text_extents(&g.ch.to_string()).map(|e| e.x_advance()).unwrap_or(0.0);
-            x += adv;
-            max_width = max_width.max(x);
+            positions.push((x, line));
+            line_start = i + 1;
+            break_at = None;
+            continue;
         }
+        apply_glyph_font(c, size, &g.style);
+        let adv = c.text_extents(&g.ch.to_string()).map(|e| e.x_advance()).unwrap_or(0.0);
+        if x + adv > wrap && i > line_start && g.ch != ' ' {
+            // Carry the part after the last space down (or just this glyph).
+            let from = break_at.filter(|&b| b <= i && b > line_start).unwrap_or(i);
+            let shift = positions[from].0;
+            line += 1;
+            for p in &mut positions[from..] {
+                p.0 -= shift;
+                p.1 = line;
+            }
+            x -= shift;
+            line_start = from;
+            break_at = None;
+        }
+        x += adv;
         positions.push((x, line));
+        if g.ch == ' ' {
+            break_at = Some(i + 1);
+        }
     }
+    // Each line is as wide as its last caret position.
+    let max_width = positions.iter().fold(0.0_f64, |w, p| w.max(p.0));
     TextLayout { positions, line_height, max_width, line_count: line + 1 }
 }
 
@@ -5895,10 +5969,11 @@ fn text_line_height(size: f64) -> f64 {
 }
 
 /// Box (width, height) in points for a glyph run, honoring newlines.
+#[cfg(test)]
 fn measure_glyphs(size: f64, glyphs: &[Glyph]) -> (f64, f64) {
     with_scratch(
         |c| {
-            let l = layout(c, size, glyphs);
+            let l = layout(c, size, glyphs, f64::INFINITY);
             (l.max_width.max(MIN_BOX_WIDTH), l.line_height * l.line_count as f64)
         },
         (MIN_BOX_WIDTH, size),
@@ -5906,30 +5981,24 @@ fn measure_glyphs(size: f64, glyphs: &[Glyph]) -> (f64, f64) {
 }
 
 /// Glyph index nearest to a point (dx, dy) relative to the box top-left.
-fn cursor_at(size: f64, glyphs: &[Glyph], dx: f64, dy: f64) -> usize {
-    with_scratch(
-        |c| {
-            let l = layout(c, size, glyphs);
-            let target = ((dy / l.line_height).floor().max(0.0) as usize).min(l.line_count.saturating_sub(1));
-            let mut best = 0usize;
-            let mut best_dist = f64::MAX;
-            let mut seen = false;
-            for (i, &(x, line)) in l.positions.iter().enumerate() {
-                if line == target {
-                    let dist = (x - dx).abs();
-                    if dist < best_dist {
-                        best_dist = dist;
-                        best = i;
-                    }
-                    seen = true;
-                } else if seen {
-                    break;
-                }
+fn cursor_in_layout(l: &TextLayout, dx: f64, dy: f64) -> usize {
+    let target = ((dy / l.line_height).floor().max(0.0) as usize).min(l.line_count.saturating_sub(1));
+    let mut best = 0usize;
+    let mut best_dist = f64::MAX;
+    let mut seen = false;
+    for (i, &(x, line)) in l.positions.iter().enumerate() {
+        if line == target {
+            let dist = (x - dx).abs();
+            if dist < best_dist {
+                best_dist = dist;
+                best = i;
             }
-            best
-        },
-        glyphs.len(),
-    )
+            seen = true;
+        } else if seen {
+            break;
+        }
+    }
+    best
 }
 
 /// Draws the pages in `view` (x, y, width, height of the visible part, in
@@ -6797,17 +6866,13 @@ fn draw_one_glyph(c: &cairo::Context, gx: f64, line_top: f64, ascent: f64, line_
     adv
 }
 
-fn draw_glyphs(c: &cairo::Context, x: f64, y: f64, size: f64, glyphs: &[Glyph]) {
+/// Draws glyphs where `l` (their layout) puts them, wrapped lines included.
+fn draw_laid_out_glyphs(c: &cairo::Context, x: f64, y: f64, size: f64, glyphs: &[Glyph], l: &TextLayout) {
     let (ascent, line_height) = line_metrics(c, size);
-    let mut gx = x;
-    let mut line_top = y;
-    for g in glyphs {
-        if g.ch == '\n' {
-            gx = x;
-            line_top += line_height;
-            continue;
+    for (g, &(gx, line)) in glyphs.iter().zip(&l.positions) {
+        if g.ch != '\n' {
+            draw_one_glyph(c, x + gx, y + line as f64 * line_height, ascent, line_height, size, g);
         }
-        gx += draw_one_glyph(c, gx, line_top, ascent, line_height, size, g);
     }
 }
 
@@ -8374,7 +8439,7 @@ fn draw_overlay(c: &cairo::Context, page: &Page, index: usize, zoom: f64, overla
     if let Some(ed) = overlay.editing
         && ed.page == index
     {
-        let l = layout(c, ed.size, &ed.glyphs);
+        let l = ed.laid_out(c);
 
         // Highlight the selected characters.
         if let Some((s, e)) = ed.selection() {
@@ -8392,9 +8457,9 @@ fn draw_overlay(c: &cairo::Context, page: &Page, index: usize, zoom: f64, overla
             let _ = c.fill();
         }
 
-        draw_glyphs(c, ed.x, ed.y, ed.size, &ed.glyphs);
+        draw_laid_out_glyphs(c, ed.x, ed.y, ed.size, &ed.glyphs, &l);
 
-        let (bw, bh) = measure_glyphs(ed.size, &ed.glyphs);
+        let (bw, bh) = (l.max_width.max(MIN_BOX_WIDTH), l.line_height * l.line_count as f64);
         stroke_box(c, ed.x, ed.y, bw, bh, zoom, BOX_ACTIVE);
         draw_caret(c, ed, &l, zoom);
     }
@@ -9056,7 +9121,53 @@ mod tests {
             id: Uuid::new_v4(),
             original: None,
             kind: TextEditKind::Text,
+            wrap: f64::INFINITY,
         }
+    }
+
+    #[test]
+    fn typed_sources_wrap_at_the_page_edge_and_plain_text_does_not() {
+        let source = "\\frac{1}{\\pi} \\int_{-\\pi}^{\\pi} x^2 dx = \\sum_{n=1}^{\\infty} \\frac{4}{n^2}";
+        let mut ed = empty_edit();
+        ed.glyphs = glyphs_of(source);
+        let (wide, one_line) = ed.extent();
+
+        ed.kind = TextEditKind::Latex;
+        ed.wrap = TextEdit::wrap_for(TextEditKind::Latex, 400.0, Some(595.0));
+        let (w, h) = ed.extent();
+        assert!(w <= ed.wrap + 0.5, "{w} wider than {}", ed.wrap);
+        assert!(h > one_line, "the source should take more than one line");
+        assert!(wide > ed.wrap);
+
+        // Every glyph keeps its caret position, the lines in order.
+        let lines: Vec<usize> = with_scratch(|c| ed.laid_out(c).positions.iter().map(|p| p.1).collect(), vec![]);
+        assert_eq!(lines.len(), ed.glyphs.len() + 1);
+        assert!(lines.windows(2).all(|w| w[0] <= w[1]));
+
+        // Lines break at spaces where they can: each wrapped line starts a word.
+        let positions = with_scratch(|c| ed.laid_out(c).positions, vec![]);
+        for i in 1..ed.glyphs.len() {
+            if positions[i].1 != positions[i - 1].1 {
+                assert_eq!(ed.glyphs[i - 1].ch, ' ', "line broken mid-word at {i}");
+            }
+        }
+
+        // Plain text and boxes far from the edge don't wrap.
+        assert_eq!(TextEdit::wrap_for(TextEditKind::Text, 400.0, Some(595.0)), f64::INFINITY);
+        assert_eq!(TextEdit::wrap_for(TextEditKind::Latex, 590.0, Some(595.0)), MIN_WRAP);
+    }
+
+    #[test]
+    fn a_word_longer_than_the_line_breaks_where_it_must() {
+        let mut ed = empty_edit();
+        ed.glyphs = glyphs_of(&"x".repeat(200));
+        ed.wrap = 50.0;
+        let (w, h) = ed.extent();
+        assert!(w <= 50.5);
+        assert!(h > 3.0 * text_line_height(TEXT_SIZE));
+        // A click on the second line puts the caret there.
+        let second = ed.cursor_at(0.0, text_line_height(TEXT_SIZE) * 1.5);
+        assert!(second > 0 && second < 200);
     }
 
     fn text_of(ed: &TextEdit) -> String {
