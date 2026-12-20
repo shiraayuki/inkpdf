@@ -14,6 +14,7 @@ use adw::prelude::*;
 use crate::engine::document::{Page, PagePattern};
 use crate::ui::canvas::{Canvas, Relative, draw_page_pattern};
 use crate::ui::file_browser::FileBrowser;
+use crate::ui::flare_layout::FlareLayout;
 use crate::ui::canvas::SnapGrid;
 use crate::ui::style;
 use crate::ui::widgets::{
@@ -82,7 +83,7 @@ pub fn build(ui: &WindowUi) -> Sidebar {
     // A slim rail of section buttons down the sidebar's left edge. Like a
     // document tab, the active one takes the panel's color and opens into
     // it, curving out into the rail's edge above and below.
-    let rail = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let rail = gtk::Box::new(gtk::Orientation::Vertical, 4);
     rail.add_css_class("rl-siderail");
     let mut tabs: Vec<gtk::ToggleButton> = Vec::new();
     for (i, (name, label, icon)) in SECTIONS.into_iter().enumerate() {
@@ -93,11 +94,11 @@ pub fn build(ui: &WindowUi) -> Sidebar {
             button.set_group(Some(first));
         }
         button.set_active(i == 0);
+        // The flares take no room (`FlareLayout`), so the buttons sit close.
         let item = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        item.set_layout_manager(Some(FlareLayout::default()));
         item.add_css_class("rl-rail-item");
         let (above, below) = (flare("rl-flare-rt"), flare("rl-flare-rb"));
-        above.set_halign(gtk::Align::End);
-        below.set_halign(gtk::Align::End);
         item.append(&above);
         item.append(&button);
         item.append(&below);

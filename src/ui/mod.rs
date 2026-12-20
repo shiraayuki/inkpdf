@@ -1,5 +1,6 @@
 pub mod canvas;
 pub mod file_browser;
+pub mod flare_layout;
 pub mod settings;
 pub mod sidebar;
 pub mod style;
