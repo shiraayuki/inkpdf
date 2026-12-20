@@ -1,6 +1,8 @@
 use std::future::Future;
 use std::io::{BufReader, BufWriter};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -9,7 +11,9 @@ use gtk::cairo;
 
 use crate::engine::pdf_worker::{RENDER_WORKER_ARG, worker_exe_path};
 pub use crate::engine::worker_protocol::OutlineEntry;
-use crate::engine::worker_protocol::{RenderRequest, RenderResponse, read_message, write_message};
+use crate::engine::worker_protocol::{
+    MappedPixels, RenderRequest, RenderResponse, read_message, recv_fd, write_message,
+};
 
 /// A character's box `[x1, y1, x2, y2]` in page points: single precision
 /// is plenty on a page, and keeps a long document's text half the size.
@@ -44,7 +48,23 @@ pub struct Raster {
     pub width: i32,
     pub height: i32,
     pub stride: i32,
-    pub data: Vec<u8>,
+    pub data: Pixels,
+}
+
+/// Where a page's pixels are: in the worker's memory file, mapped here, or
+/// copied over the stream.
+pub enum Pixels {
+    Mapped(MappedPixels),
+    Copied(Vec<u8>),
+}
+
+impl AsMut<[u8]> for Pixels {
+    fn as_mut(&mut self) -> &mut [u8] {
+        match self {
+            Pixels::Mapped(mapped) => mapped.as_mut(),
+            Pixels::Copied(bytes) => bytes,
+        }
+    }
 }
 
 impl Raster {
@@ -77,7 +97,7 @@ pub enum Urgency {
     Now,
 }
 
-type Io = (BufWriter<ChildStdin>, BufReader<ChildStdout>);
+type Io = (BufWriter<UnixStream>, BufReader<UnixStream>);
 
 /// A render waiting for the worker's render thread.
 struct Job {
@@ -212,15 +232,18 @@ impl PdfDocument {
 
 impl Worker {
     fn spawn(data: Arc<[u8]>) -> Result<Self> {
-        let mut child = Command::new(worker_exe_path())
+        // A Unix socket as the worker's stdin and stdout rather than two
+        // pipes: it can pass the memory files rendered pages come in.
+        let (ours, theirs) = UnixStream::pair().context("making the worker's socket")?;
+        let child = Command::new(worker_exe_path())
             .arg(RENDER_WORKER_ARG)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdin(Stdio::from(OwnedFd::from(theirs.try_clone()?)))
+            .stdout(Stdio::from(OwnedFd::from(theirs)))
             .stderr(Stdio::inherit())
             .spawn()
             .context("spawning sandboxed PDF render worker")?;
-        let mut stdin = BufWriter::new(child.stdin.take().expect("piped stdin"));
-        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut stdin = BufWriter::new(ours.try_clone()?);
+        let mut stdout = BufReader::new(ours);
 
         write_message(&mut stdin, &RenderRequest::Load, &data)?;
         let (resp, _): (RenderResponse, Vec<u8>) = read_message(&mut stdout)?;
@@ -290,9 +313,26 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn render_raster(io: &mut Io, index: usize, width: i32, height: i32, zoom: f64) -> Result<Raster> {
     let (stdin, stdout) = io;
     write_message(stdin, &RenderRequest::RenderPage { page_index: index, width, height, zoom }, &[])?;
+    // The byte that may carry the memory file comes first, read straight
+    // off the socket: nothing may sit read ahead in the buffer.
+    if !stdout.buffer().is_empty() {
+        bail!("the worker sent more than it was asked for");
+    }
+    let file = recv_fd(stdout.get_ref().as_raw_fd())?;
     let (resp, data): (RenderResponse, Vec<u8>) = read_message(stdout)?;
     match resp {
-        RenderResponse::Rendered { width, height, stride } => Ok(Raster { width, height, stride, data }),
+        RenderResponse::Rendered { width, height, stride } => {
+            let data = match file {
+                Some(file) => {
+                    if width <= 0 || height <= 0 || stride < width.saturating_mul(4) {
+                        bail!("the worker rendered a page of an impossible size");
+                    }
+                    Pixels::Mapped(MappedPixels::map(&file, stride as usize * height as usize)?)
+                }
+                None => Pixels::Copied(data),
+            };
+            Ok(Raster { width, height, stride, data })
+        }
         RenderResponse::Error(msg) => bail!("render failed: {msg}"),
         _ => bail!("unexpected worker response to RenderPage"),
     }
@@ -470,12 +510,38 @@ mod tests {
             .expect("not called off")
             .expect("rendered");
         assert_eq!((raster.width, raster.height), (60, 80));
-        assert!(raster.into_surface().is_ok());
+        assert!(matches!(raster.data, Pixels::Mapped(_)), "the pixels come in the worker's memory file");
+        let mut surface = raster.into_surface().unwrap();
+        // Drawn on here without the worker's file changing (it is sealed).
+        let c = cairo::Context::new(&surface).unwrap();
+        c.set_source_rgb(0.0, 0.0, 0.0);
+        c.paint().unwrap();
+        drop(c);
+        assert_eq!(surface.data().unwrap()[0..4], [0, 0, 0, 255]);
 
         let called_off = RenderTicket::default();
         called_off.cancel();
         assert!(context.block_on(pdf.render_later(0, 0, (60, 80), 0.1, Urgency::Now, called_off)).is_none());
         assert!(context.block_on(pdf.render_later(7, 0, (60, 80), 0.1, Urgency::Now, RenderTicket::default())).unwrap().is_err());
+    }
+
+    #[test]
+    fn only_a_memory_file_sealed_against_shrinking_and_big_enough_is_mapped() {
+        use std::os::fd::FromRawFd;
+        let file = |len: i64, seals: i32| unsafe {
+            let fd = OwnedFd::from_raw_fd(libc::memfd_create(c"test".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING));
+            assert_eq!(libc::ftruncate(fd.as_raw_fd(), len), 0);
+            if seals != 0 {
+                assert_eq!(libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals), 0);
+            }
+            fd
+        };
+        assert!(MappedPixels::map(&file(4096, 0), 4096).is_err(), "could shrink");
+        assert!(MappedPixels::map(&file(1024, libc::F_SEAL_SHRINK), 4096).is_err(), "too small");
+        assert!(MappedPixels::map(&file(4096, libc::F_SEAL_SHRINK), 0).is_err());
+        let mut pixels = MappedPixels::map(&file(4096, libc::F_SEAL_SHRINK | libc::F_SEAL_WRITE), 4096).unwrap();
+        pixels.as_mut()[4095] = 7;
+        assert_eq!(pixels.as_mut().len(), 4096);
     }
 
     #[test]

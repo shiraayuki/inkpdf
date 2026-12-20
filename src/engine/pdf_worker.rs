@@ -16,6 +16,7 @@
 //! to the one path it was told to write to.
 
 use std::io::{Write, stdin, stdout};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -26,7 +27,7 @@ use gtk::glib;
 use crate::engine::document::Document;
 use crate::engine::sandbox;
 use crate::engine::worker_protocol::{
-    ExportRequest, ExportResponse, OutlineEntry, RenderRequest, RenderResponse, read_message, write_message,
+    ExportRequest, ExportResponse, OutlineEntry, RenderRequest, RenderResponse, read_message, send_fd, write_message,
 };
 
 pub const RENDER_WORKER_ARG: &str = "--pdf-render-worker";
@@ -133,6 +134,19 @@ pub fn run_render_worker() -> ! {
                 let _ = write_message(&mut stdout, &resp, &[]);
             }
             RenderRequest::RenderPage { page_index, width, height, zoom } => {
+                // Into a memory file handed over whole, if it can be made;
+                // else through the stream. Either way the byte that may
+                // carry the file comes first.
+                if let Ok((file, stride)) = render_to_memory_file(doc.as_ref(), page_index, width, height, zoom) {
+                    if send_fd(std::io::stdout().as_raw_fd(), Some(&file)).is_err() {
+                        std::process::exit(0);
+                    }
+                    let _ = write_message(&mut stdout, &RenderResponse::Rendered { width, height, stride }, &[]);
+                    continue;
+                }
+                if send_fd(std::io::stdout().as_raw_fd(), None).is_err() {
+                    std::process::exit(0);
+                }
                 match render_one_page(doc.as_ref(), page_index, width, height, zoom) {
                     Ok(mut surface) => {
                         let header = RenderResponse::Rendered {
@@ -289,18 +303,72 @@ fn render_one_page(
     height: i32,
     zoom: f64,
 ) -> Result<cairo::ImageSurface> {
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)?;
+    paint_page(doc, page_index, &surface, zoom)?;
+    Ok(surface)
+}
+
+/// Paints page `page_index` of `doc` onto `surface` at `zoom`, on white.
+fn paint_page(doc: Option<&poppler::Document>, page_index: usize, surface: &cairo::ImageSurface, zoom: f64) -> Result<()> {
     let doc = doc.ok_or_else(|| anyhow::anyhow!("no PDF loaded"))?;
     let page = doc.page(page_index as i32).ok_or_else(|| anyhow::anyhow!("page index out of range"))?;
-    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)?;
     {
-        let c = cairo::Context::new(&surface)?;
+        let c = cairo::Context::new(surface)?;
         c.set_source_rgb(1.0, 1.0, 1.0);
         c.paint()?;
         c.scale(zoom, zoom);
         page.render(&c);
     }
     surface.flush();
-    Ok(surface)
+    Ok(())
+}
+
+/// Renders the page into a fresh memory file, so the pixels reach the main
+/// process without being copied (see `worker_protocol::MappedPixels`):
+/// returned sealed - it can no longer be written, grown or shrunk - with
+/// its stride.
+fn render_to_memory_file(
+    doc: Option<&poppler::Document>,
+    page_index: usize,
+    width: i32,
+    height: i32,
+    zoom: f64,
+) -> Result<(OwnedFd, i32)> {
+    let stride = cairo::Format::ARgb32.stride_for_width(width.max(0) as u32)?;
+    let len = stride as usize * height.max(0) as usize;
+    if width <= 0 || height <= 0 {
+        bail!("nothing to render");
+    }
+    // SAFETY: memfd_create/ftruncate/mmap/fcntl on a descriptor owned here;
+    // the surface over the mapping is finished before it is unmapped.
+    unsafe {
+        let raw = libc::memfd_create(c"inkpdf-page".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING);
+        if raw < 0 {
+            bail!("memfd_create: {}", std::io::Error::last_os_error());
+        }
+        let file = OwnedFd::from_raw_fd(raw);
+        if libc::ftruncate(file.as_raw_fd(), len as libc::off_t) != 0 {
+            bail!("ftruncate: {}", std::io::Error::last_os_error());
+        }
+        let map = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, file.as_raw_fd(), 0);
+        if map == libc::MAP_FAILED {
+            bail!("mmap: {}", std::io::Error::last_os_error());
+        }
+        let painted = cairo::ImageSurface::create_for_data_unsafe(map.cast(), cairo::Format::ARgb32, width, height, stride)
+            .map_err(anyhow::Error::from)
+            .and_then(|surface| {
+                let painted = paint_page(doc, page_index, &surface, zoom);
+                surface.finish();
+                painted
+            });
+        libc::munmap(map, len);
+        painted?;
+        let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL;
+        if libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) != 0 {
+            bail!("sealing: {}", std::io::Error::last_os_error());
+        }
+        Ok((file, stride))
+    }
 }
 
 /// Entry point when re-invoked with [`EXPORT_WORKER_ARG`]. Sandboxed with
