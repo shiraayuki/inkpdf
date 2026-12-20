@@ -2245,6 +2245,7 @@ impl Canvas {
         }
 
         let mut st = self.state.borrow_mut();
+        let grid = (st.snap.enabled && !st.alt).then_some(st.snap);
         let State { doc, dragging, .. } = &mut *st;
         if let Some(ds) = dragging {
             match ds.kind {
@@ -2257,8 +2258,8 @@ impl Canvas {
                     // Keep the whole box on the page so it can't slip behind it. Always
                     // translates from `orig` (the pre-drag snapshot) so repeated clamping
                     // never accumulates drift.
-                    let (bx, by, bw, bh) = annotation_bounds(&ds.orig);
-                    let (dx, dy) = clamp_translate(bx, by, bw, bh, offset_x / zoom, offset_y / zoom, pw, ph);
+                    let bounds = annotation_bounds(&ds.orig);
+                    let (dx, dy) = snapped_move(grid, bounds, (offset_x / zoom, offset_y / zoom), (pw, ph));
                     ds.annotation.kind = translate_annotation(&ds.orig, dx, dy);
                 }
                 DragKind::Resize { start, orig_dist, orig_size } => {
@@ -2531,6 +2532,7 @@ impl Canvas {
 
         let mut st = self.state.borrow_mut();
         let keep_proportions = st.shift;
+        let grid = (st.snap.enabled && !st.alt).then_some(st.snap);
         let State { doc, lasso_op, .. } = &mut *st;
         match lasso_op {
             Some(LassoOp::Scale { page, orig, lifted, bounds, corner, uniform }) => {
@@ -2539,7 +2541,12 @@ impl Canvas {
                 let corners = frame_corners(*bounds);
                 let handle = corners[*corner];
                 let anchor = corners[3 - *corner];
-                let pointer = (handle.0 + offset_x / zoom, handle.1 + offset_y / zoom);
+                let mut pointer = (handle.0 + offset_x / zoom, handle.1 + offset_y / zoom);
+                // The dragged corner lands on the grid; the opposite one
+                // stays where it is.
+                if let Some(grid) = grid {
+                    pointer = grid.point(pointer, (pw, ph));
+                }
                 let (sx, sy) = scale_factors(handle, anchor, pointer, *uniform || keep_proportions, (pw, ph));
                 for (annotation, orig_kind) in lifted.iter_mut().zip(orig.iter()) {
                     annotation.kind = scale_annotation(orig_kind, anchor, sx, sy);
@@ -2562,8 +2569,8 @@ impl Canvas {
             Some(LassoOp::Move { page, orig, lifted }) => {
                 let (pw, ph) =
                     doc.as_ref().and_then(|d| d.pages.get(*page)).map(|p| (p.width, p.height)).unwrap_or(A4);
-                let (bx, by, bw, bh) = union_bounds(orig);
-                let (dx, dy) = clamp_translate(bx, by, bw, bh, offset_x / zoom, offset_y / zoom, pw, ph);
+                let bounds = union_bounds(orig);
+                let (dx, dy) = snapped_move(grid, bounds, (offset_x / zoom, offset_y / zoom), (pw, ph));
                 for (annotation, orig_kind) in lifted.iter_mut().zip(orig.iter()) {
                     annotation.kind = translate_annotation(orig_kind, dx, dy);
                 }
@@ -4666,6 +4673,26 @@ fn clamp_translate(bx: f64, by: f64, bw: f64, bh: f64, dx: f64, dy: f64, pw: f64
     (dx.clamp(min_dx, max_dx), dy.clamp(min_dy, max_dy))
 }
 
+/// The translation that moves a box `(x, y, w, h)` by about `wanted`: kept on
+/// a `page`-sized page and, with a `grid`, adjusted so the box's top-left
+/// corner lands on a grid line.
+fn snapped_move(
+    grid: Option<SnapGrid>,
+    (bx, by, bw, bh): (f64, f64, f64, f64),
+    wanted: (f64, f64),
+    page: (f64, f64),
+) -> (f64, f64) {
+    let (dx, dy) = clamp_translate(bx, by, bw, bh, wanted.0, wanted.1, page.0, page.1);
+    match grid {
+        Some(grid) => {
+            let x = grid.coord(bx + dx, (page.0 - bw).max(0.0));
+            let y = grid.coord(by + dy, (page.1 - bh).max(0.0));
+            (x - bx, y - by)
+        }
+        None => (dx, dy),
+    }
+}
+
 /// Combined bounding box (x, y, w, h) of several annotation kinds, e.g. for
 /// clamping a Lasso group-move so the whole group stays on the page.
 fn union_bounds(kinds: &[AnnotationKind]) -> (f64, f64, f64, f64) {
@@ -5454,6 +5481,20 @@ mod tests {
         let shifted = SnapGrid { enabled: true, size: 10.0, offset: 4.0 };
         assert_eq!(shifted.coord(11.0, 100.0), 14.0);
         assert_eq!(shifted.coord(1.0, 100.0), 4.0);
+    }
+
+    #[test]
+    fn snapped_move_puts_the_top_left_corner_on_the_grid() {
+        let grid = SnapGrid { enabled: true, size: 10.0, offset: 0.0 };
+        let page = (200.0, 200.0);
+        let bounds = (13.0, 27.0, 40.0, 5.0);
+        // Free: exactly as dragged.
+        assert_eq!(snapped_move(None, bounds, (6.0, 2.0), page), (6.0, 2.0));
+        // Snapped: 19 -> 20, 29 -> 30.
+        assert_eq!(snapped_move(Some(grid), bounds, (6.0, 2.0), page), (7.0, 3.0));
+        // Near the right edge the last grid line that still fits wins:
+        // x may go up to 160, and 160 is on the grid.
+        assert_eq!(snapped_move(Some(grid), bounds, (500.0, 0.0), page).0, 147.0);
     }
 
     #[test]
