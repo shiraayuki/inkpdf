@@ -278,6 +278,10 @@ preferencespage.rl-prefs switch:checked > slider { background-color: @rl_on_ink;
   box-shadow: none;
 }
 
+.rl-form { padding: 10px; }
+.rl-form-title { font-weight: 600; }
+.rl-hint.rl-error { color: @rl_accent; font-weight: 500; }
+
 popover.rl-menu > contents {
   background-color: @rl_chrome;
   color: @rl_ink;

@@ -523,6 +523,65 @@ impl WindowUi {
         self.persist_settings();
     }
 
+    /// Writes a new note to `path`: one blank page in the ruling new pages
+    /// get. Opened from the file browser, saving then writes straight to it.
+    pub(crate) fn create_note(&self, path: &Path) -> anyhow::Result<()> {
+        let mut model = Document::new();
+        model.insert_blank_page(0, A4.0, A4.1, Color::WHITE, self.canvas.blank_pattern(), self.canvas.pattern_spacing());
+        storage::save(&model, path)
+    }
+
+    /// Tells the user something went wrong, in a dialog.
+    pub(crate) fn report_error(&self, message: &str) {
+        show_error(&self.window, message);
+    }
+
+    /// The file or folder `from` was renamed to `to`: tabs saved in it (or
+    /// under it) save to the new place, a tab named after its file takes
+    /// the new name, and pinned folders follow.
+    pub(crate) fn path_moved(&self, from: &Path, to: &Path) {
+        for tab in self.tabs.borrow_mut().iter_mut() {
+            let Some(new) = tab.save_path.as_deref().and_then(|p| moved_path(p, from, to)) else {
+                continue;
+            };
+            if tab.save_path.as_deref().is_some_and(|old| tab.label == file_label(old)) {
+                tab.label = file_label(&new);
+            }
+            tab.save_path = Some(new);
+        }
+        let changed = {
+            let mut places = self.places.borrow_mut();
+            let mut changed = false;
+            for place in places.iter_mut() {
+                if let Some(new) = moved_path(place, from, to) {
+                    *place = new;
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if changed {
+            self.persist_settings();
+        }
+        self.sync_title();
+    }
+
+    /// The file or folder `path` went to the trash: tabs saved in it forget
+    /// their file - they stay open, and saving asks where to - and pinned
+    /// folders in it are taken out of Places.
+    pub(crate) fn path_trashed(&self, path: &Path) {
+        for tab in self.tabs.borrow_mut().iter_mut() {
+            if tab.save_path.as_deref().is_some_and(|p| p.starts_with(path)) {
+                tab.save_path = None;
+            }
+        }
+        let before = self.places.borrow().len();
+        self.places.borrow_mut().retain(|p| !p.starts_with(path));
+        if self.places.borrow().len() != before {
+            self.persist_settings();
+        }
+    }
+
     /// Whether the file browser lists hidden folders and files.
     pub(crate) fn show_hidden(&self) -> bool {
         self.show_hidden.get()
@@ -2287,6 +2346,13 @@ fn show_error(window: &adw::ApplicationWindow, message: &str) {
     dialog.show(Some(window));
 }
 
+/// Where `path` is after `from` was renamed to `to`, if it was `from` or
+/// inside it.
+fn moved_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    Some(if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) })
+}
+
 fn file_label(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -2332,4 +2398,18 @@ pub(crate) fn show_menu(anchor: &impl IsA<gtk::Widget>, items: Vec<MenuItem>) {
     popover.set_parent(anchor);
     popover.connect_closed(|p| p.unparent());
     popover.popup();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_renamed_folder_takes_the_paths_inside_it_along() {
+        let (from, to) = (Path::new("/u/Analysis"), Path::new("/u/Analysis I"));
+        assert_eq!(moved_path(from, from, to), Some(to.to_path_buf()));
+        assert_eq!(moved_path(Path::new("/u/Analysis/VL3.inkpdf"), from, to), Some(to.join("VL3.inkpdf")));
+        // A sibling that merely starts with the same letters stays.
+        assert_eq!(moved_path(Path::new("/u/Analysis2/x.inkpdf"), from, to), None);
+    }
 }

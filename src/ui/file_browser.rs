@@ -3,18 +3,21 @@
 //! them the current folder - a clickable path ("Home > Uni > Analysis")
 //! that says where you are, then its folders and its documents in two
 //! groups. Pick a `.pdf`/`.inkpdf` file and it opens straight into a tab,
-//! no dialog.
+//! no dialog. New folders and notes are made here too, and entries can be
+//! renamed or moved to the trash.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gtk::glib;
+use gtk::{gio, glib};
 use gtk::prelude::*;
 
 use crate::engine::document::FILE_EXTENSION;
 use crate::ui::canvas::Relative;
-use crate::ui::widgets::{ROW_GAP, caption, hint, icon_button, list_row, section, tab_column};
+use crate::ui::widgets::{
+    ROW_GAP, caption, hint, icon_button, list_row, outline_button, section, tab_column, text_button,
+};
 use crate::ui::window::{MenuItem, WindowUi, add_secondary_click, show_menu};
 
 pub struct FileBrowser {
@@ -39,6 +42,8 @@ struct Browser {
     history: RefCell<Vec<PathBuf>>,
     /// Pins the current folder to Places, or unpins it.
     pin: gtk::Button,
+    /// Makes a new folder or note in the current folder.
+    add: gtk::Button,
 }
 
 impl FileBrowser {
@@ -64,12 +69,16 @@ impl FileBrowser {
         let pin = icon_button("non-starred-symbolic", "Add this folder to Places");
         pin.add_css_class("rl-small");
         pin.set_valign(gtk::Align::Center);
+        let add = icon_button("list-add-symbolic", "New folder or note");
+        add.add_css_class("rl-small");
+        add.set_valign(gtk::Align::Center);
 
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         header.add_css_class("rl-location");
         header.append(&back);
         header.append(&crumbs_scroller);
         header.append(&pin);
+        header.append(&add);
 
         let entries = gtk::Box::new(gtk::Orientation::Vertical, 0);
         // External = scrolls without a visible bar, which would otherwise
@@ -100,6 +109,7 @@ impl FileBrowser {
             back,
             history: RefCell::new(Vec::new()),
             pin,
+            add,
         });
         {
             let this = browser.clone();
@@ -127,6 +137,13 @@ impl FileBrowser {
                 let dir = this.dir.borrow().clone();
                 let pinned = this.ui.places().contains(&dir);
                 this.set_pinned(&dir, !pinned);
+            });
+        }
+        {
+            let this = browser.clone();
+            browser.add.connect_clicked(move |add| {
+                let dir = this.dir.borrow().clone();
+                show_menu(add, this.create_menu(add.upcast_ref(), &dir, ""));
             });
         }
         browser.show();
@@ -253,7 +270,7 @@ impl Browser {
                 let anchor = row.downgrade();
                 add_secondary_click(&row, move || {
                     if let Some(anchor) = anchor.upgrade() {
-                        show_menu(&anchor, this.entry_menu(&path, is_dir));
+                        show_menu(&anchor, this.entry_menu(anchor.upcast_ref(), &path, is_dir));
                     }
                 });
             }
@@ -294,13 +311,19 @@ impl Browser {
     /// pinned; a document can be opened in a tab of its own (a plain click
     /// may reuse the current tab), and a PDF can also be inserted into the
     /// document that is open.
-    fn entry_menu(self: &Rc<Self>, path: &Path, is_dir: bool) -> Vec<MenuItem> {
+    fn entry_menu(self: &Rc<Self>, anchor: &gtk::Widget, path: &Path, is_dir: bool) -> Vec<MenuItem> {
         if is_dir {
             let pinned = self.ui.places().contains(&path.to_path_buf());
-            let this = self.clone();
-            let path = path.to_path_buf();
             let label = if pinned { "Remove from Places" } else { "Add to Places" };
-            return vec![(label, true, Box::new(move || this.set_pinned(&path, !pinned)))];
+            let pin = {
+                let this = self.clone();
+                let path = path.to_path_buf();
+                move || this.set_pinned(&path, !pinned)
+            };
+            let mut items: Vec<MenuItem> = vec![(label, true, Box::new(pin))];
+            items.extend(self.create_menu(anchor, path, " here"));
+            items.extend(self.change_menu(anchor, path, true));
+            return items;
         }
 
         let open = {
@@ -324,8 +347,276 @@ impl Browser {
                 items.push((label, true, Box::new(move || ui.insert_pdf(&path, rel))));
             }
         }
+        items.extend(self.change_menu(anchor, path, false));
         items
     }
+
+    /// "New folder…" and "New note…" in `dir`, each asking for a name in a
+    /// form under `anchor`. `here`: added to the labels in a folder's menu.
+    fn create_menu(self: &Rc<Self>, anchor: &gtk::Widget, dir: &Path, here: &str) -> Vec<MenuItem> {
+        let (folder_label, note_label) = if here.is_empty() {
+            ("New folder\u{2026}", "New note\u{2026}")
+        } else {
+            ("New folder here\u{2026}", "New note here\u{2026}")
+        };
+        let folder = {
+            let this = self.clone();
+            let anchor = anchor.downgrade();
+            let dir = dir.to_path_buf();
+            move || {
+                let Some(anchor) = anchor.upgrade() else { return };
+                let place = place_name(&dir);
+                let check = {
+                    let dir = dir.clone();
+                    move |name: &str| {
+                        target_path(&dir, name, None, None).map(|_| format!("Made in \u{201c}{place}\u{201d}"))
+                    }
+                };
+                let make = {
+                    let this = this.clone();
+                    let dir = dir.clone();
+                    move |name: &str| {
+                        let path = target_path(&dir, name, None, None)?;
+                        std::fs::create_dir(&path).map_err(|e| format!("Could not make the folder: {e}"))?;
+                        let this = this.clone();
+                        glib::idle_add_local_once(move || this.show());
+                        Ok(())
+                    }
+                };
+                ask_name(&anchor, "New folder", "Create", "", check, make);
+            }
+        };
+        let note = {
+            let this = self.clone();
+            let anchor = anchor.downgrade();
+            let dir = dir.to_path_buf();
+            move || {
+                let Some(anchor) = anchor.upgrade() else { return };
+                let place = place_name(&dir);
+                let check = {
+                    let dir = dir.clone();
+                    move |name: &str| {
+                        target_path(&dir, name, Some(FILE_EXTENSION), None)
+                            .map(|path| format!("Saved as {} in \u{201c}{place}\u{201d}", folder_name(&path)))
+                    }
+                };
+                let make = {
+                    let this = this.clone();
+                    let dir = dir.clone();
+                    move |name: &str| {
+                        let path = target_path(&dir, name, Some(FILE_EXTENSION), None)?;
+                        this.ui.create_note(&path).map_err(|e| format!("Could not make the note: {e:#}"))?;
+                        // Opened once the form is gone.
+                        let this = this.clone();
+                        glib::idle_add_local_once(move || {
+                            this.ui.open_from_browser(&path, false);
+                            this.show();
+                        });
+                        Ok(())
+                    }
+                };
+                ask_name(&anchor, "New note", "Create", "", check, make);
+            }
+        };
+        vec![(folder_label, true, Box::new(folder)), (note_label, true, Box::new(note))]
+    }
+
+    /// "Rename…" and "Move to Trash" for the entry at `path`. A document
+    /// keeps its extension: only the name before it is asked for.
+    fn change_menu(self: &Rc<Self>, anchor: &gtk::Widget, path: &Path, is_dir: bool) -> Vec<MenuItem> {
+        let rename = {
+            let this = self.clone();
+            let anchor = anchor.downgrade();
+            let path = path.to_path_buf();
+            move || {
+                let Some(anchor) = anchor.upgrade() else { return };
+                let Some(dir) = path.parent().map(Path::to_path_buf) else { return };
+                let extension = (!is_dir).then(|| path.extension().map(|e| e.to_string_lossy().into_owned())).flatten();
+                let current = if extension.is_some() {
+                    path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+                } else {
+                    folder_name(&path)
+                };
+                let check = {
+                    let dir = dir.clone();
+                    let path = path.clone();
+                    let extension = extension.clone();
+                    move |name: &str| {
+                        let to = target_path(&dir, name, extension.as_deref(), Some(&path))?;
+                        Ok(if is_dir || to == path { String::new() } else { format!("Becomes {}", folder_name(&to)) })
+                    }
+                };
+                let apply = {
+                    let this = this.clone();
+                    let path = path.clone();
+                    move |name: &str| {
+                        let to = target_path(&dir, name, extension.as_deref(), Some(&path))?;
+                        if to != path {
+                            std::fs::rename(&path, &to).map_err(|e| format!("Could not rename it: {e}"))?;
+                        }
+                        let this = this.clone();
+                        let path = path.clone();
+                        glib::idle_add_local_once(move || {
+                            this.ui.path_moved(&path, &to);
+                            this.show();
+                        });
+                        Ok(())
+                    }
+                };
+                let title = if is_dir { "Rename folder" } else { "Rename document" };
+                ask_name(&anchor, title, "Rename", &current, check, apply);
+            }
+        };
+        let trash = {
+            let this = self.clone();
+            let path = path.to_path_buf();
+            move || match gio::File::for_path(&path).trash(None::<&gio::Cancellable>) {
+                Ok(()) => {
+                    this.ui.path_trashed(&path);
+                    this.show();
+                }
+                Err(e) => this.ui.report_error(&format!("Could not move {} to the trash: {e}", folder_name(&path))),
+            }
+        };
+        vec![("Rename\u{2026}", true, Box::new(rename)), ("Move to Trash", true, Box::new(trash))]
+    }
+}
+
+/// The path an entry named `name` gets in `dir`, for a new one or for
+/// `current` renamed. `extension`: a document's, added unless typed. Err:
+/// why the name can't be used, to show under the field.
+fn target_path(dir: &Path, name: &str, extension: Option<&str>, current: Option<&Path>) -> Result<PathBuf, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Type a name.".to_string());
+    }
+    if name.contains(['/', '\0']) {
+        return Err("A name can't contain \u{201c}/\u{201d}.".to_string());
+    }
+    if name == "." || name == ".." {
+        return Err("That name can't be used.".to_string());
+    }
+    let file = match extension {
+        Some(ext)
+            if !Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) =>
+        {
+            format!("{name}.{ext}")
+        }
+        _ => name.to_string(),
+    };
+    let path = dir.join(&file);
+    if current != Some(path.as_path()) && path.symlink_metadata().is_ok() {
+        return Err(format!("\u{201c}{file}\u{201d} is already here."));
+    }
+    Ok(path)
+}
+
+/// Pops up a small form under `anchor` asking for a name: `title`, the
+/// field (filled with `text`, all of it selected), a line under it and the
+/// buttons. The line says what `check` makes of the name as it is typed -
+/// where it will go, or why it can't be used, and then `action` can't be
+/// pressed. Enter or `action` runs `apply`; its error is shown in the line,
+/// else the form closes.
+fn ask_name(
+    anchor: &gtk::Widget,
+    title: &str,
+    action: &str,
+    text: &str,
+    check: impl Fn(&str) -> Result<String, String> + 'static,
+    apply: impl Fn(&str) -> Result<(), String> + 'static,
+) {
+    let heading = gtk::Label::new(Some(title));
+    heading.set_xalign(0.0);
+    heading.add_css_class("rl-form-title");
+    let entry = gtk::Entry::builder().text(text).width_chars(26).build();
+    entry.add_css_class("rl-entry");
+    entry.update_property(&[gtk::accessible::Property::Label("Name")]);
+    let line = gtk::Label::new(None);
+    line.set_xalign(0.0);
+    line.set_wrap(true);
+    line.set_max_width_chars(30);
+    line.add_css_class("rl-hint");
+    let cancel = outline_button("Cancel");
+    let confirm = text_button(action);
+    confirm.add_css_class("rl-accent");
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    buttons.set_halign(gtk::Align::End);
+    buttons.append(&cancel);
+    buttons.append(&confirm);
+    let form = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    form.add_css_class("rl-form");
+    form.append(&heading);
+    form.append(&entry);
+    form.append(&line);
+    form.append(&buttons);
+
+    let popover = gtk::Popover::builder().child(&form).autohide(true).has_arrow(false).build();
+    popover.add_css_class("rl-menu");
+    popover.set_parent(anchor);
+    popover.connect_closed(|p| p.unparent());
+
+    let check = Rc::new(check);
+    let show_check = {
+        let check = check.clone();
+        let line = line.clone();
+        let confirm = confirm.clone();
+        move |name: &str| {
+            // Nothing typed yet is no mistake to point out.
+            if name.trim().is_empty() {
+                show_verdict(&line, Ok(""));
+                confirm.set_sensitive(false);
+                return;
+            }
+            let verdict = check(name);
+            show_verdict(&line, verdict.as_ref().map(String::as_str).map_err(String::as_str));
+            confirm.set_sensitive(verdict.is_ok());
+        }
+    };
+    show_check(text);
+    entry.connect_changed(move |entry| show_check(&entry.text()));
+    let submit = {
+        let popover = popover.clone();
+        let entry = entry.clone();
+        let line = line.clone();
+        move || {
+            let name = entry.text().to_string();
+            if check(&name).is_err() {
+                return;
+            }
+            match apply(&name) {
+                Ok(()) => popover.popdown(),
+                Err(e) => show_verdict(&line, Err(&e)),
+            }
+        }
+    };
+    let submit = Rc::new(submit);
+    {
+        let submit = submit.clone();
+        entry.connect_activate(move |_| submit());
+    }
+    confirm.connect_clicked(move |_| submit());
+    {
+        let popover = popover.clone();
+        cancel.connect_clicked(move |_| popover.popdown());
+    }
+    popover.popup();
+    entry.grab_focus();
+    entry.select_region(0, -1);
+}
+
+/// Shows under a name field where the entry will go, or what is wrong.
+fn show_verdict(line: &gtk::Label, verdict: Result<&str, &str>) {
+    match verdict {
+        Ok(note) => {
+            line.remove_css_class("rl-error");
+            line.set_text(note);
+        }
+        Err(problem) => {
+            line.add_css_class("rl-error");
+            line.set_text(problem);
+        }
+    }
+    line.set_visible(!line.text().is_empty());
 }
 
 /// A folder in the list: its name, how much is in it, and an arrow that
@@ -424,6 +715,12 @@ fn clear(list: &gtk::Box) {
     while let Some(child) = list.first_child() {
         list.remove(&child);
     }
+}
+
+/// What a folder is called where it is named to the user: Home for the
+/// home folder (as in the path above the list), else its name.
+fn place_name(dir: &Path) -> String {
+    if dir == glib::home_dir() { "Home".to_string() } else { folder_name(dir) }
 }
 
 /// The last component of `path` for display; the whole path if it has none
@@ -557,5 +854,34 @@ mod tests {
             vec![".hidden/", "asubdir/", "linked/", "zsubdir/", ".secret.pdf", "doc.inkpdf", "linked.pdf", "notes.pdf"]
         );
         assert_eq!(counts, (shown.len(), all.len()));
+    }
+
+    #[test]
+    fn a_name_is_checked_and_a_note_gets_its_extension() {
+        let root = std::env::temp_dir().join(format!("inkpdf-name-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("Klausur")).unwrap();
+        std::fs::write(root.join("VL3.inkpdf"), b"").unwrap();
+        std::fs::write(root.join("Skript.pdf"), b"").unwrap();
+        let ink = Some(FILE_EXTENSION);
+
+        let new_note = target_path(&root, "  VL4  ", ink, None);
+        let typed_extension = target_path(&root, "VL4.INKPDF", ink, None);
+        let taken_note = target_path(&root, "VL3", ink, None);
+        let taken_folder = target_path(&root, "Klausur", None, None);
+        let empty = target_path(&root, "   ", None, None);
+        let slash = target_path(&root, "a/b", None, None);
+        let dots = target_path(&root, "..", None, None);
+        // Renaming to its own name, or keeping the extension, is no clash.
+        let same = target_path(&root, "Skript", Some("pdf"), Some(&root.join("Skript.pdf")));
+        let renamed = target_path(&root, "Skript 2", Some("pdf"), Some(&root.join("Skript.pdf")));
+        std::fs::remove_dir_all(&root).ok();
+
+        assert_eq!(new_note, Ok(root.join("VL4.inkpdf")));
+        assert_eq!(typed_extension, Ok(root.join("VL4.INKPDF")));
+        assert!(taken_note.unwrap_err().contains("VL3.inkpdf"));
+        assert!(taken_folder.is_err());
+        assert!(empty.is_err() && slash.is_err() && dots.is_err());
+        assert_eq!(same, Ok(root.join("Skript.pdf")));
+        assert_eq!(renamed, Ok(root.join("Skript 2.pdf")));
     }
 }
