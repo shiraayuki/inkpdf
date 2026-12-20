@@ -17,7 +17,7 @@ use crate::ui::file_browser::FileBrowser;
 use crate::ui::canvas::SnapGrid;
 use crate::ui::style;
 use crate::ui::widgets::{
-    PAD, ROW_GAP, flare, mono, outline_button, section, segmented, separator, setting_row, stepper, tab_column,
+    PAD, ROW_GAP, flare, icon_button, mono, outline_button, section, segmented, separator, setting_row, stepper, tab_column,
 };
 use crate::ui::window::{WindowUi, add_secondary_click, set_dark, show_menu};
 
@@ -174,13 +174,100 @@ fn switch_row(title: &str, active: bool, on_toggle: impl Fn(bool) + 'static) -> 
     row
 }
 
-/// A number row with - / + buttons; `on_change` runs on every change.
-fn number_row(title: &str, min: f64, max: f64, value: f64, on_change: impl Fn(f64) + 'static) -> adw::SpinRow {
-    let row = adw::SpinRow::with_range(min, max, 1.0);
-    row.set_title(title);
-    row.set_value(value);
-    row.adjustment().connect_value_changed(move |adjustment| on_change(adjustment.value()));
-    row
+/// A settings row holding a whole number: - and + either side of a field
+/// you can also type into.
+#[derive(Clone)]
+struct NumberRow {
+    row: adw::ActionRow,
+    adjustment: gtk::Adjustment,
+}
+
+impl NumberRow {
+    fn value(&self) -> f64 {
+        self.adjustment.value()
+    }
+
+    fn set_value(&self, value: f64) {
+        self.adjustment.set_value(value);
+    }
+
+    fn set_sensitive(&self, sensitive: bool) {
+        self.row.set_sensitive(sensitive);
+    }
+}
+
+/// A `NumberRow` from `min` to `max`; `on_change` runs on every change.
+fn number_row(title: &str, min: f64, max: f64, value: f64, on_change: impl Fn(f64) + 'static) -> NumberRow {
+    let adjustment = gtk::Adjustment::new(value, min, max, 1.0, 10.0, 0.0);
+    let minus = icon_button("list-remove-symbolic", "Decrease");
+    let plus = icon_button("list-add-symbolic", "Increase");
+    for button in [&minus, &plus] {
+        button.add_css_class("rl-step");
+        button.set_valign(gtk::Align::Center);
+    }
+    let field = gtk::Entry::builder().width_chars(3).max_width_chars(3).xalign(0.5).valign(gtk::Align::Center).build();
+    field.add_css_class("rl-number-field");
+    field.update_property(&[gtk::accessible::Property::Label(title)]);
+
+    let show = {
+        let (field, minus, plus) = (field.clone(), minus.clone(), plus.clone());
+        move |adjustment: &gtk::Adjustment| {
+            let value = adjustment.value();
+            field.set_text(&format!("{value:.0}"));
+            minus.set_sensitive(value > adjustment.lower());
+            plus.set_sensitive(value < adjustment.upper());
+        }
+    };
+    show(&adjustment);
+    adjustment.connect_value_changed(move |adjustment| {
+        show(adjustment);
+        on_change(adjustment.value());
+    });
+    {
+        let adjustment = adjustment.clone();
+        minus.connect_clicked(move |_| adjustment.set_value(adjustment.value() - 1.0));
+    }
+    {
+        let adjustment = adjustment.clone();
+        plus.connect_clicked(move |_| adjustment.set_value(adjustment.value() + 1.0));
+    }
+    // A typed number counts on Enter or when the field loses focus; one
+    // that doesn't parse puts the current value back.
+    let commit = {
+        let adjustment = adjustment.clone();
+        move |field: &gtk::Entry| match field.text().trim().parse::<f64>() {
+            Ok(typed) => {
+                adjustment.set_value(typed.round());
+                field.set_text(&format!("{:.0}", adjustment.value()));
+            }
+            Err(_) => field.set_text(&format!("{:.0}", adjustment.value())),
+        }
+    };
+    {
+        let commit = commit.clone();
+        field.connect_activate(move |field| commit(field));
+    }
+    {
+        // Clicking in selects the number, so typing replaces it.
+        let focus = gtk::EventControllerFocus::new();
+        let field_ref = field.clone();
+        focus.connect_enter(move |focus| {
+            if let Some(field) = focus.widget().and_downcast::<gtk::Entry>() {
+                gtk::glib::idle_add_local_once(move || field.select_region(0, -1));
+            }
+        });
+        focus.connect_leave(move |_| commit(&field_ref));
+        field.add_controller(focus);
+    }
+
+    let control = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    control.add_css_class("rl-number");
+    control.append(&minus);
+    control.append(&field);
+    control.append(&plus);
+    let row = adw::ActionRow::builder().title(title).build();
+    row.add_suffix(&control);
+    NumberRow { row, adjustment }
 }
 
 impl SettingsTab {
@@ -222,7 +309,7 @@ impl SettingsTab {
             })
         };
         saving.add(&autosave);
-        saving.add(&interval);
+        saving.add(&interval.row);
         page.add(&saving);
 
         // --- Selection
@@ -266,8 +353,8 @@ impl SettingsTab {
         };
         grid_group.add(&snap);
         grid_group.add(&show);
-        grid_group.add(&size);
-        grid_group.add(&offset);
+        grid_group.add(&size.row);
+        grid_group.add(&offset.row);
         grid_group.add(&straighten);
         page.add(&grid_group);
 

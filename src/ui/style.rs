@@ -231,6 +231,19 @@ preferencespage.rl-prefs list.boxed-list { border: 1px solid @rl_line; border-ra
 preferencespage.rl-prefs list.boxed-list > row { border-color: @rl_line; }
 preferencespage.rl-prefs switch:checked { background-color: @rl_ink; }
 preferencespage.rl-prefs switch:checked > slider { background-color: @rl_on_ink; }
+/* Number rows: - and + either side of a darker field. */
+.rl-number button.rl-btn.rl-step { min-width: 30px; min-height: 30px; border-radius: 15px; padding: 0; background-color: alpha(@rl_ink, 0.07); }
+.rl-number button.rl-btn.rl-step:hover { background-color: alpha(@rl_ink, 0.13); }
+.rl-number entry.rl-number-field {
+  background-color: @rl_desk;
+  border-radius: 8px;
+  min-height: 32px;
+  min-width: 0;
+  padding: 0 4px;
+  box-shadow: none;
+  outline: none;
+}
+.rl-number entry.rl-number-field:focus-within { box-shadow: inset 0 0 0 1px @rl_ink; }
 
 .rl-float scale { min-height: 44px; padding: 0; }
 .rl-float scale trough { min-height: 4px; border-radius: 2px; background-color: @rl_line; }
