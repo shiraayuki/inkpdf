@@ -166,7 +166,7 @@ button.rl-btn.rl-tab-close {
 
 /* The sidebar's section rail stands on the canvas color; the active
    section's button takes the panel's color and runs into it. */
-.rl-siderail { background-color: @rl_desk; padding: 12px 0 12px 11px; min-width: 49px; }
+.rl-siderail { background-color: @rl_desk; padding: 12px 0 12px 7px; min-width: 49px; }
 .rl-siderail image { -gtk-icon-size: 20px; }
 .rl-rail-item button.rl-btn {
   min-width: 49px;
