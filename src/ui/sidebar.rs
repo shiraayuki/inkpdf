@@ -313,6 +313,15 @@ impl SettingsTab {
         saving.add(&interval.row);
         page.add(&saving);
 
+        // --- Pen
+        let pen = adw::PreferencesGroup::builder().title("Pen").build();
+        let pressure = {
+            let canvas = canvas.clone();
+            switch_row("Pressure sensitivity", canvas.pressure_enabled(), move |on| canvas.set_pressure_enabled(on))
+        };
+        pen.add(&pressure);
+        page.add(&pen);
+
         // --- Selection
         let selection = adw::PreferencesGroup::builder().title("Selection").build();
         let touching = {
@@ -387,6 +396,7 @@ impl SettingsTab {
                 // handler, so following the canvas here cannot loop.
                 let grid = canvas.snap_grid();
                 touching.set_active(canvas.select_touching());
+                pressure.set_active(canvas.pressure_enabled());
                 snap.set_active(grid.enabled);
                 show.set_active(canvas.show_grid());
                 size.set_value(grid.size);

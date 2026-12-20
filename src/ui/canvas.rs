@@ -349,11 +349,13 @@ struct PenModel {
     started: Instant,
     last_time: f64,
     last_pos: (f64, f64),
+    last_pressure: f64,
     /// Accumulated idle time compressed out by `cap_time`.
     time_offset: f64,
-    /// Predicted tail so the preview keeps up with the cursor despite the
-    /// spring-model lag; never committed to the document.
-    prediction: Vec<(f64, f64)>,
+    /// Predicted tail (points with pressure) so the preview keeps up with
+    /// the cursor despite the spring-model lag; never committed to the
+    /// document.
+    prediction: Vec<((f64, f64), f64)>,
 }
 
 impl PenModel {
@@ -371,6 +373,7 @@ impl PenModel {
             started: Instant::now(),
             last_time: 0.0,
             last_pos: pos,
+            last_pressure: 1.0,
             time_offset: 0.0,
             prediction: Vec::new(),
         }
@@ -385,13 +388,21 @@ impl PenModel {
         capped
     }
 
-    /// Feeds one input event and returns the newly modeled points.
-    fn feed(&mut self, event_type: ModelerInputEventType, pos: (f64, f64), time: f64) -> Vec<(f64, f64)> {
+    /// Feeds one input event and returns the newly modeled points, each
+    /// with its (smoothed) pressure.
+    fn feed(
+        &mut self,
+        event_type: ModelerInputEventType,
+        pos: (f64, f64),
+        time: f64,
+        pressure: f64,
+    ) -> Vec<((f64, f64), f64)> {
         self.last_time = time;
         self.last_pos = pos;
+        self.last_pressure = pressure;
         self.modeler
-            .update(ModelerInput { event_type, pos, time, pressure: 1.0 })
-            .map(|out| out.iter().map(|r| r.pos).collect())
+            .update(ModelerInput { event_type, pos, time, pressure })
+            .map(|out| out.iter().map(|r| (r.pos, r.pressure)).collect())
             .unwrap_or_default()
     }
 
@@ -399,7 +410,7 @@ impl PenModel {
         self.prediction = self
             .modeler
             .predict()
-            .map(|out| out.iter().map(|r| r.pos).collect())
+            .map(|out| out.iter().map(|r| (r.pos, r.pressure)).collect())
             .unwrap_or_default();
     }
 }
@@ -407,7 +418,18 @@ impl PenModel {
 /// An in-progress drawing/erasing gesture (page-local coordinates in points).
 enum Draw {
     /// `marker`: drawn with the highlighter rather than the pen.
-    Stroke { page: usize, points: Vec<(f64, f64)>, color: Color, width: f64, model: Box<PenModel>, marker: bool },
+    /// `pressures`: the pen pressure at each point, kept only while
+    /// pressure sensitivity is on (`pressured`) - else the stroke is even.
+    Stroke {
+        page: usize,
+        points: Vec<(f64, f64)>,
+        pressures: Vec<f64>,
+        pressured: bool,
+        color: Color,
+        width: f64,
+        model: Box<PenModel>,
+        marker: bool,
+    },
     /// `origin`: where the press actually was, before `start` moved onto
     /// the grid - what the direction of a line is judged from.
     Shape {
@@ -542,6 +564,10 @@ struct State {
     snap: SnapGrid,
     /// Whether straight-ish pen and highlighter strokes are straightened.
     straighten: bool,
+    /// Whether pen strokes follow the stylus pressure (off: even width).
+    pressure_enabled: bool,
+    /// The stylus pressure of the latest pointer event (1 for a mouse).
+    pressure: f64,
     /// Whether the snap grid is drawn over the pages (on screen only).
     show_grid: bool,
     /// Rectangles and ellipses are drawn with equal sides: squares, circles.
@@ -711,6 +737,8 @@ impl Canvas {
             select_touching: true,
             snap: SnapGrid::default(),
             straighten: true,
+            pressure_enabled: false,
+            pressure: 1.0,
             show_grid: false,
             shape_regular: false,
             shift: false,
@@ -771,6 +799,7 @@ impl Canvas {
             let this = self.clone();
             drag.connect_drag_begin(move |gesture, x, y| {
                 this.note_modifiers(gesture.current_event_state());
+                this.note_pressure(gesture.current_event());
                 this.on_drag_begin(x, y);
             });
         }
@@ -778,6 +807,7 @@ impl Canvas {
             let this = self.clone();
             drag.connect_drag_update(move |gesture, ox, oy| {
                 this.note_modifiers(gesture.current_event_state());
+                this.note_pressure(gesture.current_event());
                 this.on_drag_update(ox, oy);
             });
         }
@@ -1308,6 +1338,16 @@ impl Canvas {
         self.area.queue_draw();
     }
 
+    pub fn pressure_enabled(&self) -> bool {
+        self.state.borrow().pressure_enabled
+    }
+
+    /// Whether new pen strokes follow the stylus pressure. Strokes already
+    /// drawn keep the widths they were drawn with.
+    pub fn set_pressure_enabled(&self, enabled: bool) {
+        self.state.borrow_mut().pressure_enabled = enabled;
+    }
+
     pub fn show_grid(&self) -> bool {
         self.state.borrow().show_grid
     }
@@ -1333,6 +1373,16 @@ impl Canvas {
         let mut st = self.state.borrow_mut();
         st.shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
         st.alt = modifiers.contains(gdk::ModifierType::ALT_MASK);
+    }
+
+    /// Notes the stylus pressure of `event`; devices without a pressure
+    /// axis (a mouse, a touchpad) count as full pressure.
+    fn note_pressure(&self, event: Option<gdk::Event>) {
+        let pressure = event
+            .and_then(|event| event.axis(gdk::AxisUse::Pressure))
+            .filter(|p| p.is_finite())
+            .map_or(1.0, |p| p.clamp(0.0, 1.0));
+        self.state.borrow_mut().pressure = pressure;
     }
 
     /// The snap grid, if snapping applies right now (enabled, Alt not held).
@@ -2874,9 +2924,13 @@ impl Canvas {
                     } else {
                         (st.pen_color, st.pen_width)
                     };
+                    let marker = tool == Tool::Marker;
+                    // The highlighter keeps an even width.
+                    let pressured = st.pressure_enabled && !marker;
                     let mut model = Box::new(PenModel::new((lx, ly)));
-                    let points = model.feed(ModelerInputEventType::Down, (lx, ly), 0.0);
-                    Draw::Stroke { page, points, color, width, model, marker: tool == Tool::Marker }
+                    let fed = model.feed(ModelerInputEventType::Down, (lx, ly), 0.0, st.pressure);
+                    let (points, pressures) = fed.into_iter().unzip();
+                    Draw::Stroke { page, points, pressures, pressured, color, width, model, marker }
                 }
                 Tool::Shape => {
                     // A shape starts on the grid; where it ends is free, so
@@ -2928,15 +2982,19 @@ impl Canvas {
         };
         match act {
             Act::Stroke(page) => {
+                let pressure = self.state.borrow().pressure;
                 if let Some((lx, ly)) = self.clamped_local(page, wx, wy)
-                    && let Some(Draw::Stroke { points, model, .. }) =
+                    && let Some(Draw::Stroke { points, pressures, model, .. }) =
                         self.state.borrow_mut().draw_op.as_mut()
                 {
                     let raw = model.started.elapsed().as_secs_f64();
                     let time = model.cap_time(raw);
                     // The modeler requires strictly increasing timestamps.
                     if time > model.last_time {
-                        points.extend(model.feed(ModelerInputEventType::Move, (lx, ly), time));
+                        for (point, p) in model.feed(ModelerInputEventType::Move, (lx, ly), time, pressure) {
+                            points.push(point);
+                            pressures.push(p);
+                        }
                         model.refresh_prediction();
                     }
                 }
@@ -2998,13 +3056,19 @@ impl Canvas {
             return;
         };
         match op {
-            Draw::Stroke { page, mut points, color, width, mut model, marker } => {
+            Draw::Stroke { page, mut points, mut pressures, pressured, color, width, mut model, marker } => {
                 let raw = model.started.elapsed().as_secs_f64();
                 let time = model.cap_time(raw).max(model.last_time + 1e-4);
-                let pos = model.last_pos;
-                points.extend(model.feed(ModelerInputEventType::Up, pos, time));
+                let (pos, pressure) = (model.last_pos, model.last_pressure);
+                for (point, p) in model.feed(ModelerInputEventType::Up, pos, time, pressure) {
+                    points.push(point);
+                    pressures.push(p);
+                }
                 if points.is_empty() {
                     return;
+                }
+                if !pressured {
+                    pressures.clear();
                 }
                 // A stroke meant as a straight line (an underline, a margin
                 // rule) becomes one. Pen lines also move onto the grid;
@@ -3018,10 +3082,12 @@ impl Canvas {
                     && let Some(page_size) = self.page_size(page)
                     && let Some(line) = straighten_stroke(&points, grid, page_size)
                 {
+                    // A straightened line is drawn evenly.
                     points = line;
+                    pressures.clear();
                 }
                 self.record_change();
-                self.push_annotation(page, AnnotationKind::Stroke(StrokeAnnotation { points, color, width }));
+                self.push_annotation(page, AnnotationKind::Stroke(StrokeAnnotation { points, color, width, pressures }));
             }
             Draw::Shape { page, shape, start, end, color, width, .. } => {
                 // Ignore accidental zero-size shapes.
@@ -4543,7 +4609,7 @@ fn measure_latex(size: f64, source: &str) -> (f64, f64) {
 fn draw_annotation(c: &cairo::Context, kind: &AnnotationKind) {
     match kind {
         AnnotationKind::Text(t) => draw_glyphs_with_math(c, t.x, t.y, t.size, &ann_glyphs(t)),
-        AnnotationKind::Stroke(s) => draw_stroke(c, &s.points, s.color, s.width),
+        AnnotationKind::Stroke(s) => draw_stroke(c, &s.points, &s.pressures, s.color, s.width),
         AnnotationKind::Shape(s) => draw_shape(c, s),
         AnnotationKind::Markdown(m) => {
             let _ = layout_and_draw_markdown(c, m.x, m.y, m.size, &m.source, true);
@@ -4811,9 +4877,14 @@ fn point_in_polygon(p: (f64, f64), poly: &[(f64, f64)]) -> bool {
 
 /// Draws a freehand stroke as a Catmull-Rom spline through the sampled points
 /// (rendered as cubic Béziers), so it looks smooth instead of polygonal.
-/// A single point renders as a dot.
-fn draw_stroke(c: &cairo::Context, points: &[(f64, f64)], color: Color, width: f64) {
+/// A single point renders as a dot. With a pressure per point the stroke's
+/// width follows it (see `draw_pressure_stroke`).
+fn draw_stroke(c: &cairo::Context, points: &[(f64, f64)], pressures: &[f64], color: Color, width: f64) {
     if points.is_empty() {
+        return;
+    }
+    if points.len() > 1 && pressures.len() == points.len() {
+        draw_pressure_stroke(c, points, pressures, color, width);
         return;
     }
     c.set_source_rgba(color.r, color.g, color.b, color.a);
@@ -4839,6 +4910,87 @@ fn draw_stroke(c: &cairo::Context, points: &[(f64, f64)], color: Color, width: f
         c.curve_to(c1.0, c1.1, c2.0, c2.1, p2.0, p2.1);
     }
     let _ = c.stroke();
+}
+
+/// The width of a pressure stroke at `pressure`: the full width at full
+/// pressure, never thinner than a fifth of it so a light touch still shows.
+fn pressure_width(width: f64, pressure: f64) -> f64 {
+    width * (0.2 + 0.8 * pressure.clamp(0.0, 1.0))
+}
+
+/// Points along the stroke's spline (the same Catmull-Rom curve
+/// `draw_stroke` draws), several per input segment, each with its width.
+fn pressure_samples(points: &[(f64, f64)], pressures: &[f64], width: f64) -> Vec<((f64, f64), f64)> {
+    const STEPS: usize = 4;
+    let mut out = vec![(points[0], pressure_width(width, pressures[0]))];
+    for i in 0..points.len() - 1 {
+        let p0 = points[i.saturating_sub(1)];
+        let p1 = points[i];
+        let p2 = points[i + 1];
+        let p3 = points[(i + 2).min(points.len() - 1)];
+        let c1 = (p1.0 + (p2.0 - p0.0) / 6.0, p1.1 + (p2.1 - p0.1) / 6.0);
+        let c2 = (p2.0 - (p3.0 - p1.0) / 6.0, p2.1 - (p3.1 - p1.1) / 6.0);
+        for step in 1..=STEPS {
+            let t = step as f64 / STEPS as f64;
+            let u = 1.0 - t;
+            let (a, b, cc, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+            let point = (
+                a * p1.0 + b * c1.0 + cc * c2.0 + d * p2.0,
+                a * p1.1 + b * c1.1 + cc * c2.1 + d * p2.1,
+            );
+            let pressure = pressures[i] + (pressures[i + 1] - pressures[i]) * t;
+            out.push((point, pressure_width(width, pressure)));
+        }
+    }
+    out
+}
+
+/// Draws a stroke whose width follows the pen pressure: the outline of the
+/// spline, offset by half the local width to either side, filled, with
+/// round ends. A translucent stroke is filled in one go so its overlaps
+/// don't darken.
+fn draw_pressure_stroke(c: &cairo::Context, points: &[(f64, f64)], pressures: &[f64], color: Color, width: f64) {
+    let samples = pressure_samples(points, pressures, width);
+    let normal = |i: usize| {
+        let (a, _) = samples[i.saturating_sub(1)];
+        let (b, _) = samples[(i + 1).min(samples.len() - 1)];
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = dx.hypot(dy);
+        if len < 1e-9 { (0.0, 0.0) } else { (-dy / len, dx / len) }
+    };
+    let translucent = color.a < 1.0;
+    if translucent {
+        c.push_group();
+        c.set_source_rgb(color.r, color.g, color.b);
+    } else {
+        c.set_source_rgba(color.r, color.g, color.b, color.a);
+    }
+    c.set_fill_rule(cairo::FillRule::Winding);
+    let offsets: Vec<((f64, f64), (f64, f64))> = (0..samples.len())
+        .map(|i| {
+            let ((x, y), w) = samples[i];
+            let (nx, ny) = normal(i);
+            let half = (w / 2.0).max(0.05);
+            ((x + nx * half, y + ny * half), (x - nx * half, y - ny * half))
+        })
+        .collect();
+    c.move_to(offsets[0].0.0, offsets[0].0.1);
+    for (left, _) in &offsets[1..] {
+        c.line_to(left.0, left.1);
+    }
+    for (_, right) in offsets.iter().rev() {
+        c.line_to(right.0, right.1);
+    }
+    c.close_path();
+    let _ = c.fill();
+    for &((x, y), w) in [samples[0], samples[samples.len() - 1]].iter() {
+        c.arc(x, y, (w / 2.0).max(0.05), 0.0, std::f64::consts::TAU);
+        let _ = c.fill();
+    }
+    if translucent {
+        let _ = c.pop_group_to_source();
+        let _ = c.paint_with_alpha(color.a);
+    }
 }
 
 /// Draws a rectangle, ellipse, or line outline.
@@ -5121,13 +5273,18 @@ fn draw_overlay(c: &cairo::Context, page: &Page, index: usize, zoom: f64, overla
     // Live preview of the in-progress pen stroke or shape.
     if let Some(draw) = overlay.drawing {
         match draw {
-            Draw::Stroke { page, points, color, width, model, .. } if *page == index => {
+            Draw::Stroke { page, points, pressures, pressured, color, width, model, .. } if *page == index => {
+                let pressures: &[f64] = if *pressured { pressures } else { &[] };
                 if model.prediction.is_empty() {
-                    draw_stroke(c, points, *color, *width);
+                    draw_stroke(c, points, pressures, *color, *width);
                 } else {
                     let mut with_tail = points.clone();
-                    with_tail.extend_from_slice(&model.prediction);
-                    draw_stroke(c, &with_tail, *color, *width);
+                    with_tail.extend(model.prediction.iter().map(|(point, _)| *point));
+                    let mut tail_pressures = pressures.to_vec();
+                    if *pressured {
+                        tail_pressures.extend(model.prediction.iter().map(|(_, p)| *p));
+                    }
+                    draw_stroke(c, &with_tail, &tail_pressures, *color, *width);
                 }
             }
             Draw::Shape { page, shape, start, end, color, width, .. } if *page == index => {
@@ -5218,22 +5375,44 @@ fn draw_caret(c: &cairo::Context, ed: &TextEdit, l: &TextLayout, zoom: f64) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn pressure_widths_stay_between_a_fifth_and_the_full_width() {
+        assert_eq!(pressure_width(10.0, 1.0), 10.0);
+        assert_eq!(pressure_width(10.0, 0.0), 2.0);
+        assert_eq!(pressure_width(10.0, 7.0), 10.0);
+        let samples = pressure_samples(&[(0.0, 0.0), (10.0, 0.0), (20.0, 0.0)], &[0.0, 0.5, 1.0], 10.0);
+        // The first point, then four per segment, ending on the last point.
+        assert_eq!(samples.len(), 9);
+        assert_eq!(samples[8].0, (20.0, 0.0));
+        assert!(samples.windows(2).all(|w| w[1].1 >= w[0].1), "width follows the rising pressure");
+    }
+
+    #[test]
+    fn strokes_saved_before_pressure_existed_still_load() {
+        let json = r#"{"points":[[0.0,0.0],[5.0,5.0]],"color":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"width":2.0}"#;
+        let stroke: StrokeAnnotation = serde_json::from_str(json).unwrap();
+        assert!(stroke.pressures.is_empty());
+        // An even stroke is written without the field.
+        assert!(!serde_json::to_string(&stroke).unwrap().contains("pressures"));
+    }
+
     /// Zig-zag input along a horizontal line must come out flatter than it went in.
     #[test]
     fn pen_model_smooths_jittery_input() {
         let mut model = PenModel::new((0.0, 0.0));
-        let mut points = model.feed(ModelerInputEventType::Down, (0.0, 0.0), 0.0);
+        let mut points = model.feed(ModelerInputEventType::Down, (0.0, 0.0), 0.0, 1.0);
         for i in 1..=20 {
             let jitter = if i % 2 == 0 { 0.8 } else { -0.8 };
             points.extend(model.feed(
                 ModelerInputEventType::Move,
                 (i as f64 * 2.0, jitter),
                 i as f64 * 0.01,
+                1.0,
             ));
         }
-        points.extend(model.feed(ModelerInputEventType::Up, (42.0, 0.0), 0.21));
+        points.extend(model.feed(ModelerInputEventType::Up, (42.0, 0.0), 0.21, 1.0));
         assert!(points.len() > 21, "modeler should upsample the input");
-        let max_dev = points.iter().map(|p| p.1.abs()).fold(0.0, f64::max);
+        let max_dev = points.iter().map(|(p, _)| p.1.abs()).fold(0.0, f64::max);
         assert!(max_dev < 0.5, "deviation {max_dev} should stay well below the 0.8 input jitter");
     }
 
@@ -5243,11 +5422,11 @@ mod tests {
     #[test]
     fn pen_model_survives_a_pause_while_drawing() {
         let mut model = PenModel::new((0.0, 0.0));
-        model.feed(ModelerInputEventType::Down, (0.0, 0.0), 0.0);
+        model.feed(ModelerInputEventType::Down, (0.0, 0.0), 0.0, 1.0);
         for i in 1..=5 {
             let raw = i as f64 * 0.01;
             let time = model.cap_time(raw);
-            model.feed(ModelerInputEventType::Move, (i as f64 * 2.0, 0.0), time);
+            model.feed(ModelerInputEventType::Move, (i as f64 * 2.0, 0.0), time, 1.0);
         }
 
         // 2 s pause with the button held, then the stroke continues.
@@ -5257,12 +5436,12 @@ mod tests {
             "the pause must be compressed, got a fed gap of {}",
             time - model.last_time
         );
-        let points = model.feed(ModelerInputEventType::Move, (12.0, 0.0), time);
+        let points = model.feed(ModelerInputEventType::Move, (12.0, 0.0), time, 1.0);
         assert!(!points.is_empty(), "stroke must keep producing points after a pause");
 
         // Later events stay on the compressed timeline (no re-frozen stroke).
         let time = model.cap_time(2.06);
-        let points = model.feed(ModelerInputEventType::Move, (14.0, 0.0), time);
+        let points = model.feed(ModelerInputEventType::Move, (14.0, 0.0), time, 1.0);
         assert!(!points.is_empty(), "stroke must still work on the event after the pause");
     }
 
@@ -5350,6 +5529,7 @@ mod tests {
                 points: vec![(10.0, 10.0), (50.0, 10.0)],
                 color: Color::BLACK,
                 width: 2.0,
+                pressures: Vec::new(),
             }),
         });
         page.annotations.push(Annotation {
@@ -5598,6 +5778,7 @@ mod tests {
             points: vec![(10.0, 10.0), (20.0, 30.0)],
             color: Color::BLACK,
             width: 3.0,
+            pressures: Vec::new(),
         });
         let AnnotationKind::Stroke(scaled) = scale_annotation(&stroke, (10.0, 10.0), 2.0, 0.5) else {
             panic!("kind changed");
@@ -6155,6 +6336,7 @@ mod tests {
             points: vec![(2.0, 5.0), (8.0, 1.0), (4.0, 9.0)],
             color: Color::BLACK,
             width: 2.0,
+            pressures: Vec::new(),
         });
         assert_eq!(annotation_bounds(&stroke), (2.0, 1.0, 6.0, 8.0));
 
@@ -6194,6 +6376,7 @@ mod tests {
             points: vec![(1.0, 1.0), (2.0, 2.0)],
             color: Color::BLACK,
             width: 2.0,
+            pressures: Vec::new(),
         });
         let AnnotationKind::Stroke(s) = translate_annotation(&stroke, 10.0, -1.0) else {
             unreachable!()
@@ -6240,6 +6423,7 @@ mod tests {
             points: vec![(10.0, 10.0), (20.0, 15.0)],
             color: Color::BLACK,
             width: 1.0,
+            pressures: Vec::new(),
         });
         assert_eq!(union_bounds(&[a, b]), (0.0, 0.0, 20.0, 15.0));
         assert_eq!(union_bounds(&[]), (0.0, 0.0, 0.0, 0.0));
@@ -6269,6 +6453,7 @@ mod tests {
             points: vec![(0.0, 0.0), (10.0, 0.0)],
             color: Color::BLACK,
             width: 2.0,
+            pressures: Vec::new(),
         });
         assert!(eraser_hits(&stroke, 5.0, 1.0, 1.0), "within radius+halfwidth");
         assert!(!eraser_hits(&stroke, 5.0, 10.0, 1.0), "too far");
@@ -6303,6 +6488,7 @@ mod tests {
                 points: vec![(10.0, 10.0), (200.0, 200.0)],
                 color: Color::BLACK,
                 width: 4.0,
+                pressures: Vec::new(),
             }),
         });
         let mut cache = HashMap::new();

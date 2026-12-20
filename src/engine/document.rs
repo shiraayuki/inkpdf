@@ -139,6 +139,12 @@ pub struct StrokeAnnotation {
     pub points: Vec<(f64, f64)>,
     pub color: Color,
     pub width: f64,
+    /// Pen pressure (0..1) at each point, for a stroke drawn with pressure
+    /// sensitivity on; empty for one of even width (and in files written
+    /// before pressure existed). Only used when it matches `points` in
+    /// length.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pressures: Vec<f64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
