@@ -482,6 +482,7 @@ dependencies = [
  "anyhow",
  "cairo-rs",
  "flate2",
+ "futures-channel",
  "gtk4",
  "ink-stroke-modeler-rs",
  "landlock",

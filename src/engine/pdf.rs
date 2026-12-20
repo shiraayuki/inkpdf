@@ -1,7 +1,8 @@
-use std::cell::RefCell;
+use std::future::Future;
 use std::io::{BufReader, BufWriter};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail};
 use gtk::cairo;
@@ -34,14 +35,77 @@ impl PageText {
     }
 }
 
+/// A page rendered by a worker: ARGB32 pixels, `stride` bytes a row.
+pub struct Raster {
+    pub width: i32,
+    pub height: i32,
+    pub stride: i32,
+    pub data: Vec<u8>,
+}
+
+impl Raster {
+    /// The pixels as a surface, without copying them.
+    pub fn into_surface(self) -> Result<cairo::ImageSurface> {
+        cairo::ImageSurface::create_for_data(self.data, cairo::Format::ARgb32, self.width, self.height, self.stride)
+            .map_err(|e| anyhow::anyhow!("building surface from worker output: {e}"))
+    }
+}
+
+/// Calls off a render asked for with `PdfDocument::render_later`; one
+/// called off before its turn is never rendered.
+#[derive(Clone, Default, Debug)]
+pub struct RenderTicket(Arc<AtomicBool>);
+
+impl RenderTicket {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// How soon a render is wanted: for a page in view, or one near it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Urgency {
+    Soon,
+    Now,
+}
+
+type Io = (BufWriter<ChildStdin>, BufReader<ChildStdout>);
+
+/// A render waiting for the worker's render thread.
+struct Job {
+    index: usize,
+    width: i32,
+    height: i32,
+    zoom: f64,
+    urgency: Urgency,
+    ticket: RenderTicket,
+    done: futures_channel::oneshot::Sender<Result<Raster>>,
+}
+
+/// The renders waiting for one worker, and whether it is gone.
+#[derive(Default)]
+struct Queue {
+    jobs: Vec<Job>,
+    closed: bool,
+}
+
 /// One sandboxed render worker with one PDF loaded (see
 /// `engine::pdf_worker::run_render_worker`): a malicious/malformed PDF
 /// exploiting a bug in poppler's C++ parser can't do anything with the
 /// app's own privileges - the worker never gets filesystem write/execute
 /// access at all. Spawned on `spawn`, killed on `Drop`.
+///
+/// Renders asked for with `render_later` are done by a thread of the
+/// worker's own, so the window never waits for one; the rest (text,
+/// contents, renders done at once) take turns with it on the pipe.
 struct Worker {
     child: Child,
-    io: RefCell<(BufWriter<ChildStdin>, BufReader<ChildStdout>)>,
+    io: Arc<Mutex<Io>>,
+    queue: Arc<(Mutex<Queue>, Condvar)>,
     page_sizes: Vec<(f64, f64)>,
 }
 
@@ -103,6 +167,29 @@ impl PdfDocument {
         worker.outline()
     }
 
+    /// Has page `index` of PDF `source` rendered at `width x height` pixels
+    /// in the background; the result comes when it is done (an error if it
+    /// failed, `None` if it was called off with `ticket` first). Urgent
+    /// renders come first, the latest asked for first among them.
+    pub fn render_later(
+        &self,
+        source: usize,
+        index: usize,
+        (width, height): (i32, i32),
+        zoom: f64,
+        urgency: Urgency,
+        ticket: RenderTicket,
+    ) -> impl Future<Output = Option<Result<Raster>>> + use<> {
+        let (done, result) = futures_channel::oneshot::channel();
+        match self.sources.get(source) {
+            Some(worker) => worker.queue_render(Job { index, width, height, zoom, urgency, ticket, done }),
+            None => {
+                let _ = done.send(Err(anyhow::anyhow!("no embedded PDF #{source}")));
+            }
+        }
+        async move { result.await.ok() }
+    }
+
     /// Renders page `index` of PDF `source` at `width x height` device
     /// pixels (the caller controls resolution via `zoom`) and returns it
     /// ready to blit via `Context::set_source_surface`.
@@ -139,11 +226,30 @@ impl Worker {
             _ => bail!("unexpected worker response to Load"),
         };
 
-        Ok(Self { child, io: RefCell::new((stdin, stdout)), page_sizes })
+        let io = Arc::new(Mutex::new((stdin, stdout)));
+        let queue: Arc<(Mutex<Queue>, Condvar)> = Arc::default();
+        {
+            let (io, queue) = (io.clone(), queue.clone());
+            std::thread::Builder::new()
+                .name("pdf-render".into())
+                .spawn(move || render_thread(&io, &queue))
+                .context("starting the render thread")?;
+        }
+        Ok(Self { child, io, queue, page_sizes })
+    }
+
+    fn io(&self) -> MutexGuard<'_, Io> {
+        lock(&self.io)
+    }
+
+    fn queue_render(&self, job: Job) {
+        let (queue, wake) = &*self.queue;
+        lock(queue).jobs.push(job);
+        wake.notify_one();
     }
 
     fn page_text(&self, index: usize) -> Result<PageText> {
-        let mut io = self.io.borrow_mut();
+        let mut io = self.io();
         let (stdin, stdout) = &mut *io;
         write_message(stdin, &RenderRequest::PageText { page_index: index }, &[])?;
         let (resp, _): (RenderResponse, Vec<u8>) = read_message(stdout)?;
@@ -155,7 +261,7 @@ impl Worker {
     }
 
     fn outline(&self) -> Result<Vec<OutlineEntry>> {
-        let mut io = self.io.borrow_mut();
+        let mut io = self.io();
         let (stdin, stdout) = &mut *io;
         write_message(stdin, &RenderRequest::Outline, &[])?;
         let (resp, _): (RenderResponse, Vec<u8>) = read_message(stdout)?;
@@ -167,23 +273,68 @@ impl Worker {
     }
 
     fn render_page_argb(&self, index: usize, width: i32, height: i32, zoom: f64) -> Result<cairo::ImageSurface> {
-        let mut io = self.io.borrow_mut();
-        let (stdin, stdout) = &mut *io;
-        write_message(stdin, &RenderRequest::RenderPage { page_index: index, width, height, zoom }, &[])?;
-        let (resp, data): (RenderResponse, Vec<u8>) = read_message(stdout)?;
-        match resp {
-            RenderResponse::Rendered { width, height, stride } => {
-                cairo::ImageSurface::create_for_data(data, cairo::Format::ARgb32, width, height, stride)
-                    .map_err(|e| anyhow::anyhow!("building surface from worker output: {e}"))
-            }
-            RenderResponse::Error(msg) => bail!("render failed: {msg}"),
-            _ => bail!("unexpected worker response to RenderPage"),
-        }
+        render_raster(&mut self.io(), index, width, height, zoom)?.into_surface()
     }
+}
+
+/// Takes `mutex` even if a thread panicked holding it: what it guards (a
+/// pipe, a list) is still usable, and a broken pipe shows as an error.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn render_raster(io: &mut Io, index: usize, width: i32, height: i32, zoom: f64) -> Result<Raster> {
+    let (stdin, stdout) = io;
+    write_message(stdin, &RenderRequest::RenderPage { page_index: index, width, height, zoom }, &[])?;
+    let (resp, data): (RenderResponse, Vec<u8>) = read_message(stdout)?;
+    match resp {
+        RenderResponse::Rendered { width, height, stride } => Ok(Raster { width, height, stride, data }),
+        RenderResponse::Error(msg) => bail!("render failed: {msg}"),
+        _ => bail!("unexpected worker response to RenderPage"),
+    }
+}
+
+/// A worker's render thread: does the renders queued for it, the most
+/// urgent and latest first, until the worker is gone.
+fn render_thread(io: &Mutex<Io>, queue: &(Mutex<Queue>, Condvar)) {
+    let (queue, wake) = queue;
+    loop {
+        let job = {
+            let mut q = lock(queue);
+            loop {
+                q.jobs.retain(|job| !job.ticket.cancelled() && !job.done.is_canceled());
+                if q.closed {
+                    return;
+                }
+                if let Some(i) = next_job(&q.jobs) {
+                    break q.jobs.remove(i);
+                }
+                q = wake.wait(q).unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        };
+        if job.ticket.cancelled() {
+            continue;
+        }
+        let result = render_raster(&mut lock(io), job.index, job.width, job.height, job.zoom);
+        let _ = job.done.send(result);
+    }
+}
+
+/// Which of `jobs` to do next: the most urgent; among those, the latest
+/// asked for.
+fn next_job(jobs: &[Job]) -> Option<usize> {
+    jobs.iter().enumerate().max_by_key(|(i, job)| (job.urgency, *i)).map(|(i, _)| i)
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        {
+            let (queue, wake) = &*self.queue;
+            let mut q = lock(queue);
+            q.closed = true;
+            q.jobs.clear();
+            wake.notify_all();
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -290,6 +441,37 @@ mod tests {
     fn a_pdf_without_an_outline_has_an_empty_one() {
         let pdf = PdfDocument::from_bytes(pdf_with_text("No outline").into()).expect("PDF should load");
         assert!(pdf.outline(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn renders_in_view_come_first_the_latest_first_and_called_off_ones_never() {
+        let job = |index, urgency| Job {
+            index,
+            width: 1,
+            height: 1,
+            zoom: 1.0,
+            urgency,
+            ticket: RenderTicket::default(),
+            done: futures_channel::oneshot::channel().0,
+        };
+        let jobs = vec![job(0, Urgency::Soon), job(1, Urgency::Now), job(2, Urgency::Now), job(3, Urgency::Soon)];
+        assert_eq!(next_job(&jobs).map(|i| jobs[i].index), Some(2));
+        assert_eq!(next_job(&jobs[..1]), Some(0));
+        assert_eq!(next_job(&[]), None);
+
+        let pdf = PdfDocument::from_bytes(pdf_with_text("Hello").into()).unwrap();
+        let context = gtk::glib::MainContext::new();
+        let raster = context
+            .block_on(pdf.render_later(0, 0, (60, 80), 0.1, Urgency::Now, RenderTicket::default()))
+            .expect("not called off")
+            .expect("rendered");
+        assert_eq!((raster.width, raster.height), (60, 80));
+        assert!(raster.into_surface().is_ok());
+
+        let called_off = RenderTicket::default();
+        called_off.cancel();
+        assert!(context.block_on(pdf.render_later(0, 0, (60, 80), 0.1, Urgency::Now, called_off)).is_none());
+        assert!(context.block_on(pdf.render_later(7, 0, (60, 80), 0.1, Urgency::Now, RenderTicket::default())).unwrap().is_err());
     }
 
     #[test]

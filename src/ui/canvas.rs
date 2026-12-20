@@ -19,7 +19,7 @@ use crate::engine::document::{
     LatexAnnotation, MarkdownAnnotation, Page, PageKind, PagePattern, PdfSource, ShapeAnnotation,
     ShapeKind, StrokeAnnotation, TextAnnotation, TextRun, TextStyle,
 };
-use crate::engine::pdf::{OutlineEntry, PageText, PdfDocument};
+use crate::engine::pdf::{OutlineEntry, PageText, PdfDocument, RenderTicket, Urgency};
 use crate::ui::shortcuts::{Command, Keymap};
 
 const PAGE_GAP: f64 = 16.0;
@@ -936,6 +936,9 @@ struct State {
     /// Whether the next redraw may render one page sharp that is still
     /// shown from before a zoom change.
     refine_ready: bool,
+    /// The pages whose backgrounds the PDF worker is rendering, with what
+    /// for (see `request_backgrounds`).
+    rendering: HashMap<usize, (BackgroundKey, RenderTicket)>,
     /// The pointer over the pages, in the drawing area's coordinates.
     pointer: Option<(f64, f64)>,
     /// The stylus pressure of the latest pointer event (1 for a mouse).
@@ -1128,6 +1131,7 @@ impl Canvas {
             touch_draws: false,
             live_zoom: None,
             refine_ready: false,
+            rendering: HashMap::new(),
             pointer: None,
             show_grid: false,
             shape_regular: false,
@@ -1149,15 +1153,17 @@ impl Canvas {
                 // Only what is in view is drawn: the drawing area is as big as
                 // the whole document, and so is the cairo context's clip.
                 let view = (hadj.value(), vadj.value(), hadj.page_size(), vadj.page_size());
+                let frame = draw(&state, ctx, width, view);
                 // Pages still shown from before a zoom change are rendered
                 // sharp one per frame, after this one is on screen.
-                if draw(&state, ctx, width, view) {
+                if frame.unsharp {
                     let (state, area) = (state.clone(), area.clone());
                     glib::idle_add_local_once(move || {
                         state.borrow_mut().refine_ready = true;
                         area.queue_draw();
                     });
                 }
+                request_backgrounds(&state, area, &frame.wanted);
                 if !pending.replace(true) {
                     let listeners = listeners.clone();
                     let pending = pending.clone();
@@ -1376,6 +1382,9 @@ impl Canvas {
             st.pdf_selecting = false;
             st.zoom = zoom;
             st.cache.clear();
+            for (_, (_, ticket)) in st.rendering.drain() {
+                ticket.cancel();
+            }
             st.doc_epoch += 1;
         }
         self.update_layout();
@@ -5068,7 +5077,81 @@ fn cursor_at(size: f64, glyphs: &[Glyph], dx: f64, dy: f64) -> usize {
 /// drawing area coordinates); returns whether some are shown from an
 /// earlier zoom and still need rendering sharp. Renders of pages well out
 /// of view are let go.
-fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32, view: (f64, f64, f64, f64)) -> bool {
+/// What a frame left to do: show pages sharper next frame (`unsharp`),
+/// and have the PDF worker render backgrounds that weren't there yet.
+struct Frame {
+    unsharp: bool,
+    wanted: Vec<(usize, Urgency)>,
+}
+
+/// Has the PDF worker render, in the background, the backgrounds of the
+/// pages in `wanted` (not rendered or being rendered already); each is
+/// put together when it comes and the page redrawn.
+fn request_backgrounds(state: &Rc<RefCell<State>>, area: &gtk::DrawingArea, wanted: &[(usize, Urgency)]) {
+    if wanted.is_empty() {
+        return;
+    }
+    let mut st = state.borrow_mut();
+    let (zoom, epoch) = (st.zoom, st.doc_epoch);
+    let State { doc, pdf, rendering, .. } = &mut *st;
+    let (Some(doc), Some(pdf)) = (doc.as_ref(), pdf.as_ref()) else {
+        return;
+    };
+    for &(index, urgency) in wanted {
+        let Some(page) = doc.pages.get(index) else {
+            continue;
+        };
+        let pixels = page_pixels(page, zoom);
+        let key = BackgroundKey::of(page, pixels.0, pixels.1);
+        if rendering.get(&index).is_some_and(|(k, _)| *k == key) {
+            continue;
+        }
+        let Some((source, pdf_page, size)) = background_raster(page, zoom, pixels.0, pixels.1) else {
+            continue;
+        };
+        let ticket = RenderTicket::default();
+        if let Some((_, old)) = rendering.insert(index, (key.clone(), ticket.clone())) {
+            old.cancel();
+        }
+        let raster = pdf.render_later(source, pdf_page, size, zoom, urgency, ticket);
+        let (state, area) = (state.clone(), area.clone());
+        glib::spawn_future_local(async move {
+            // Called off: the page went out of view or changed.
+            let Some(raster) = raster.await else {
+                return;
+            };
+            let mut st = state.borrow_mut();
+            let still_wanted = st.doc_epoch == epoch
+                && st.zoom == zoom
+                && st.rendering.get(&index).is_some_and(|(k, _)| *k == key);
+            if !still_wanted {
+                return;
+            }
+            st.rendering.remove(&index);
+            let State { doc, cache, .. } = &mut *st;
+            let Some(page) = doc.as_ref().and_then(|d| d.pages.get(index)) else {
+                return;
+            };
+            if BackgroundKey::of(page, pixels.0, pixels.1) != key {
+                return;
+            }
+            // Failed: left white, as at once (so it isn't asked for again).
+            let raster = raster.ok().and_then(|r| r.into_surface().ok());
+            if let Some(background) = compose_background(page, zoom, pixels.0, pixels.1, raster) {
+                cache.set_background(index, key, background);
+            }
+            drop(st);
+            area.queue_draw();
+        });
+    }
+}
+
+/// The size of `page`'s render at `zoom`, in whole pixels.
+fn page_pixels(page: &Page, zoom: f64) -> (i32, i32) {
+    ((page.width * zoom).ceil() as i32, (page.height * zoom).ceil() as i32)
+}
+
+fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32, view: (f64, f64, f64, f64)) -> Frame {
     // Theme-aware canvas backdrop: dark grey in dark mode, a light grey in light
     // mode that still reads as distinct from the white page.
     let (r, g, b) = if adw::StyleManager::default().is_dark() {
@@ -5101,10 +5184,12 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32, view: (f64
         snap,
         live_zoom,
         refine_ready,
+        rendering,
         ..
     } = &mut *st;
+    let mut wanted = Vec::new();
     let Some(doc) = doc.as_ref() else {
-        return false;
+        return Frame { unsharp: false, wanted };
     };
     // During a zoom gesture the layout stays put and is only scaled.
     let live = *live_zoom;
@@ -5147,24 +5232,41 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32, view: (f64
         }
         if y + ph >= cy0 {
             shown_pages = Some(shown_pages.map_or((i, i), |(first, _)| (first, i)));
-            // A render at this zoom; else one from before the zoom changed,
-            // scaled (while zooming, or until its turn to be rendered);
-            // else - while zooming - a plain sheet.
-            let fresh = cache.get(&i).cloned();
-            let stale = cache.stale(&i).cloned();
-            let shown = match (fresh, stale) {
-                (Some(surface), _) => Some((surface, 1.0)),
-                (None, Some((surface, at))) if live.is_some() || budget == 0 => {
-                    unsharp |= live.is_none();
-                    Some((surface, z / at))
-                }
-                (None, _) if live.is_some() => None,
-                (None, stale) => {
-                    if stale.is_some() {
-                        budget -= 1;
+            // A render at this zoom; else one put together now, if its
+            // background is there (or needs no worker) - and, for a page
+            // still shown from before the zoom changed, it is its turn;
+            // else the render from before, scaled, or a plain sheet, while
+            // zooming or until the worker has rendered the background.
+            let stale = || cache.stale(&i).map(|(surface, at)| (surface.clone(), z / at));
+            let shown = match cache.get(&i).cloned() {
+                Some(surface) => Some((surface, 1.0)),
+                None if live.is_some() => stale(),
+                None => {
+                    let (pwi, phi) = page_pixels(page, z);
+                    let ready = pdf.is_none()
+                        || background_raster(page, z, pwi, phi).is_none()
+                        || cache.background(i, &BackgroundKey::of(page, pwi, phi)).is_some();
+                    let before = stale();
+                    match before {
+                        Some(before) if !ready || budget == 0 => {
+                            if ready {
+                                unsharp = true;
+                            } else {
+                                wanted.push((i, Urgency::Now));
+                            }
+                            Some(before)
+                        }
+                        None if !ready => {
+                            wanted.push((i, Urgency::Now));
+                            None
+                        }
+                        _ => {
+                            if before.is_some() {
+                                budget -= 1;
+                            }
+                            page_surface(pdf.as_ref(), cache, i, page, z, pwi, phi).map(|surface| (surface, 1.0))
+                        }
                     }
-                    page_surface(pdf.as_ref(), cache, i, page, z, pw.ceil() as i32, ph.ceil() as i32)
-                        .map(|surface| (surface, 1.0))
                 }
             };
             match shown {
@@ -5217,12 +5319,38 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32, view: (f64
         y += ph + PAGE_GAP;
     }
     // Keep the renders of the pages in view and a few either side (for
-    // scrolling back and forth); let the rest go.
-    match shown_pages {
-        Some((first, last)) => cache.keep_near(first.saturating_sub(KEEP_RENDERED), last + KEEP_RENDERED),
+    // scrolling back and forth); let the rest go, and call off renders of
+    // pages that went that far out of view.
+    let near = shown_pages.map(|(first, last)| (first.saturating_sub(KEEP_RENDERED), last + KEEP_RENDERED));
+    match near {
+        Some((from, to)) => cache.keep_near(from, to),
         None => cache.clear(),
     }
-    unsharp
+    rendering.retain(|index, (_, ticket)| {
+        let keep = near.is_some_and(|(from, to)| (from..=to).contains(index));
+        if !keep {
+            ticket.cancel();
+        }
+        keep
+    });
+    // Have the backgrounds of the pages either side rendered meanwhile,
+    // to show them at once when scrolled to.
+    if live.is_none()
+        && pdf.is_some()
+        && let Some((from, to)) = near
+    {
+        for i in (from..=to.min(doc.pages.len().saturating_sub(1))).filter(|i| cache.get(i).is_none()) {
+            let page = &doc.pages[i];
+            let (pwi, phi) = page_pixels(page, z);
+            if background_raster(page, z, pwi, phi).is_some()
+                && cache.background(i, &BackgroundKey::of(page, pwi, phi)).is_none()
+                && !wanted.iter().any(|&(w, _)| w == i)
+            {
+                wanted.push((i, Urgency::Soon));
+            }
+        }
+    }
+    Frame { unsharp, wanted }
 }
 
 /// Marks the search hits on page `page`: all of them in a light yellow,
@@ -5581,25 +5709,57 @@ fn page_surface(
     Some(surface)
 }
 
+/// The worker render a page's background is made from - its PDF `source`,
+/// page and pixel size - for the page `pw` x `ph` pixels at `zoom`; `None`
+/// for paper.
+fn background_raster(page: &Page, zoom: f64, pw: i32, ph: i32) -> Option<(usize, usize, (i32, i32))> {
+    let PageKind::Pdf { page_index, source, turns } = page.kind else {
+        return None;
+    };
+    // A plain PDF page (unturned, no room added) is rendered as big as it
+    // is shown; else the PDF page inside the margins, unturned.
+    if turns == 0 && page.margins.is_zero() {
+        return Some((source, page_index, (pw, ph)));
+    }
+    let (_, _, bw, bh) = page.background_rect();
+    let (bw_px, bh_px) = ((bw * zoom).round() as i32, (bh * zoom).round() as i32);
+    Some((source, page_index, if turns % 2 == 1 { (bh_px, bw_px) } else { (bw_px, bh_px) }))
+}
+
 /// The page without its annotations - its PDF page (from the worker) or
 /// paper - `pw` x `ph` pixels at `zoom`.
 fn render_background(pdf: Option<&PdfDocument>, page: &Page, zoom: f64, pw: i32, ph: i32) -> Option<cairo::ImageSurface> {
-    // A plain PDF page (unturned, no room added): the worker's raster - on
-    // white already - is the whole background.
-    if let PageKind::Pdf { page_index, source, turns: 0 } = &page.kind
+    let raster = background_raster(page, zoom, pw, ph)
+        .zip(pdf)
+        .and_then(|((source, index, (w, h)), pdf)| pdf.render_page_argb(source, index, w, h, zoom).ok());
+    compose_background(page, zoom, pw, ph, raster)
+}
+
+/// The page's background, `pw` x `ph` pixels at `zoom`, from the worker's
+/// `raster` of its PDF page (see `background_raster`; `None` for paper,
+/// or if the worker failed: then the page is left white).
+fn compose_background(
+    page: &Page,
+    zoom: f64,
+    pw: i32,
+    ph: i32,
+    raster: Option<cairo::ImageSurface>,
+) -> Option<cairo::ImageSurface> {
+    // A plain PDF page: the worker's raster - on white already - is the
+    // whole background.
+    if let PageKind::Pdf { turns: 0, .. } = page.kind
         && page.margins.is_zero()
-        && let Some(pdf) = pdf
-        && let Ok(surface) = pdf.render_page_argb(*source, *page_index, pw, ph, zoom)
+        && let Some(surface) = &raster
         && (surface.width(), surface.height()) == (pw, ph)
     {
-        return Some(surface);
+        return raster;
     }
 
     let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph).ok()?;
     {
         let c = cairo::Context::new(&surface).ok()?;
         match &page.kind {
-            PageKind::Pdf { page_index, source, turns } => {
+            PageKind::Pdf { turns, .. } => {
                 // poppler draws no page background, so lay down white first
                 // (also the fallback if the sandboxed worker fails to render
                 // for any reason - e.g. a malformed page).
@@ -5609,14 +5769,11 @@ fn render_background(pdf: Option<&PdfDocument>, page: &Page, zoom: f64, pw: i32,
                 // rendered unturned, then painted turned.
                 let (bx, by, bw, bh) = page.background_rect();
                 let (bw_px, bh_px) = ((bw * zoom).round() as i32, (bh * zoom).round() as i32);
-                let (rw, rh) = if turns % 2 == 1 { (bh_px, bw_px) } else { (bw_px, bh_px) };
-                if let Some(pdf) = pdf
-                    && let Ok(rendered) = pdf.render_page_argb(*source, *page_index, rw, rh, zoom)
-                {
+                if let Some(rendered) = &raster {
                     let _ = c.save();
                     c.translate((bx * zoom).round(), (by * zoom).round());
                     turn_context(&c, *turns, bw_px as f64, bh_px as f64);
-                    let _ = c.set_source_surface(&rendered, 0.0, 0.0);
+                    let _ = c.set_source_surface(rendered, 0.0, 0.0);
                     let _ = c.paint();
                     let _ = c.restore();
                 }
