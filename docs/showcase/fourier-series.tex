@@ -1,0 +1,262 @@
+% Showcase document for inkpdf: original lecture notes on Fourier series.
+% Build: pdflatex fourier-series.tex   (run twice)
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage{newpxtext,newpxmath}
+\usepackage[semibold,scaled=0.97]{sourcesanspro}
+\usepackage[a4paper,left=2.1cm,right=5.4cm,top=2.2cm,bottom=2.4cm,
+            marginparwidth=3.6cm,marginparsep=0.6cm]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{xcolor}
+\usepackage[most]{tcolorbox}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{enumitem}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage[font={small,sf},labelfont=bf,labelsep=quad]{caption}
+
+\definecolor{accent}{RGB}{28,64,120}
+\definecolor{accentsoft}{RGB}{236,241,249}
+\definecolor{warm}{RGB}{196,82,40}
+\definecolor{muted}{RGB}{110,116,128}
+
+\newcommand{\sffont}{\fontfamily{SourceSansPro-TLF}\selectfont}
+
+\titleformat{\section}{\sffont\large\bfseries\color{accent}}{\thesection}{0.8em}{}
+\titlespacing*{\section}{0pt}{1.4em}{0.5em}
+
+\newtcolorbox{defbox}[1]{enhanced,breakable,colback=accentsoft,colframe=accent,
+  boxrule=0pt,leftrule=2.6pt,sharp corners,left=8pt,right=8pt,top=5pt,bottom=5pt,
+  fonttitle=\sffont\bfseries\small,coltitle=accent,colbacktitle=accentsoft,
+  title={#1},attach title to upper={\quad},before skip=8pt,after skip=8pt}
+\newtcolorbox{keybox}{enhanced,colback=white,colframe=accent!60,boxrule=0.6pt,
+  arc=3pt,left=8pt,right=8pt,top=6pt,bottom=6pt,before skip=10pt,after skip=10pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0pt}
+\fancyfoot[L]{\sffont\footnotesize\color{muted}Mathematical Methods for Physics \enspace\textbar\enspace Lecture 7}
+\fancyfoot[R]{\sffont\footnotesize\color{muted}\thepage}
+\fancyfootoffset[R]{3.0cm}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+
+\begin{document}
+
+{\sffont
+  {\small\color{muted}MATHEMATICAL METHODS FOR PHYSICS \enspace\textbullet\enspace LECTURE 7}\par\vspace{4pt}
+  {\fontsize{26}{30}\selectfont\bfseries\color{accent}Fourier Series}\par\vspace{3pt}
+  {\large\color{muted}Decomposing periodic functions into sines and cosines}\par}
+\vspace{2pt}
+{\color{accent!50}\rule{\linewidth}{0.8pt}}
+
+\section{Periodic functions}
+
+A function $f\colon\mathbb{R}\to\mathbb{R}$ is called \emph{$2L$-periodic} if
+$f(x+2L)=f(x)$ for all $x$. The simplest examples are $\sin$ and $\cos$, and
+sums of them at frequencies that are integer multiples of a fundamental one.
+Fourier's bold claim (1807) was that the converse holds as well: every
+reasonable periodic function can be written as a superposition of sines and
+cosines. Throughout, we take $L=\pi$; the general case follows by rescaling
+$x\mapsto \pi x/L$.
+
+\begin{defbox}{Definition (Fourier series)}
+The \emph{Fourier series} of a $2\pi$-periodic, integrable function $f$ is
+\[
+  f(x) \;\sim\; \frac{a_0}{2} + \sum_{n=1}^{\infty}
+  \bigl( a_n \cos nx + b_n \sin nx \bigr),
+\]
+with real coefficients $a_n$, $b_n$ still to be determined.
+\end{defbox}
+
+\section{Orthogonality}
+
+The whole theory rests on a handful of integrals. For integers $m,n\ge 1$,
+\begin{align*}
+  \int_{-\pi}^{\pi} \cos mx \,\cos nx \,\mathrm{d}x &= \pi\,\delta_{mn}, &
+  \int_{-\pi}^{\pi} \sin mx \,\sin nx \,\mathrm{d}x &= \pi\,\delta_{mn}, \\
+  \int_{-\pi}^{\pi} \sin mx \,\cos nx \,\mathrm{d}x &= 0, &
+  \int_{-\pi}^{\pi} \cos nx \,\mathrm{d}x &= 0 .
+\end{align*}
+Geometrically, the functions $1, \cos x, \sin x, \cos 2x, \sin 2x, \dots$ are
+mutually \emph{orthogonal} with respect to the inner product
+\[
+  \langle f, g\rangle = \int_{-\pi}^{\pi} f(x)\,g(x)\,\mathrm{d}x ,
+\]
+just like the unit vectors of $\mathbb{R}^n$, only infinitely many of them.
+
+\section{The Fourier coefficients}
+
+Multiply the series by $\cos mx$ and integrate over one period. By
+orthogonality, every term but one vanishes, which leaves a formula for each
+coefficient.
+
+\begin{defbox}{Theorem (Euler--Fourier formulas)}
+\[
+  a_n = \frac{1}{\pi}\int_{-\pi}^{\pi} f(x)\cos nx\,\mathrm{d}x ,
+  \qquad
+  b_n = \frac{1}{\pi}\int_{-\pi}^{\pi} f(x)\sin nx\,\mathrm{d}x .
+\]
+\end{defbox}
+
+Symmetry saves work: if $f$ is \emph{even}, all $b_n=0$ and only cosines
+remain; if $f$ is \emph{odd}, all $a_n=0$ and we get a pure sine series.
+
+\newpage
+\section{Example: the square wave}
+
+Let $f$ be the $2\pi$-periodic square wave with
+\[
+  f(x) = \begin{cases} -1, & -\pi < x < 0,\\ \phantom{-}1, & \phantom{-}0 < x < \pi. \end{cases}
+\]
+Since $f$ is odd, $a_n = 0$ for all $n$. For the sine coefficients,
+\[
+  b_n = \frac{2}{\pi}\int_{0}^{\pi}\sin nx\,\mathrm{d}x
+      = \frac{2}{n\pi}\bigl(1-\cos n\pi\bigr)
+      = \frac{2}{n\pi}\bigl(1-(-1)^n\bigr).
+\]
+The even coefficients vanish and the odd ones are all equal up to $1/n$:
+\[
+  b_n = \frac{4}{n\pi}\quad(n \text{ odd}),
+  \qquad\qquad
+  f(x) = \frac{4}{\pi}\Bigl(\sin x + \frac{\sin 3x}{3} + \frac{\sin 5x}{5} + \cdots\Bigr).
+\]
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=12.6cm, height=6.4cm,
+  axis lines=left, axis line style={muted},
+  xmin=-3.6, xmax=3.6, ymin=-1.45, ymax=1.45,
+  xtick={-3.14159,-1.5708,0,1.5708,3.14159},
+  xticklabels={$-\pi$,$-\frac{\pi}{2}$,$0$,$\frac{\pi}{2}$,$\pi$},
+  ytick={-1,0,1}, tick label style={font=\small},
+  grid=major, grid style={muted!25},
+  xlabel={$x$}, xlabel style={at={(1,0)},anchor=north west,yshift=-2pt},
+  legend columns=3,
+  legend style={draw=none,fill=none,font=\sffamily\small,
+    at={(0.5,1.03)},anchor=south,/tikz/every even column/.append style={column sep=12pt}},
+  samples=500, domain=-3.6:3.6, no markers, smooth,
+]
+\addplot[black!80, line width=1.1pt, sharp plot, domain=-3.6:3.6, samples=2, forget plot] coordinates
+  {(-3.6,1) (-3.14159,1) (-3.14159,-1) (0,-1) (0,1) (3.14159,1) (3.14159,-1) (3.6,-1)};
+\addplot[accent!45, line width=0.9pt] {4/pi*sin(deg(x))};
+\addlegendentry{$N=1$}
+\addplot[accent!75, line width=0.9pt] {4/pi*(sin(deg(x))+sin(deg(3*x))/3+sin(deg(5*x))/5)};
+\addlegendentry{$N=5$}
+\addplot[warm, line width=0.9pt] {4/pi*(sin(deg(x))+sin(deg(3*x))/3+sin(deg(5*x))/5
+  +sin(deg(7*x))/7+sin(deg(9*x))/9+sin(deg(11*x))/11+sin(deg(13*x))/13+sin(deg(15*x))/15
+  +sin(deg(17*x))/17+sin(deg(19*x))/19+sin(deg(21*x))/21)};
+\addlegendentry{$N=21$}
+\end{axis}
+\end{tikzpicture}
+\caption{The square wave (black) and its partial sums $S_N$. Near each jump
+the approximation overshoots, and the overshoot does not go away as $N$ grows.}
+\end{figure}
+
+\section{The Gibbs phenomenon}
+
+At a jump discontinuity the partial sums $S_N$ overshoot the function by
+about $9\%$ of the jump. For the square wave the first maximum of $S_N$
+approaches
+\[
+  \frac{2}{\pi}\int_0^{\pi}\frac{\sin t}{t}\,\mathrm{d}t \approx 1.1790 ,
+\]
+no matter how many terms we take; the overshoot only gets narrower. This is
+why a Fourier series cannot converge \emph{uniformly} to a discontinuous
+function.
+
+\newpage
+\section{Convergence}
+
+\begin{defbox}{Theorem (Dirichlet)}
+If $f$ is $2\pi$-periodic and piecewise continuously differentiable, its
+Fourier series converges at every point $x$ to
+\[
+  \tfrac12\bigl(f(x^+) + f(x^-)\bigr),
+\]
+that is, to $f(x)$ wherever $f$ is continuous, and to the midpoint of the jump
+wherever it is not.
+\end{defbox}
+
+The smoother the function, the faster its coefficients decay: a jump gives
+$|b_n|\sim 1/n$, a kink (as in $|x|$) gives $1/n^2$, and a smooth function
+decays faster than any power of $n$.
+
+\section{Complex form and Parseval's identity}
+
+With $e^{inx} = \cos nx + i\sin nx$ the series becomes more symmetric:
+\[
+  f(x) = \sum_{n=-\infty}^{\infty} c_n\, e^{inx},
+  \qquad
+  c_n = \frac{1}{2\pi}\int_{-\pi}^{\pi} f(x)\,e^{-inx}\,\mathrm{d}x ,
+\]
+where $c_{\pm n} = \tfrac12(a_n \mp i b_n)$. Orthogonality also yields an
+energy balance, the infinite-dimensional Pythagorean theorem:
+\[
+  \frac{1}{\pi}\int_{-\pi}^{\pi} |f(x)|^2\,\mathrm{d}x
+  = \frac{a_0^2}{2} + \sum_{n=1}^{\infty}\bigl(a_n^2 + b_n^2\bigr).
+\]
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=12.6cm, height=4.6cm,
+  axis lines=left, axis line style={muted},
+  ymajorgrids, grid style={muted!25},
+  xmin=0, xmax=16, ymin=0, ymax=1.45,
+  xtick={1,3,...,15}, ytick={0,0.5,1}, tick label style={font=\small},
+  xlabel={$n$}, ylabel={$|b_n|$},
+  ylabel style={rotate=-90,at={(0,1)},anchor=south east},
+]
+\addplot[ycomb, accent, line width=2.4pt, mark=*, mark options={accent, scale=0.9}]
+  coordinates {(1,1.2732) (3,0.4244) (5,0.2546) (7,0.1819) (9,0.1415) (11,0.1157) (13,0.0979) (15,0.0849)};
+\addplot[warm, dashed, domain=0.8:16, samples=100, thick] {4/(pi*x)};
+\end{axis}
+\end{tikzpicture}
+\caption{Amplitude spectrum of the square wave: only odd harmonics, decaying like $4/(n\pi)$ (dashed).}
+\end{figure}
+
+\paragraph{Application.} For the square wave $|f|^2 = 1$, so the left side
+equals $2$ and Parseval gives
+\[
+  2 = \sum_{n \text{ odd}} \frac{16}{n^2\pi^2}
+  \quad\Longrightarrow\quad
+  \sum_{n \text{ odd}} \frac{1}{n^2} = \frac{\pi^2}{8}
+  \quad\Longrightarrow\quad
+  \sum_{n=1}^{\infty} \frac{1}{n^2} = \frac{\pi^2}{6}.
+\]
+
+\newpage
+\section{Exercises}
+
+\begin{enumerate}[label=\textbf{\sffont\color{accent}\arabic*.},leftmargin=1.6em,itemsep=8pt]
+  \item Compute the Fourier series of the sawtooth wave $f(x)=x$ on $(-\pi,\pi)$.
+  \item Show that the series of $f(x)=|x|$ converges uniformly. Why does the
+        series of the square wave not?
+  \item Apply Parseval's identity to $f(x)=x$ and recover
+        $\sum_{n\ge 1} 1/n^2 = \pi^2/6$.
+  \item Sketch the periodic extension of $f(x)=x^2$, compute its cosine series
+        and evaluate it at $x=\pi$.
+\end{enumerate}
+
+\begin{keybox}
+{\sffont\bfseries\color{accent}Key ideas}\par\smallskip
+\begin{itemize}[leftmargin=1.2em,itemsep=1pt]
+  \item Sines and cosines form an orthogonal basis of periodic functions.
+  \item Each coefficient is an inner product: project $f$ onto one basis function.
+  \item Jumps cause slow $1/n$ decay and the Gibbs overshoot.
+  \item Parseval: energy in $x$ equals energy in the coefficients.
+\end{itemize}
+\end{keybox}
+
+{\sffont\small\color{muted}Next lecture: from Fourier series to the Fourier transform.}
+
+\end{document}

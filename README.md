@@ -7,6 +7,12 @@ their own layer over the rendered PDF, and export back into a real, flattened PD
 Built with Rust, GTK4, and libadwaita. Inspired by [Rnote](https://github.com/flxzt/rnote)'s
 simplicity, with room to grow toward Xournal++-style depth.
 
+![inkpdf with an annotated lecture](docs/screenshots/main-window.png)
+
+What an annotated document exported from inkpdf looks like:
+[docs/showcase/showcase.pdf](docs/showcase/showcase.pdf) (made from
+[showcase.inkpdf](docs/showcase/showcase.inkpdf), which opens in inkpdf).
+
 ## Features
 
 - **Open PDFs or start blank** — view and annotate existing PDFs, or start from a blank page
@@ -98,8 +104,11 @@ timings (to compare with Linux) and check the sandbox there.
 
 ## Screenshots
 
-<!-- TODO: add screenshots -->
-
-![Main window](docs/screenshots/main-window.png)
-![Annotating a PDF](docs/screenshots/annotating.png)
-![LaTeX box](docs/screenshots/latex-box.png)
+| | |
+|---|---|
+| ![Highlighting a figure caption](docs/screenshots/annotating.png) | ![Typing a LaTeX box](docs/screenshots/latex-box.png) |
+| Pen, highlighter and shapes | LaTeX and Markdown boxes |
+| ![Dark theme with the file browser](docs/screenshots/dark-mode.png) | ![A problem sheet opened beside the lecture](docs/screenshots/split-view.png) |
+| Dark theme and the file browser | Split view |
+| ![Night mode: dark pages, light ink](docs/screenshots/night-mode.png) | ![Presenting a page](docs/screenshots/presentation.png) |
+| Night mode | Presentation mode |
