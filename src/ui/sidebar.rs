@@ -8,16 +8,15 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gtk::cairo;
-use gtk::prelude::*;
+use adw::prelude::*;
 
 use crate::engine::document::{Page, PagePattern};
 use crate::ui::canvas::{Canvas, Relative, draw_page_pattern};
 use crate::ui::file_browser::FileBrowser;
-use crate::ui::style;
 use crate::ui::canvas::SnapGrid;
+use crate::ui::style;
 use crate::ui::widgets::{
-    PAD, ROW_GAP, check, hint, mono, outline_button, section, segmented, separator, setting_row, stepper,
-    tab_column, tab_strip,
+    PAD, ROW_GAP, mono, outline_button, section, segmented, separator, setting_row, stepper, tab_column, tab_strip,
 };
 use crate::ui::window::{WindowUi, add_secondary_click, set_dark, show_menu};
 
@@ -104,140 +103,144 @@ pub fn build(ui: &WindowUi) -> Sidebar {
     Sidebar { widget, refresh, show_pages, showing_pages, show_settings }
 }
 
-/// The "Settings" tab: how the app looks and behaves. Everything here is
-/// kept across restarts.
+/// The "Settings" tab: how the app looks and behaves, in groups of rows on
+/// a card each. Everything here is kept across restarts.
 struct SettingsTab {
-    widget: gtk::ScrolledWindow,
+    widget: adw::PreferencesPage,
     /// Brings the controls in line with the canvas - some of these settings
     /// can also be changed from a tool's options card.
     refresh: Rc<dyn Fn()>,
 }
 
+/// An on/off row; `on_toggle` runs on every change.
+fn switch_row(title: &str, active: bool, on_toggle: impl Fn(bool) + 'static) -> adw::SwitchRow {
+    let row = adw::SwitchRow::builder().title(title).active(active).build();
+    row.connect_active_notify(move |row| on_toggle(row.is_active()));
+    row
+}
+
+/// A number row with - / + buttons; `on_change` runs on every change.
+fn number_row(title: &str, min: f64, max: f64, value: f64, on_change: impl Fn(f64) + 'static) -> adw::SpinRow {
+    let row = adw::SpinRow::with_range(min, max, 1.0);
+    row.set_title(title);
+    row.set_value(value);
+    row.adjustment().connect_value_changed(move |adjustment| on_change(adjustment.value()));
+    row
+}
+
 impl SettingsTab {
     fn build(ui: &WindowUi) -> Self {
         let canvas = ui.canvas();
-        let column = tab_column();
+        let page = adw::PreferencesPage::new();
+        page.add_css_class("rl-prefs");
 
         // --- Appearance
-        let appearance = section("Appearance");
+        let appearance = adw::PreferencesGroup::builder().title("Appearance").build();
         let dark = adw::StyleManager::default().is_dark();
         let (scheme, _) = segmented(&["Light", "Dark"], usize::from(dark), |i| set_dark(i == 1));
         scheme.set_size_request(140, -1);
-        appearance.append(&setting_row("Theme", &scheme));
-        column.append(&appearance);
+        scheme.set_valign(gtk::Align::Center);
+        let theme = adw::ActionRow::builder().title("Theme").build();
+        theme.add_suffix(&scheme);
+        appearance.add(&theme);
+        page.add(&appearance);
 
-        // --- Saving
-        let saving = section("Saving");
-        let (autosave_row, autosave_label, autosave_minus, autosave_plus) = stepper("autosave interval");
-        saving.append(&setting_row("Autosave every", &autosave_row));
-        saving.append(&hint("Keeps a recovery copy of unsaved documents in case inkpdf closes unexpectedly."));
-        let show_autosave = {
+        // --- Saving: autosave on/off, and how often. Off is stored as an
+        // interval of 0, so the interval row remembers the last real value.
+        let saving = adw::PreferencesGroup::builder().title("Saving").build();
+        let minutes = ui.autosave_minutes();
+        let interval = {
             let ui = ui.clone();
-            move || {
-                let minutes = ui.autosave_minutes();
-                autosave_label.set_text(&if minutes == 0 { "Off".to_string() } else { format!("{minutes} min") });
-            }
+            number_row("Autosave interval (min)", 1.0, 60.0, f64::from(minutes.max(2)), move |v| {
+                if ui.autosave_minutes() > 0 {
+                    ui.set_autosave_minutes(v as u32);
+                }
+            })
         };
-        show_autosave();
-        let show_autosave = Rc::new(show_autosave);
-        let step_autosave = |delta: i64| {
+        interval.set_sensitive(minutes > 0);
+        let autosave = {
             let ui = ui.clone();
-            let show = show_autosave.clone();
-            move |_: &gtk::Button| {
-                ui.set_autosave_minutes((ui.autosave_minutes() as i64 + delta).max(0) as u32);
-                show();
-            }
+            let interval = interval.clone();
+            switch_row("Autosave", minutes > 0, move |on| {
+                interval.set_sensitive(on);
+                ui.set_autosave_minutes(if on { interval.value() as u32 } else { 0 });
+            })
         };
-        autosave_minus.connect_clicked(step_autosave(-1));
-        autosave_plus.connect_clicked(step_autosave(1));
-        column.append(&saving);
+        saving.add(&autosave);
+        saving.add(&interval);
+        page.add(&saving);
 
         // --- Selection
-        let selection = section("Selection");
+        let selection = adw::PreferencesGroup::builder().title("Selection").build();
         let touching = {
             let canvas = canvas.clone();
-            check("Include objects only touched", canvas.select_touching(), move |on| canvas.set_select_touching(on))
+            switch_row("Select touched objects", canvas.select_touching(), move |on| canvas.set_select_touching(on))
         };
-        selection.append(&touching);
-        selection.append(&hint("Off: only objects that lie completely inside the selection frame are selected."));
-        column.append(&selection);
+        selection.add(&touching);
+        page.add(&selection);
 
         // --- Grid
-        let grid = section("Grid");
+        let grid_group = adw::PreferencesGroup::builder().title("Grid").build();
+        let grid = canvas.snap_grid();
         let snap = {
             let canvas = canvas.clone();
-            check("Snap new objects to the grid", canvas.snap_grid().enabled, move |on| {
+            switch_row("Snap to grid", grid.enabled, move |on| {
                 canvas.set_snap_grid(SnapGrid { enabled: on, ..canvas.snap_grid() });
             })
         };
-        grid.append(&snap);
-        let (size_row, size_label, size_minus, size_plus) = stepper("grid cell size");
-        let (offset_row, offset_label, offset_minus, offset_plus) = stepper("grid offset");
-        let size_setting = setting_row("Cell size", &size_row);
-        let offset_setting = setting_row("Offset from page edge", &offset_row);
-        grid.append(&size_setting);
-        grid.append(&offset_setting);
+        let size = {
+            let canvas = canvas.clone();
+            number_row("Cell size (pt)", SnapGrid::MIN_SIZE, SnapGrid::MAX_SIZE, grid.size, move |v| {
+                canvas.set_snap_grid(SnapGrid { size: v, ..canvas.snap_grid() });
+            })
+        };
+        let offset = {
+            let canvas = canvas.clone();
+            // `set_snap_grid` keeps the offset within one cell.
+            number_row("Offset (pt)", 0.0, SnapGrid::MAX_SIZE, grid.offset, move |v| {
+                canvas.set_snap_grid(SnapGrid { offset: v, ..canvas.snap_grid() });
+            })
+        };
         let straighten = {
             let canvas = canvas.clone();
-            check("Straighten hand-drawn lines", canvas.straighten(), move |on| canvas.set_straighten(on))
+            switch_row("Straighten lines", canvas.straighten(), move |on| canvas.set_straighten(on))
         };
-        grid.append(&straighten);
-        grid.append(&hint(
-            "The grid is invisible. Text boxes, images and shapes start on it; a straight pen line moves onto it \
-             without changing its length. Hold Alt to place or draw freely.",
-        ));
-        let step_grid = |d_size: f64, d_offset: f64| {
-            let canvas = canvas.clone();
-            move |_: &gtk::Button| {
-                let grid = canvas.snap_grid();
-                let size = (grid.size + d_size).clamp(SnapGrid::MIN_SIZE, SnapGrid::MAX_SIZE);
-                // `set_snap_grid` keeps the offset within one cell.
-                canvas.set_snap_grid(SnapGrid { size, offset: (grid.offset + d_offset).max(0.0), ..grid });
-            }
-        };
-        size_minus.connect_clicked(step_grid(-1.0, 0.0));
-        size_plus.connect_clicked(step_grid(1.0, 0.0));
-        offset_minus.connect_clicked(step_grid(0.0, -1.0));
-        offset_plus.connect_clicked(step_grid(0.0, 1.0));
-        column.append(&grid);
+        grid_group.add(&snap);
+        grid_group.add(&size);
+        grid_group.add(&offset);
+        grid_group.add(&straighten);
+        page.add(&grid_group);
 
         // --- Shapes
-        let shapes = section("Shapes");
+        let shapes = adw::PreferencesGroup::builder().title("Shapes").build();
         let regular = {
             let canvas = canvas.clone();
-            check("Perfect circles and squares", canvas.shape_regular(), move |on| canvas.set_shape_regular(on))
+            switch_row("Perfect circles and squares", canvas.shape_regular(), move |on| canvas.set_shape_regular(on))
         };
-        shapes.append(&regular);
-        shapes.append(&hint("Or hold Shift while drawing. With Shift, lines also turn in 45° steps."));
-        column.append(&shapes);
-
-        let widget = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vexpand(true)
-            .child(&column)
-            .build();
+        shapes.add(&regular);
+        page.add(&shapes);
 
         let refresh: Rc<dyn Fn()> = {
-            let widget = widget.clone();
+            let page = page.clone();
             Rc::new(move || {
-                if !widget.is_mapped() {
+                if !page.is_mapped() {
                     return;
                 }
-                // `set_active` only fires the handler on an actual change, so
-                // following the canvas here cannot loop back into it.
+                // Setting a control to the value it already has fires no
+                // handler, so following the canvas here cannot loop.
                 let grid = canvas.snap_grid();
                 touching.set_active(canvas.select_touching());
                 snap.set_active(grid.enabled);
+                size.set_value(grid.size);
+                offset.set_value(grid.offset);
                 straighten.set_active(canvas.straighten());
                 regular.set_active(canvas.shape_regular());
-                size_label.set_text(&format!("{} pt", grid.size.round() as i32));
-                offset_label.set_text(&format!("{} pt", grid.offset.round() as i32));
-                size_setting.set_sensitive(grid.enabled);
-                offset_setting.set_sensitive(grid.enabled);
+                size.set_sensitive(grid.enabled);
+                offset.set_sensitive(grid.enabled);
             })
         };
 
-        Self { widget, refresh }
+        Self { widget: page, refresh }
     }
 }
 

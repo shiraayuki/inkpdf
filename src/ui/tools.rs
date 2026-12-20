@@ -558,7 +558,7 @@ fn select_page(canvas: &Canvas, refreshers: &Refreshers) -> gtk::Box {
 
     let touching = {
         let canvas = canvas.clone();
-        check("Include objects only touched", canvas.select_touching(), move |on| canvas.set_select_touching(on))
+        check("Select touched objects", canvas.select_touching(), move |on| canvas.set_select_touching(on))
     };
     touching.set_tooltip_text(Some("Off: only objects that are completely inside the frame are selected"));
     page.append(&touching);

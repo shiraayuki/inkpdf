@@ -18,6 +18,7 @@ const PALETTE_LIGHT: &str = "\
 @define-color rl_ink #16181D;\
 @define-color rl_mute #5A606B;\
 @define-color rl_soft #EEF0F3;\
+@define-color rl_card #F2F3F5;\
 @define-color rl_on_ink #FFFFFF;\
 @define-color rl_accent #CF3D22;\
 @define-color rl_on_accent #FFFFFF;\
@@ -30,6 +31,7 @@ const PALETTE_DARK: &str = "\
 @define-color rl_ink #ECEDEF;\
 @define-color rl_mute #A2A7B1;\
 @define-color rl_soft #2A2D35;\
+@define-color rl_card #25282E;\
 @define-color rl_on_ink #16181D;\
 @define-color rl_accent #FF6B4A;\
 @define-color rl_on_accent #16181D;\
@@ -50,6 +52,8 @@ const ADWAITA_BRIDGE: &str = "\
 @define-color popover_fg_color @rl_ink;\
 @define-color dialog_bg_color @rl_chrome;\
 @define-color dialog_fg_color @rl_ink;\
+@define-color card_bg_color @rl_card;\
+@define-color card_fg_color @rl_ink;\
 @define-color accent_bg_color @rl_ink;\
 @define-color accent_fg_color @rl_on_ink;\
 @define-color accent_color @rl_ink;";
@@ -175,6 +179,13 @@ checkbutton.rl-check label { margin-left: 6px; }
 .rl-sep { background-color: @rl_line; min-width: 1px; min-height: 1px; }
 
 entry.rl-entry { min-height: 36px; border-radius: 9px; }
+
+/* Settings: groups of rows on a card, on the sidebar's spacing system. */
+preferencespage.rl-prefs > scrolledwindow > viewport > clamp > box { margin: 16px; border-spacing: 20px; }
+preferencespage.rl-prefs list.boxed-list { border: 1px solid @rl_line; border-radius: 12px; box-shadow: none; }
+preferencespage.rl-prefs list.boxed-list > row { border-color: @rl_line; }
+preferencespage.rl-prefs switch:checked { background-color: @rl_ink; }
+preferencespage.rl-prefs switch:checked > slider { background-color: @rl_on_ink; }
 
 .rl-float scale { min-height: 44px; padding: 0; }
 .rl-float scale trough { min-height: 4px; border-radius: 2px; background-color: @rl_line; }
