@@ -325,7 +325,7 @@ impl Browser {
 /// A folder in the list: its name, how much is in it, and an arrow that
 /// says a click goes into it.
 fn folder_row(path: &Path, name: &str, show_hidden: bool) -> gtk::Button {
-    let count = list_dir_entries(path, show_hidden).len();
+    let count = count_dir_entries(path, show_hidden);
     let meta = match count {
         0 => "Empty".to_string(),
         1 => "1 item".to_string(),
@@ -454,20 +454,38 @@ fn list_dir_entries(dir: &std::path::Path, show_hidden: bool) -> Vec<(PathBuf, b
         .into_iter()
         .flatten()
         .filter_map(|entry| entry.ok())
-        .filter(|entry| show_hidden || !entry.file_name().to_string_lossy().starts_with('.'))
-        .filter_map(|entry| {
-            let path = entry.path();
-            if path.is_dir() {
-                return Some((path, true));
-            }
-            let is_doc = path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf") || ext.eq_ignore_ascii_case(FILE_EXTENSION));
-            is_doc.then_some((path, false))
-        })
+        .filter_map(|entry| Some((entry.path(), shown_entry(&entry, show_hidden)?)))
         .collect();
     found.sort_by(|(a, a_dir), (b, b_dir)| b_dir.cmp(a_dir).then_with(|| a.file_name().cmp(&b.file_name())));
     found
+}
+
+/// How many entries `list_dir_entries` would list, without listing them.
+fn count_dir_entries(dir: &std::path::Path, show_hidden: bool) -> usize {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| shown_entry(entry, show_hidden).is_some())
+        .count()
+}
+
+/// Whether the browser shows `entry`, and if so whether as a folder:
+/// folders (also behind a link) and `.pdf`/`.inkpdf` files. Told from the
+/// directory listing itself - only a link is followed to see what it is.
+fn shown_entry(entry: &std::fs::DirEntry, show_hidden: bool) -> Option<bool> {
+    let name = entry.file_name();
+    if !show_hidden && name.as_encoded_bytes().starts_with(b".") {
+        return None;
+    }
+    let kind = entry.file_type().ok()?;
+    if kind.is_dir() || (kind.is_symlink() && entry.path().is_dir()) {
+        return Some(true);
+    }
+    let is_doc = Path::new(&name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf") || ext.eq_ignore_ascii_case(FILE_EXTENSION));
+    is_doc.then_some(false)
 }
 
 #[cfg(test)]
@@ -510,6 +528,11 @@ mod tests {
         std::fs::write(root.join("ignore.txt"), b"").unwrap();
         std::fs::create_dir_all(root.join(".hidden")).unwrap();
         std::fs::write(root.join(".secret.pdf"), b"").unwrap();
+        // Links count as what they lead to.
+        std::os::unix::fs::symlink(root.join("asubdir"), root.join("linked")).unwrap();
+        std::os::unix::fs::symlink(root.join("notes.pdf"), root.join("linked.pdf")).unwrap();
+        std::os::unix::fs::symlink(root.join("ignore.txt"), root.join("linked.txt")).unwrap();
+        let counts = (count_dir_entries(&root, false), count_dir_entries(&root, true));
 
         let names = |show_hidden: bool| -> Vec<String> {
             list_dir_entries(&root, show_hidden)
@@ -522,7 +545,11 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
 
         // Dirs first (alphabetical), then only the pdf/inkpdf files (alphabetical).
-        assert_eq!(shown, vec!["asubdir/", "zsubdir/", "doc.inkpdf", "notes.pdf"]);
-        assert_eq!(all, vec![".hidden/", "asubdir/", "zsubdir/", ".secret.pdf", "doc.inkpdf", "notes.pdf"]);
+        assert_eq!(shown, vec!["asubdir/", "linked/", "zsubdir/", "doc.inkpdf", "linked.pdf", "notes.pdf"]);
+        assert_eq!(
+            all,
+            vec![".hidden/", "asubdir/", "linked/", "zsubdir/", ".secret.pdf", "doc.inkpdf", "linked.pdf", "notes.pdf"]
+        );
+        assert_eq!(counts, (shown.len(), all.len()));
     }
 }
