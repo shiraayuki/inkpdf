@@ -356,13 +356,19 @@ pub fn install() {
         // `share/inkpdf/icons`, not the shared `share/icons` hicolor tree -
         // Flatpak's export step silently drops icon files there unless
         // their name matches the app ID, which our per-tool icon names don't.
+        // A release build run from a checkout (target/release/inkpdf) finds
+        // the checkout's icons two folders up; only debug builds also know
+        // where they were built, so packages don't carry a build path.
         let icon_theme = gtk::IconTheme::for_display(&display);
-        if let Some(installed) = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().and_then(|bin| bin.parent()).map(|prefix| prefix.join("share/inkpdf/icons")))
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(prefix) = exe.parent().and_then(|bin| bin.parent())
         {
-            icon_theme.add_search_path(&installed);
+            icon_theme.add_search_path(prefix.join("share/inkpdf/icons"));
+            if let Some(checkout) = prefix.parent() {
+                icon_theme.add_search_path(checkout.join("data/icons"));
+            }
         }
+        #[cfg(debug_assertions)]
         icon_theme.add_search_path(concat!(env!("CARGO_MANIFEST_DIR"), "/data/icons"));
     });
 }
