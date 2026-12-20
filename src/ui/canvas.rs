@@ -6417,7 +6417,7 @@ impl PictureCache {
             shrink *= 2;
         }
         self.clock += 1;
-        let key = bytes.as_ptr() as *const u8 as usize;
+        let key = bytes.as_ptr() as usize;
         let alive = |entry: &DecodedPicture| entry.source.upgrade().is_some_and(|b| std::sync::Arc::ptr_eq(&b, bytes));
         if let Some(entry) = self.pictures.get_mut(&key).filter(|entry| alive(entry))
             && (entry.shrink <= shrink || entry.surface.is_none())
@@ -6548,15 +6548,17 @@ fn draw_image(c: &cairo::Context, img: &ImageAnnotation) {
     let _ = c.restore();
 }
 
+/// A picture's bytes (held weakly, see `DecodedPicture`) and full size.
+type PictureSize = (std::sync::Weak<[u8]>, Option<(i32, i32)>);
+
 /// The full size of the picture in `bytes`, remembered per picture.
 fn picture_size_hint(bytes: &std::sync::Arc<[u8]>) -> Option<(i32, i32)> {
     thread_local! {
-        static SIZES: RefCell<HashMap<usize, (std::sync::Weak<[u8]>, Option<(i32, i32)>)>> =
-            RefCell::new(HashMap::new());
+        static SIZES: RefCell<HashMap<usize, PictureSize>> = RefCell::new(HashMap::new());
     }
     SIZES.with(|sizes| {
         let mut sizes = sizes.borrow_mut();
-        let key = bytes.as_ptr() as *const u8 as usize;
+        let key = bytes.as_ptr() as usize;
         if let Some((source, size)) = sizes.get(&key)
             && source.upgrade().is_some_and(|b| std::sync::Arc::ptr_eq(&b, bytes))
         {
@@ -7753,11 +7755,11 @@ mod tests {
         let mut cache = PictureCache::default();
         let red = png(8, 8, (1.0, 0.0, 0.0));
         cache.get(&red, 1.0).unwrap();
-        let red_key = red.as_ptr() as *const u8 as usize;
+        let red_key = red.as_ptr() as usize;
         drop(red);
         // Held weakly, the gone picture's memory isn't reused meanwhile...
         let blue = png(8, 8, (0.0, 0.0, 1.0));
-        assert_ne!(blue.as_ptr() as *const u8 as usize, red_key);
+        assert_ne!(blue.as_ptr() as usize, red_key);
         let (surface, _) = cache.get(&blue, 1.0).unwrap();
         let mut copy = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).unwrap();
         {
