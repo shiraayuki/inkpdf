@@ -1,19 +1,16 @@
 use std::future::Future;
 use std::io::{BufReader, BufWriter};
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::net::UnixStream;
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail};
 use gtk::cairo;
 
+use crate::engine::ipc::{self, MappedPixels};
 use crate::engine::pdf_worker::{RENDER_WORKER_ARG, worker_exe_path};
 pub use crate::engine::worker_protocol::OutlineEntry;
-use crate::engine::worker_protocol::{
-    MappedPixels, RenderRequest, RenderResponse, read_message, recv_fd, write_message,
-};
+use crate::engine::worker_protocol::{RenderRequest, RenderResponse, read_message, write_message};
 
 /// A character's box `[x1, y1, x2, y2]` in page points: single precision
 /// is plenty on a page, and keeps a long document's text half the size.
@@ -51,8 +48,8 @@ pub struct Raster {
     pub data: Pixels,
 }
 
-/// Where a page's pixels are: in the worker's memory file, mapped here, or
-/// copied over the stream.
+/// Where a page's pixels are: in the worker's shared memory, mapped here,
+/// or copied over the stream.
 pub enum Pixels {
     Mapped(MappedPixels),
     Copied(Vec<u8>),
@@ -97,7 +94,13 @@ pub enum Urgency {
     Now,
 }
 
-type Io = (BufWriter<UnixStream>, BufReader<UnixStream>);
+/// The streams to and from one worker, and what it takes to receive the
+/// shared memory its pages come in.
+struct Io {
+    to: BufWriter<ipc::ToWorker>,
+    from: BufReader<ipc::FromWorker>,
+    peer: ipc::Peer,
+}
 
 /// A render waiting for the worker's render thread.
 struct Job {
@@ -232,18 +235,9 @@ impl PdfDocument {
 
 impl Worker {
     fn spawn(data: Arc<[u8]>) -> Result<Self> {
-        // A Unix socket as the worker's stdin and stdout rather than two
-        // pipes: it can pass the memory files rendered pages come in.
-        let (ours, theirs) = UnixStream::pair().context("making the worker's socket")?;
-        let child = Command::new(worker_exe_path())
-            .arg(RENDER_WORKER_ARG)
-            .stdin(Stdio::from(OwnedFd::from(theirs.try_clone()?)))
-            .stdout(Stdio::from(OwnedFd::from(theirs)))
-            .stderr(Stdio::inherit())
-            .spawn()
-            .context("spawning sandboxed PDF render worker")?;
-        let mut stdin = BufWriter::new(ours.try_clone()?);
-        let mut stdout = BufReader::new(ours);
+        let (child, peer, to, from) = ipc::spawn_worker(&worker_exe_path(), RENDER_WORKER_ARG)?;
+        let mut stdin = BufWriter::new(to);
+        let mut stdout = BufReader::new(from);
 
         let began = std::time::Instant::now();
         write_message(&mut stdin, &RenderRequest::Load, &data)?;
@@ -262,7 +256,7 @@ impl Worker {
             _ => bail!("unexpected worker response to Load"),
         };
 
-        let io = Arc::new(Mutex::new((stdin, stdout)));
+        let io = Arc::new(Mutex::new(Io { to: stdin, from: stdout, peer }));
         let queue: Arc<(Mutex<Queue>, Condvar)> = Arc::default();
         {
             let (io, queue) = (io.clone(), queue.clone());
@@ -286,9 +280,8 @@ impl Worker {
 
     fn page_text(&self, index: usize) -> Result<PageText> {
         let mut io = self.io();
-        let (stdin, stdout) = &mut *io;
-        write_message(stdin, &RenderRequest::PageText { page_index: index }, &[])?;
-        let (resp, _): (RenderResponse, Vec<u8>) = read_message(stdout)?;
+        write_message(&mut io.to, &RenderRequest::PageText { page_index: index }, &[])?;
+        let (resp, _): (RenderResponse, Vec<u8>) = read_message(&mut io.from)?;
         match resp {
             RenderResponse::Text { text, boxes } => Ok(PageText::from_layout(&text, &boxes)),
             RenderResponse::Error(msg) => bail!("reading page text failed: {msg}"),
@@ -298,9 +291,8 @@ impl Worker {
 
     fn outline(&self) -> Result<Vec<OutlineEntry>> {
         let mut io = self.io();
-        let (stdin, stdout) = &mut *io;
-        write_message(stdin, &RenderRequest::Outline, &[])?;
-        let (resp, _): (RenderResponse, Vec<u8>) = read_message(stdout)?;
+        write_message(&mut io.to, &RenderRequest::Outline, &[])?;
+        let (resp, _): (RenderResponse, Vec<u8>) = read_message(&mut io.from)?;
         match resp {
             RenderResponse::Outline { entries } => Ok(entries),
             RenderResponse::Error(msg) => bail!("reading the table of contents failed: {msg}"),
@@ -321,23 +313,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn render_raster(io: &mut Io, index: usize, width: i32, height: i32, zoom: f64) -> Result<Raster> {
     let began = std::time::Instant::now();
-    let (stdin, stdout) = io;
-    write_message(stdin, &RenderRequest::RenderPage { page_index: index, width, height, zoom }, &[])?;
-    // The byte that may carry the memory file comes first, read straight
-    // off the socket: nothing may sit read ahead in the buffer.
-    if !stdout.buffer().is_empty() {
-        bail!("the worker sent more than it was asked for");
-    }
-    let file = recv_fd(stdout.get_ref().as_raw_fd())?;
-    let (resp, data): (RenderResponse, Vec<u8>) = read_message(stdout)?;
+    write_message(&mut io.to, &RenderRequest::RenderPage { page_index: index, width, height, zoom }, &[])?;
+    // The shared memory the page may come in is handed over first.
+    let memory = ipc::receive_memory(&mut io.from, &io.peer)?;
+    let (resp, data): (RenderResponse, Vec<u8>) = read_message(&mut io.from)?;
     match resp {
         RenderResponse::Rendered { width, height, stride, millis } => {
-            let data = match file {
-                Some(file) => {
+            let data = match memory {
+                Some(memory) => {
                     if width <= 0 || height <= 0 || stride < width.saturating_mul(4) {
                         bail!("the worker rendered a page of an impossible size");
                     }
-                    Pixels::Mapped(MappedPixels::map(&file, stride as usize * height as usize)?)
+                    Pixels::Mapped(MappedPixels::map(&memory, stride as usize * height as usize)?)
                 }
                 None => Pixels::Copied(data),
             };
@@ -529,9 +516,9 @@ mod tests {
             .expect("not called off")
             .expect("rendered");
         assert_eq!((raster.width, raster.height), (60, 80));
-        assert!(matches!(raster.data, Pixels::Mapped(_)), "the pixels come in the worker's memory file");
+        assert!(matches!(raster.data, Pixels::Mapped(_)), "the pixels come in the worker's shared memory");
         let mut surface = raster.into_surface().unwrap();
-        // Drawn on here without the worker's file changing (it is sealed).
+        // Drawn on here without the worker's memory changing.
         let c = cairo::Context::new(&surface).unwrap();
         c.set_source_rgb(0.0, 0.0, 0.0);
         c.paint().unwrap();
@@ -542,25 +529,6 @@ mod tests {
         called_off.cancel();
         assert!(context.block_on(pdf.render_later(0, 0, (60, 80), 0.1, Urgency::Now, called_off)).is_none());
         assert!(context.block_on(pdf.render_later(7, 0, (60, 80), 0.1, Urgency::Now, RenderTicket::default())).unwrap().is_err());
-    }
-
-    #[test]
-    fn only_a_memory_file_sealed_against_shrinking_and_big_enough_is_mapped() {
-        use std::os::fd::FromRawFd;
-        let file = |len: i64, seals: i32| unsafe {
-            let fd = OwnedFd::from_raw_fd(libc::memfd_create(c"test".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING));
-            assert_eq!(libc::ftruncate(fd.as_raw_fd(), len), 0);
-            if seals != 0 {
-                assert_eq!(libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals), 0);
-            }
-            fd
-        };
-        assert!(MappedPixels::map(&file(4096, 0), 4096).is_err(), "could shrink");
-        assert!(MappedPixels::map(&file(1024, libc::F_SEAL_SHRINK), 4096).is_err(), "too small");
-        assert!(MappedPixels::map(&file(4096, libc::F_SEAL_SHRINK), 0).is_err());
-        let mut pixels = MappedPixels::map(&file(4096, libc::F_SEAL_SHRINK | libc::F_SEAL_WRITE), 4096).unwrap();
-        pixels.as_mut()[4095] = 7;
-        assert_eq!(pixels.as_mut().len(), 4096);
     }
 
     #[test]

@@ -11,15 +11,30 @@ flate2 = "1.1.9"
 futures-channel = "0.3.32"
 gtk = { version = "0.11.4", package = "gtk4", features = ["v4_12"] }
 ink-stroke-modeler-rs = "0.1.0"
-landlock = "0.4.5"
-libc = "0.2.186"
 poppler-rs = { version = "0.26.0", features = ["v0_82"] }
 pulldown-cmark = { version = "0.13.4", default-features = false }
-seccompiler = "0.5.0"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0.150"
 thiserror = "2.0.18"
 uuid = { version = "1.23.4", features = ["v4", "serde"] }
+
+# The PDF workers' sandbox and the shared memory pages come back in, per
+# system (see engine::ipc and engine::sandbox).
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.5"
+libc = "0.2.186"
+seccompiler = "0.5.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
 
 # The hot paths are in cairo and poppler, so this is mostly about size:
 # one optimized unit, no unwinding tables (a panic in a GTK callback

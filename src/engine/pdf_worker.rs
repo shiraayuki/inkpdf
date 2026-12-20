@@ -11,12 +11,11 @@
 //!   to a destination path fixed at spawn time, then exits.
 //!
 //! Splitting these two roles - rather than one do-everything worker - keeps
-//! each one's sandbox tight: the render worker never gets any filesystem
-//! write access at all, and the export worker only ever gets write access
-//! to the one path it was told to write to.
+//! each one's sandbox tight: neither gets any filesystem write access. The
+//! export worker opens the one file it writes before the sandbox closes in,
+//! and writes through that.
 
 use std::io::{Write, stdin, stdout};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -25,9 +24,9 @@ use gtk::cairo;
 use gtk::glib;
 
 use crate::engine::document::Document;
-use crate::engine::sandbox;
+use crate::engine::{ipc, sandbox};
 use crate::engine::worker_protocol::{
-    ExportRequest, ExportResponse, OutlineEntry, RenderRequest, RenderResponse, read_message, send_fd, write_message,
+    ExportRequest, ExportResponse, OutlineEntry, RenderRequest, RenderResponse, read_message, write_message,
 };
 
 pub const RENDER_WORKER_ARG: &str = "--pdf-render-worker";
@@ -56,7 +55,7 @@ pub(crate) fn worker_exe_path() -> PathBuf {
     harness
         .ancestors()
         .skip(1) // the harness binary itself
-        .map(|dir| dir.join("inkpdf"))
+        .map(|dir| dir.join(format!("inkpdf{}", std::env::consts::EXE_SUFFIX)))
         .find(|candidate| candidate.is_file())
         .expect("inkpdf binary built next to the test harness")
 }
@@ -92,7 +91,7 @@ pub fn spawn_export_worker(doc: &Document, path: &Path) -> Result<()> {
 /// normally - exits once the parent closes its end of the pipe (the tab
 /// closed, or the app quit).
 pub fn run_render_worker() -> ! {
-    sandbox::apply(&[]);
+    sandbox::apply();
 
     let mut stdin = stdin().lock();
     // Rust's stdout writes out at every newline - in a page's pixels, every
@@ -136,18 +135,18 @@ pub fn run_render_worker() -> ! {
             RenderRequest::RenderPage { page_index, width, height, zoom } => {
                 let began = std::time::Instant::now();
                 let millis = || began.elapsed().as_secs_f64() * 1000.0;
-                // Into a memory file handed over whole, if it can be made;
-                // else through the stream. Either way the byte that may
-                // carry the file comes first.
-                if let Ok((file, stride)) = render_to_memory_file(doc.as_ref(), page_index, width, height, zoom) {
+                // Into shared memory handed over whole, if it can be made;
+                // else through the stream. Either way word of the memory
+                // comes first.
+                if let Ok((memory, stride)) = render_to_memory(doc.as_ref(), page_index, width, height, zoom) {
                     let millis = millis();
-                    if send_fd(std::io::stdout().as_raw_fd(), Some(&file)).is_err() {
+                    if ipc::send_memory(&mut stdout, Some(memory)).is_err() {
                         std::process::exit(0);
                     }
                     let _ = write_message(&mut stdout, &RenderResponse::Rendered { width, height, stride, millis }, &[]);
                     continue;
                 }
-                if send_fd(std::io::stdout().as_raw_fd(), None).is_err() {
+                if ipc::send_memory(&mut stdout, None).is_err() {
                     std::process::exit(0);
                 }
                 match render_one_page(doc.as_ref(), page_index, width, height, zoom) {
@@ -327,65 +326,33 @@ fn paint_page(doc: Option<&poppler::Document>, page_index: usize, surface: &cair
     Ok(())
 }
 
-/// Renders the page into a fresh memory file, so the pixels reach the main
-/// process without being copied (see `worker_protocol::MappedPixels`):
-/// returned sealed - it can no longer be written, grown or shrunk - with
-/// its stride.
-fn render_to_memory_file(
+/// Renders the page into fresh shared memory, so the pixels reach the main
+/// process without being copied (see `engine::ipc`); returned with its
+/// stride.
+fn render_to_memory(
     doc: Option<&poppler::Document>,
     page_index: usize,
     width: i32,
     height: i32,
     zoom: f64,
-) -> Result<(OwnedFd, i32)> {
+) -> Result<(ipc::SharedMemory, i32)> {
     let stride = cairo::Format::ARgb32.stride_for_width(width.max(0) as u32)?;
-    let len = stride as usize * height.max(0) as usize;
-    if width <= 0 || height <= 0 {
-        bail!("nothing to render");
-    }
-    // SAFETY: memfd_create/ftruncate/mmap/fcntl on a descriptor owned here;
-    // the surface over the mapping is finished before it is unmapped.
-    unsafe {
-        let raw = libc::memfd_create(c"inkpdf-page".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING);
-        if raw < 0 {
-            bail!("memfd_create: {}", std::io::Error::last_os_error());
-        }
-        let file = OwnedFd::from_raw_fd(raw);
-        if libc::ftruncate(file.as_raw_fd(), len as libc::off_t) != 0 {
-            bail!("ftruncate: {}", std::io::Error::last_os_error());
-        }
-        let map = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, file.as_raw_fd(), 0);
-        if map == libc::MAP_FAILED {
-            bail!("mmap: {}", std::io::Error::last_os_error());
-        }
-        let painted = cairo::ImageSurface::create_for_data_unsafe(map.cast(), cairo::Format::ARgb32, width, height, stride)
-            .map_err(anyhow::Error::from)
-            .and_then(|surface| {
-                let painted = paint_page(doc, page_index, &surface, zoom);
-                surface.finish();
-                painted
-            });
-        libc::munmap(map, len);
-        painted?;
-        let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL;
-        if libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) != 0 {
-            bail!("sealing: {}", std::io::Error::last_os_error());
-        }
-        Ok((file, stride))
-    }
+    let memory = ipc::paint_into_memory(width, height, stride, |surface| paint_page(doc, page_index, surface, zoom))?;
+    Ok((memory, stride))
 }
 
-/// Entry point when re-invoked with [`EXPORT_WORKER_ARG`]. Sandboxed with
-/// write access scoped to `dest`'s parent directory only - reads exactly
-/// one request, does the job, replies once, and exits.
+/// Entry point when re-invoked with [`EXPORT_WORKER_ARG`]. Opens `dest`,
+/// then sandboxes itself - no write access anywhere, the open file aside -
+/// reads exactly one request, does the job, replies once, and exits.
 pub fn run_export_worker(dest: PathBuf) -> ! {
-    let write_dir = dest.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-    sandbox::apply(&[&write_dir]);
+    let file = std::fs::File::create(&dest).with_context(|| format!("could not write {}", dest.display()));
+    sandbox::apply();
 
     let mut stdin = stdin().lock();
     let mut stdout = stdout().lock();
 
     let result: Result<()> = (|| {
+        let file = file?;
         let (_req, blob): (ExportRequest, Vec<u8>) = read_message(&mut stdin)?;
         let doc: Document = crate::engine::storage::from_bytes(&blob).context("parsing document to export")?;
         // Reaches into `ui::canvas` for the actual drawing code (annotation
@@ -393,7 +360,7 @@ pub fn run_export_worker(dest: PathBuf) -> ! {
         // duplicating ~thousands of lines of pure-Cairo logic that happens
         // to live there; it's `pub(crate)`-scoped and doesn't touch GTK
         // widgets, only `cairo::Context` and the document model.
-        crate::ui::canvas::render_document_to_pdf_local(&doc, &dest)
+        crate::ui::canvas::render_document_to_pdf(&doc, file)
     })();
 
     let resp = match result {

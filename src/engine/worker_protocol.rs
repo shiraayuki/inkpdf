@@ -5,7 +5,6 @@
 //! JSON, which would bloat them ~3-4x as a number-per-byte array.
 
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -43,9 +42,9 @@ pub struct OutlineEntry {
 pub enum RenderResponse {
     Loaded { page_sizes: Vec<(f64, f64)> },
     /// Premultiplied ARGB32 pixels, `stride` bytes per row (matches
-    /// `cairo::Format::ARgb32`/`ImageSurface::stride`): in the sealed memory
-    /// file passed just before this message (see `send_fd`), or else as
-    /// the raw blob.
+    /// `cairo::Format::ARgb32`/`ImageSurface::stride`): in the shared
+    /// memory handed over just before this message (see `engine::ipc`), or
+    /// else as the raw blob.
     /// `millis`: how long the worker took to render it.
     Rendered {
         width: i32,
@@ -81,148 +80,6 @@ pub enum ExportResponse {
 /// compromised one) shouldn't be able to make its counterpart allocate an
 /// unbounded amount of memory just by claiming a huge length.
 const MAX_MESSAGE_BYTES: u64 = 1024 * 1024 * 1024;
-
-/// Sends one byte over the Unix socket `socket`, with `fd` passed along if
-/// given - the receiver gets its own descriptor for the same file.
-pub fn send_fd(socket: RawFd, fd: Option<&OwnedFd>) -> std::io::Result<()> {
-    let mut byte = [u8::from(fd.is_some())];
-    let mut iov = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: 1 };
-    let mut control = [0u8; 64];
-    // SAFETY: plain sendmsg(2) on buffers that outlive the call; the
-    // control message is laid out with the CMSG_* macros inside `control`,
-    // which is big enough for one descriptor.
-    unsafe {
-        let mut msg: libc::msghdr = std::mem::zeroed();
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        if let Some(fd) = fd {
-            let space = libc::CMSG_SPACE(size_of::<RawFd>() as u32) as usize;
-            msg.msg_control = control.as_mut_ptr().cast();
-            msg.msg_controllen = space as _;
-            let cmsg = libc::CMSG_FIRSTHDR(&msg);
-            (*cmsg).cmsg_level = libc::SOL_SOCKET;
-            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as u32) as _;
-            std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>(), fd.as_raw_fd());
-        }
-        loop {
-            if libc::sendmsg(socket, &msg, libc::MSG_NOSIGNAL) == 1 {
-                return Ok(());
-            }
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
-    }
-}
-
-/// Receives the byte `send_fd` sent over `socket`, and the descriptor
-/// passed along with it, if any.
-pub fn recv_fd(socket: RawFd) -> Result<Option<OwnedFd>> {
-    let mut byte = [0u8; 1];
-    let mut iov = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: 1 };
-    let mut control = [0u8; 64];
-    // SAFETY: plain recvmsg(2) into buffers that outlive the call; every
-    // descriptor the kernel passed is taken into an `OwnedFd` (so closed
-    // if it isn't the one expected).
-    unsafe {
-        let mut msg: libc::msghdr = std::mem::zeroed();
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = control.as_mut_ptr().cast();
-        msg.msg_controllen = control.len() as _;
-        let got = loop {
-            let got = libc::recvmsg(socket, &mut msg, libc::MSG_CMSG_CLOEXEC);
-            if got >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                break got;
-            }
-        };
-        if got != 1 {
-            bail!("the worker hung up ({})", std::io::Error::last_os_error());
-        }
-        let mut fds = Vec::new();
-        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
-        while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
-                let count = ((*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / size_of::<RawFd>();
-                for i in 0..count {
-                    fds.push(OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i))));
-                }
-            }
-            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
-        }
-        if msg.msg_flags & libc::MSG_CTRUNC != 0 || fds.len() > 1 || fds.len() != usize::from(byte[0] == 1) {
-            bail!("the worker passed {} descriptors where it said {}", fds.len(), byte[0]);
-        }
-        Ok(fds.pop())
-    }
-}
-
-/// Pixels the PDF worker rendered into a memory file, mapped into this
-/// process: privately, so drawing on them changes nothing for the worker.
-pub struct MappedPixels {
-    ptr: std::ptr::NonNull<u8>,
-    len: usize,
-}
-
-// SAFETY: the mapping belongs to this value alone; nothing else reads or
-// writes it through another pointer.
-unsafe impl Send for MappedPixels {}
-
-impl MappedPixels {
-    /// Maps the first `len` bytes of the memory file `fd`. Refused unless
-    /// the file is sealed against shrinking and at least `len` long - a
-    /// file that could shrink under the mapping would crash this process
-    /// on the next read.
-    pub fn map(fd: &OwnedFd, len: usize) -> Result<Self> {
-        if len == 0 {
-            bail!("nothing to map");
-        }
-        // SAFETY: fcntl/fstat/mmap on a descriptor we own; the mapping is
-        // checked for failure and only kept as long as `Self`.
-        unsafe {
-            let seals = libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS);
-            if seals < 0 || seals & libc::F_SEAL_SHRINK == 0 {
-                bail!("the worker's memory file is not sealed against shrinking");
-            }
-            let mut stat: libc::stat = std::mem::zeroed();
-            if libc::fstat(fd.as_raw_fd(), &mut stat) != 0 || (stat.st_size as u64) < len as u64 {
-                bail!("the worker's memory file is smaller than the page");
-            }
-            let ptr = libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE,
-                fd.as_raw_fd(),
-                0,
-            );
-            if ptr == libc::MAP_FAILED {
-                bail!("mapping the worker's memory file failed: {}", std::io::Error::last_os_error());
-            }
-            Ok(Self { ptr: std::ptr::NonNull::new_unchecked(ptr.cast()), len })
-        }
-    }
-}
-
-impl AsMut<[u8]> for MappedPixels {
-    fn as_mut(&mut self) -> &mut [u8] {
-        // SAFETY: `ptr` maps `len` readable and writable bytes for as long
-        // as `self` lives.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
-    }
-}
-
-impl Drop for MappedPixels {
-    fn drop(&mut self) {
-        // SAFETY: unmaps exactly the mapping made in `map`.
-        unsafe {
-            libc::munmap(self.ptr.as_ptr().cast(), self.len);
-        }
-    }
-}
 
 /// Writes `header` (JSON) then `blob` (raw bytes), each length-prefixed.
 pub fn write_message<H: Serialize, W: Write>(w: &mut W, header: &H, blob: &[u8]) -> Result<()> {

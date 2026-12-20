@@ -2,6 +2,7 @@
 
 pub mod autosave;
 pub mod document;
+pub mod ipc;
 pub mod pdf;
 pub mod pdf_worker;
 pub mod perf;

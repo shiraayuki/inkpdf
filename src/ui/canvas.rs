@@ -6573,17 +6573,24 @@ fn compose_background(
     Some(surface)
 }
 
-/// Flattens `doc` into a real, multi-page PDF file at `path`: each document
-/// page becomes one PDF page at its own size (in PDF points, so no zoom/
-/// scale is applied - unlike `page_surface`, which rasterizes for on-screen
-/// display). Any `PageKind::Pdf` page is rendered straight from `doc`'s own
-/// embedded PDF bytes via local poppler handles (one per embedded PDF).
+/// `render_document_to_pdf` into a file at `path`, for tests.
+#[cfg(test)]
+pub(crate) fn render_document_to_pdf_local(doc: &Document, path: &std::path::Path) -> anyhow::Result<()> {
+    render_document_to_pdf(doc, std::fs::File::create(path)?)
+}
+
+/// Flattens `doc` into a real, multi-page PDF written to `out`: each
+/// document page becomes one PDF page at its own size (in PDF points, so no
+/// zoom/scale is applied - unlike `page_surface`, which rasterizes for
+/// on-screen display). Any `PageKind::Pdf` page is rendered straight from
+/// `doc`'s own embedded PDF bytes via local poppler handles (one per
+/// embedded PDF).
 ///
 /// Must only ever run inside the already-sandboxed export worker (see
 /// `engine::pdf_worker::run_export_worker`) - unlike the rest of the app,
 /// this parses untrusted PDF bytes directly, with none of the IPC-based
 /// isolation `engine::pdf::PdfDocument` gives the main process.
-pub(crate) fn render_document_to_pdf_local(doc: &Document, path: &std::path::Path) -> anyhow::Result<()> {
+pub(crate) fn render_document_to_pdf<W: std::io::Write + 'static>(doc: &Document, out: W) -> anyhow::Result<()> {
     let poppler_docs = doc
         .sources()
         .map(|src| {
@@ -6594,7 +6601,7 @@ pub(crate) fn render_document_to_pdf_local(doc: &Document, path: &std::path::Pat
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     let first = doc.pages.first().ok_or_else(|| anyhow::anyhow!("document has no pages"))?;
-    let surface = cairo::PdfSurface::new(first.width, first.height, path)?;
+    let surface = cairo::PdfSurface::for_stream(first.width, first.height, std::io::BufWriter::new(out))?;
 
     for (i, page) in doc.pages.iter().enumerate() {
         if i > 0 {
@@ -6628,8 +6635,10 @@ pub(crate) fn render_document_to_pdf_local(doc: &Document, path: &std::path::Pat
         c.show_page()?;
     }
 
-    surface.finish();
-    surface.status()?;
+    let out = surface.finish_output_stream().map_err(|e| anyhow::anyhow!("writing the PDF failed: {}", e.error))?;
+    if let Ok(mut out) = out.downcast::<std::io::BufWriter<W>>() {
+        std::io::Write::flush(&mut *out).map_err(|e| anyhow::anyhow!("writing the PDF failed: {e}"))?;
+    }
     Ok(())
 }
 
