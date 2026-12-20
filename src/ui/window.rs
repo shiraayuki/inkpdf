@@ -1399,7 +1399,7 @@ fn build_status_chip(canvas: &Canvas) -> StatusChip {
             let page = if count == 0 { 0 } else { canvas.current_index() + 1 };
             page_label.set_text(&format!("{page} / {count}"));
             pages.update_property(&[gtk::accessible::Property::Label(&format!("Pages, page {page} of {count}"))]);
-            let percent = (canvas.zoom() * 100.0).round() as i32;
+            let percent = (canvas.shown_zoom() * 100.0).round() as i32;
             zoom_label.set_text(&format!("{percent}%"));
             zoom_reset.update_property(&[gtk::accessible::Property::Label(&format!(
                 "Zoom {percent} percent, reset to 100"

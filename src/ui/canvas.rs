@@ -25,6 +25,12 @@ const PAGE_GAP: f64 = 16.0;
 const MIN_ZOOM: f64 = 0.1;
 const MAX_ZOOM: f64 = 6.0;
 const ZOOM_STEP: f64 = 1.25;
+/// How fast Ctrl+scrolling on a touchpad zooms: the zoom changes by a
+/// factor e for this many over-1 pixels of scrolling.
+const TOUCHPAD_ZOOM_RATE: f64 = 0.01;
+/// How long Ctrl+scrolling on a touchpad must rest before the zoom it got
+/// to is laid out.
+const ZOOM_SETTLE: Duration = Duration::from_millis(160);
 const TEXT_SIZE: f64 = 16.0;
 const MIN_BOX_WIDTH: f64 = 4.0;
 /// Squared pixel distance a press must move before it counts as a drag (not a click).
@@ -632,6 +638,107 @@ impl PdfSelection {
     }
 }
 
+/// The pages rendered for the screen. After a zoom change the old
+/// renders are kept as stale ones, shown scaled until each page is
+/// rendered again at the new zoom - so zooming never flashes blank pages.
+/// Dropping a page (it changed) drops its stale render too.
+#[derive(Default)]
+struct PageCache {
+    fresh: HashMap<usize, cairo::ImageSurface>,
+    /// Renders from an earlier zoom, with that zoom.
+    stale: HashMap<usize, (cairo::ImageSurface, f64)>,
+}
+
+impl PageCache {
+    fn get(&self, index: &usize) -> Option<&cairo::ImageSurface> {
+        self.fresh.get(index)
+    }
+
+    fn insert(&mut self, index: usize, surface: cairo::ImageSurface) {
+        self.stale.remove(&index);
+        self.fresh.insert(index, surface);
+    }
+
+    fn remove(&mut self, index: &usize) {
+        self.fresh.remove(index);
+        self.stale.remove(index);
+    }
+
+    fn clear(&mut self) {
+        self.fresh.clear();
+        self.stale.clear();
+    }
+
+    /// The zoom changed from `old`: every render becomes a stale one.
+    fn zoomed(&mut self, old: f64) {
+        for (index, surface) in self.fresh.drain() {
+            self.stale.insert(index, (surface, old));
+        }
+    }
+
+    fn stale(&self, index: &usize) -> Option<&(cairo::ImageSurface, f64)> {
+        self.stale.get(index)
+    }
+}
+
+/// A zoom gesture (pinch, or Ctrl+scroll on a touchpad) in progress.
+/// Until it ends the layout stays at `base` and the screen is only scaled:
+/// what was at `anchor` (drawing area coordinates) is drawn `scale` times
+/// as big around where the fingers are now. Positions in the scrolled
+/// view (`start`, `now`) are relative to its top-left corner.
+///
+/// Where the laid-out pages could not follow - a page narrower than the
+/// view stays centered, the document's top and end don't scroll past the
+/// view's edges - the scaled picture doesn't either, so nothing jumps
+/// when the gesture ends.
+#[derive(Clone, Copy, Debug)]
+struct LiveZoom {
+    base: f64,
+    scale: f64,
+    anchor: (f64, f64),
+    start: (f64, f64),
+    now: (f64, f64),
+    /// The view's size and scroll position, the content's size and the
+    /// drawing area's width, all when the gesture began.
+    view: (f64, f64),
+    scroll: (f64, f64),
+    content: (f64, f64),
+    area_w: f64,
+}
+
+impl LiveZoom {
+    /// Where the drawing area's origin shows (drawing area coordinates):
+    /// with the scale, the whole picture.
+    fn offset(&self) -> (f64, f64) {
+        let s = self.scale;
+        let (ax, ay) = self.anchor;
+        let (tx, ty) = (self.now.0 - self.start.0, self.now.1 - self.start.1);
+        let (ox, oy) = (ax * (1.0 - s) + tx, ay * (1.0 - s) + ty);
+        let ((vw, vh), (hx, hy), (cw, ch)) = (self.view, self.scroll, self.content);
+        // Across: the area at the new zoom, its pages centered in it, and
+        // the scroll position that layout allows.
+        let new_w = ((cw - 2.0 * PAGE_GAP) * s + 2.0 * PAGE_GAP).max(vw);
+        let centering = (new_w - s * self.area_w) / 2.0;
+        let sx = (centering + hx - ox).clamp(0.0, (new_w - vw).max(0.0));
+        let ox = centering - sx + hx;
+        // Down: the document's top and end stay at the view's edges.
+        let top = if ch * s <= vh { 0.0 } else { (oy - hy).clamp(vh - ch * s, 0.0) };
+        (ox, top + hy)
+    }
+
+    /// Where the point at `p` (drawing area coordinates at `base`) shows.
+    fn shows(&self, p: (f64, f64)) -> (f64, f64) {
+        let (ox, oy) = self.offset();
+        (p.0 * self.scale + ox, p.1 * self.scale + oy)
+    }
+
+    /// The point (drawing area coordinates at `base`) that shows at `q`.
+    fn under(&self, q: (f64, f64)) -> (f64, f64) {
+        let (ox, oy) = self.offset();
+        ((q.0 - ox) / self.scale, (q.1 - oy) / self.scale)
+    }
+}
+
 struct State {
     doc: Option<Document>,
     pdf: Option<PdfDocument>,
@@ -649,8 +756,8 @@ struct State {
     /// Told (current hit, number of hits) whenever the search changes.
     search_listener: Option<SearchListener>,
     zoom: f64,
-    /// Rendered pages keyed by index; cleared on zoom or structure change.
-    cache: HashMap<usize, cairo::ImageSurface>,
+    /// Rendered pages keyed by index.
+    cache: PageCache,
     /// Which box-placement tool is active, if any (Text or Markdown); `None`
     /// for every other tool (Select, Pen, Shape, Eraser, Lasso).
     place_kind: Option<TextEditKind>,
@@ -729,8 +836,13 @@ struct State {
     /// Whether a finger on a touchscreen draws like the stylus (true) or
     /// scrolls the pages (false - then only the stylus and mouse draw).
     touch_draws: bool,
-    /// The zoom when a pinch began.
-    pinch_base: f64,
+    /// A zoom gesture in progress, shown by scaling what is on screen.
+    live_zoom: Option<LiveZoom>,
+    /// Whether the next redraw may render one page sharp that is still
+    /// shown from before a zoom change.
+    refine_ready: bool,
+    /// The pointer over the pages, in the drawing area's coordinates.
+    pointer: Option<(f64, f64)>,
     /// The stylus pressure of the latest pointer event (1 for a mouse).
     pressure: f64,
     /// Whether the snap grid is drawn over the pages (on screen only).
@@ -870,7 +982,7 @@ impl Canvas {
             doc: None,
             pdf: None,
             zoom: 1.0,
-            cache: HashMap::new(),
+            cache: PageCache::default(),
             page_texts: HashMap::new(),
             search: None,
             crop: None,
@@ -918,7 +1030,9 @@ impl Canvas {
             edge_drag: None,
             pressure: 1.0,
             touch_draws: false,
-            pinch_base: 1.0,
+            live_zoom: None,
+            refine_ready: false,
+            pointer: None,
             show_grid: false,
             shape_regular: false,
             shift: false,
@@ -934,8 +1048,16 @@ impl Canvas {
             let state = state.clone();
             let listeners = listeners.clone();
             let pending = Rc::new(Cell::new(false));
-            area.set_draw_func(move |_area, ctx, width, _height| {
-                draw(&state, ctx, width);
+            area.set_draw_func(move |area, ctx, width, _height| {
+                // Pages still shown from before a zoom change are rendered
+                // sharp one per frame, after this one is on screen.
+                if draw(&state, ctx, width) {
+                    let (state, area) = (state.clone(), area.clone());
+                    glib::idle_add_local_once(move || {
+                        state.borrow_mut().refine_ready = true;
+                        area.queue_draw();
+                    });
+                }
                 if !pending.replace(true) {
                     let listeners = listeners.clone();
                     let pending = pending.clone();
@@ -1007,7 +1129,18 @@ impl Canvas {
         let motion = gtk::EventControllerMotion::new();
         {
             let this = self.clone();
-            motion.connect_motion(move |_, x, y| this.on_hover(x, y));
+            motion.connect_motion(move |_, x, y| {
+                this.state.borrow_mut().pointer = Some((x, y));
+                this.on_hover(x, y);
+            });
+        }
+        {
+            let this = self.clone();
+            motion.connect_enter(move |_, x, y| this.state.borrow_mut().pointer = Some((x, y)));
+        }
+        {
+            let this = self.clone();
+            motion.connect_leave(move |_| this.state.borrow_mut().pointer = None);
         }
         self.area.add_controller(motion);
 
@@ -1042,38 +1175,64 @@ impl Canvas {
         // between them.
         let pinch = gtk::GestureZoom::new();
         pinch.set_propagation_phase(gtk::PropagationPhase::Capture);
+        // While the fingers move only the picture on screen is scaled; the
+        // pages are laid out and rendered anew once, when they lift.
         {
             let this = self.clone();
-            pinch.connect_begin(move |_, _| {
-                let zoom = this.zoom();
-                this.state.borrow_mut().pinch_base = zoom;
+            pinch.connect_begin(move |gesture, _| {
+                let (x, y) = gesture.bounding_box_center().unwrap_or((0.0, 0.0));
+                this.begin_live_zoom(x, y);
             });
         }
         {
             let this = self.clone();
             pinch.connect_scale_changed(move |gesture, scale| {
-                let base = this.state.borrow().pinch_base;
                 let (x, y) = gesture.bounding_box_center().unwrap_or((0.0, 0.0));
-                this.zoom_around(base * scale, x, y);
+                this.update_live_zoom(scale, x, y);
             });
+        }
+        {
+            let this = self.clone();
+            pinch.connect_end(move |_, _| this.end_live_zoom());
+        }
+        {
+            let this = self.clone();
+            pinch.connect_cancel(move |_, _| this.end_live_zoom());
         }
         self.root.add_controller(pinch);
 
-        // Ctrl + mouse wheel zooms instead of scrolling. Capture phase so we claim
-        // the event before the ScrolledWindow scrolls it.
+        // Ctrl + scrolling zooms instead of scrolling, around the pointer:
+        // a mouse wheel a step per notch, a touchpad smoothly with the
+        // fingers (shown like a pinch, laid out once they rest). Capture
+        // phase so we claim the event before the ScrolledWindow scrolls it.
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
         scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let settle: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
         let this = self.clone();
         scroll.connect_scroll(move |ctrl, _dx, dy| {
-            if ctrl.current_event_state().contains(gdk::ModifierType::CONTROL_MASK) {
-                if dy < 0.0 {
-                    this.zoom_in();
-                } else if dy > 0.0 {
-                    this.zoom_out();
-                }
-                return glib::Propagation::Stop;
+            if !ctrl.current_event_state().contains(gdk::ModifierType::CONTROL_MASK) {
+                return glib::Propagation::Proceed;
             }
-            glib::Propagation::Proceed
+            let (x, y) = this.pointer_in_view();
+            if ctrl.unit() == gdk::ScrollUnit::Surface {
+                // Around where the pointer was when the fingers began.
+                this.begin_live_zoom(x, y);
+                let Some(live) = this.state.borrow().live_zoom else {
+                    return glib::Propagation::Stop;
+                };
+                this.update_live_zoom(live.scale * (-dy * TOUCHPAD_ZOOM_RATE).exp(), live.start.0, live.start.1);
+                if let Some(id) = settle.borrow_mut().take() {
+                    id.remove();
+                }
+                let (this, again) = (this.clone(), settle.clone());
+                *settle.borrow_mut() = Some(glib::timeout_add_local_once(ZOOM_SETTLE, move || {
+                    again.borrow_mut().take();
+                    this.end_live_zoom();
+                }));
+            } else if dy != 0.0 {
+                this.zoom_around(this.zoom() * ZOOM_STEP.powf(-dy.signum()), x, y);
+            }
+            glib::Propagation::Stop
         });
         self.root.add_controller(scroll);
     }
@@ -1966,37 +2125,138 @@ impl Canvas {
         self.state.borrow().zoom
     }
 
+    /// The zoom as shown: during a zoom gesture, where it has got to.
+    pub fn shown_zoom(&self) -> f64 {
+        let st = self.state.borrow();
+        st.live_zoom.map_or(st.zoom, |live| live.base * live.scale)
+    }
+
+    /// Zooms to `zoom`, keeping what is in the middle of the view there.
     pub fn set_zoom(&self, zoom: f64) {
-        self.commit_editing();
-        {
-            let mut st = self.state.borrow_mut();
-            let new = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
-            if (new - st.zoom).abs() < f64::EPSILON {
-                return;
-            }
-            st.zoom = new;
-            st.cache.clear();
-        }
-        self.update_cursor();
-        self.update_layout();
+        let (hadj, vadj) = (self.root.hadjustment(), self.root.vadjustment());
+        self.zoom_around(zoom, hadj.page_size() / 2.0, vadj.page_size() / 2.0);
     }
 
     /// Zooms to `zoom` keeping the content under (`x`, `y`) - a point in the
     /// visible area - where it is.
     pub fn zoom_around(&self, zoom: f64, x: f64, y: f64) {
-        let old = self.zoom();
         let (hadj, vadj) = (self.root.hadjustment(), self.root.vadjustment());
-        let (cx, cy) = (hadj.value() + x, vadj.value() + y);
-        self.set_zoom(zoom);
-        let ratio = self.zoom() / old;
-        if (ratio - 1.0).abs() < f64::EPSILON {
+        let point = (hadj.value() + x, vadj.value() + y);
+        let spot = {
+            let st = self.state.borrow();
+            let pages = st.doc.as_ref().map_or(&[][..], |d| &d.pages[..]);
+            page_spot(pages, st.zoom, self.area.width() as f64, point)
+        };
+        self.zoom_keeping(zoom, spot, (x, y));
+    }
+
+    /// Zooms to `zoom` and scrolls so that `spot` (a page and a point on
+    /// it, in points) shows at (`x`, `y`) in the visible area - in the same
+    /// frame, so nothing jumps.
+    fn zoom_keeping(&self, zoom: f64, spot: Option<(usize, f64, f64)>, (x, y): (f64, f64)) {
+        self.commit_editing();
+        let changed = {
+            let mut st = self.state.borrow_mut();
+            let new = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+            let changed = (new - st.zoom).abs() >= f64::EPSILON;
+            if changed {
+                let old = st.zoom;
+                st.zoom = new;
+                st.cache.zoomed(old);
+                st.refine_ready = false;
+            }
+            changed
+        };
+        if changed {
+            self.update_cursor();
+            self.update_layout();
+        }
+        let Some((page, lx, ly)) = spot else {
+            self.area.queue_draw();
+            return;
+        };
+        // The drawing area is about to take the new content size, but the
+        // scroll range only follows once it is laid out: set both now.
+        let (hadj, vadj) = (self.root.hadjustment(), self.root.vadjustment());
+        let (content_w, content_h, origin, zoom) = {
+            let st = self.state.borrow();
+            let (cw, ch) = content_size(&st);
+            let area_w = cw.max(hadj.page_size());
+            let pages = st.doc.as_ref().map_or(&[][..], |d| &d.pages[..]);
+            (cw, ch, page_origin(pages, st.zoom, area_w, page), st.zoom)
+        };
+        let Some((px, py)) = origin else {
+            return;
+        };
+        let (upper_w, upper_h) = (content_w.max(hadj.page_size()), content_h.max(vadj.page_size()));
+        let sx = (px + lx * zoom - x).clamp(0.0, (upper_w - hadj.page_size()).max(0.0));
+        let sy = (py + ly * zoom - y).clamp(0.0, (upper_h - vadj.page_size()).max(0.0));
+        hadj.configure(sx, 0.0, upper_w, hadj.step_increment(), hadj.page_increment(), hadj.page_size());
+        vadj.configure(sy, 0.0, upper_h, vadj.step_increment(), vadj.page_increment(), vadj.page_size());
+        self.area.queue_draw();
+    }
+
+    /// Starts a zoom gesture with the fingers (or pointer) at (`x`, `y`)
+    /// in the visible area. Nothing if one is under way.
+    fn begin_live_zoom(&self, x: f64, y: f64) {
+        if self.state.borrow().live_zoom.is_some() {
             return;
         }
-        // The scroll range only grows once the new size is laid out.
-        glib::idle_add_local_once(move || {
-            hadj.set_value(cx * ratio - x);
-            vadj.set_value(cy * ratio - y);
+        self.commit_editing();
+        let (hadj, vadj) = (self.root.hadjustment(), self.root.vadjustment());
+        let area_w = self.area.width() as f64;
+        let mut st = self.state.borrow_mut();
+        st.live_zoom = Some(LiveZoom {
+            base: st.zoom,
+            scale: 1.0,
+            anchor: (hadj.value() + x, vadj.value() + y),
+            start: (x, y),
+            now: (x, y),
+            view: (hadj.page_size(), vadj.page_size()),
+            scroll: (hadj.value(), vadj.value()),
+            content: content_size(&st),
+            area_w,
         });
+    }
+
+    /// The zoom gesture got to `scale` times the zoom it began at, with
+    /// the fingers now at (`x`, `y`).
+    fn update_live_zoom(&self, scale: f64, x: f64, y: f64) {
+        {
+            let mut st = self.state.borrow_mut();
+            let Some(live) = st.live_zoom.as_mut() else {
+                return;
+            };
+            live.scale = (live.base * scale).clamp(MIN_ZOOM, MAX_ZOOM) / live.base;
+            live.now = (x, y);
+        }
+        self.area.queue_draw();
+    }
+
+    /// Ends the zoom gesture: lays the pages out at the zoom it got to,
+    /// with what is under the fingers staying there.
+    fn end_live_zoom(&self) {
+        let Some(live) = self.state.borrow_mut().live_zoom.take() else {
+            return;
+        };
+        let (hadj, vadj) = (self.root.hadjustment(), self.root.vadjustment());
+        let point = live.under((hadj.value() + live.now.0, vadj.value() + live.now.1));
+        let spot = {
+            let st = self.state.borrow();
+            let pages = st.doc.as_ref().map_or(&[][..], |d| &d.pages[..]);
+            page_spot(pages, st.zoom, self.area.width() as f64, point)
+        };
+        self.zoom_keeping(live.base * live.scale, spot, live.now);
+    }
+
+    /// The pointer's position in the visible area; its middle if the
+    /// pointer is elsewhere.
+    fn pointer_in_view(&self) -> (f64, f64) {
+        let (hadj, vadj) = (self.root.hadjustment(), self.root.vadjustment());
+        match self.state.borrow().pointer {
+            Some((x, y)) => (x - hadj.value(), y - vadj.value()),
+            None => (hadj.page_size() / 2.0, vadj.page_size() / 2.0),
+        }
     }
 
     pub fn zoom_in(&self) {
@@ -3844,7 +4104,7 @@ impl Canvas {
         }
         let zoom = width as f64 / page.width;
         let height = (page.height * zoom).ceil() as i32;
-        let mut scratch = HashMap::new();
+        let mut scratch = PageCache::default();
         page_surface(st.pdf.as_ref(), &mut scratch, index, page, zoom, width, height)
     }
 
@@ -4494,6 +4754,35 @@ fn restyle_kind(kind: &AnnotationKind, color: Option<Color>, width: Option<f64>)
     }
 }
 
+/// Where page `index` starts (its top-left corner) in a drawing area
+/// `area_w` wide, at zoom `z`.
+fn page_origin(pages: &[Page], z: f64, area_w: f64, index: usize) -> Option<(f64, f64)> {
+    let mut top = PAGE_GAP;
+    for (i, page) in pages.iter().enumerate() {
+        if i == index {
+            return Some(((area_w - page.width * z) / 2.0, top));
+        }
+        top += page.height * z + PAGE_GAP;
+    }
+    None
+}
+
+/// The page nearest to `point` (drawing area coordinates, in an area
+/// `area_w` wide, at zoom `z`) and the point on it, in points -
+/// which may lie beside the page or in the gap after it.
+fn page_spot(pages: &[Page], z: f64, area_w: f64, (x, y): (f64, f64)) -> Option<(usize, f64, f64)> {
+    let mut top = PAGE_GAP;
+    for (i, page) in pages.iter().enumerate() {
+        let bottom = top + page.height * z;
+        if y < bottom + PAGE_GAP || i + 1 == pages.len() {
+            let left = (area_w - page.width * z) / 2.0;
+            return Some((i, (x - left) / z, (y - top) / z));
+        }
+        top = bottom + PAGE_GAP;
+    }
+    None
+}
+
 fn content_size(st: &State) -> (f64, f64) {
     let Some(doc) = st.doc.as_ref() else {
         return (0.0, 0.0);
@@ -4642,7 +4931,9 @@ fn cursor_at(size: f64, glyphs: &[Glyph], dx: f64, dy: f64) -> usize {
     )
 }
 
-fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) {
+/// Draws the pages; returns whether some are shown from an earlier zoom
+/// and still need rendering sharp.
+fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) -> bool {
     // Theme-aware canvas backdrop: dark grey in dark mode, a light grey in light
     // mode that still reads as distinct from the white page.
     let (r, g, b) = if adw::StyleManager::default().is_dark() {
@@ -4673,11 +4964,23 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) {
         lasso_op,
         show_grid,
         snap,
+        live_zoom,
+        refine_ready,
         ..
     } = &mut *st;
     let Some(doc) = doc.as_ref() else {
-        return;
+        return false;
     };
+    // During a zoom gesture the layout stays put and is only scaled.
+    let live = *live_zoom;
+    if let Some(live) = live {
+        let (ox, oy) = live.shows((0.0, 0.0));
+        ctx.translate(ox, oy);
+        ctx.scale(live.scale, live.scale);
+    }
+    // One page shown from an earlier zoom may be rendered sharp per frame.
+    let mut budget = usize::from(std::mem::take(refine_ready));
+    let mut unsharp = false;
     let z = *zoom;
     let grid = show_grid.then_some(*snap);
     let overlay = Overlay {
@@ -4698,13 +5001,46 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) {
         let ph = page.height * z;
         let x = ((width as f64) - pw) / 2.0;
 
-        if y + ph >= cy0
-            && y <= cy1
-            && let Some(surface) =
-                page_surface(pdf.as_ref(), cache, i, page, z, pw.ceil() as i32, ph.ceil() as i32)
-        {
-            let _ = ctx.set_source_surface(&surface, x, y);
-            let _ = ctx.paint();
+        if y + ph >= cy0 && y <= cy1 {
+            // A render at this zoom; else one from before the zoom changed,
+            // scaled (while zooming, or until its turn to be rendered);
+            // else - while zooming - a plain sheet.
+            let fresh = cache.get(&i).cloned();
+            let stale = cache.stale(&i).cloned();
+            let shown = match (fresh, stale) {
+                (Some(surface), _) => Some((surface, 1.0)),
+                (None, Some((surface, at))) if live.is_some() || budget == 0 => {
+                    unsharp |= live.is_none();
+                    Some((surface, z / at))
+                }
+                (None, _) if live.is_some() => None,
+                (None, stale) => {
+                    if stale.is_some() {
+                        budget -= 1;
+                    }
+                    page_surface(pdf.as_ref(), cache, i, page, z, pw.ceil() as i32, ph.ceil() as i32)
+                        .map(|surface| (surface, 1.0))
+                }
+            };
+            match shown {
+                Some((surface, 1.0)) => {
+                    let _ = ctx.set_source_surface(&surface, x, y);
+                    let _ = ctx.paint();
+                }
+                Some((surface, factor)) => {
+                    let _ = ctx.save();
+                    ctx.translate(x, y);
+                    ctx.scale(factor, factor);
+                    let _ = ctx.set_source_surface(&surface, 0.0, 0.0);
+                    let _ = ctx.paint();
+                    let _ = ctx.restore();
+                }
+                None => {
+                    ctx.rectangle(x, y, pw, ph);
+                    ctx.set_source_rgb(1.0, 1.0, 1.0);
+                    let _ = ctx.fill();
+                }
+            }
 
             ctx.rectangle(x, y, pw, ph);
             ctx.set_source_rgba(0.0, 0.0, 0.0, 0.35);
@@ -4735,6 +5071,7 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) {
 
         y += ph + PAGE_GAP;
     }
+    unsharp
 }
 
 /// Marks the search hits on page `page`: all of them in a light yellow,
@@ -5047,7 +5384,7 @@ pub(crate) fn draw_page_pattern(c: &cairo::Context, pattern: PagePattern, spacin
 
 fn page_surface(
     pdf: Option<&PdfDocument>,
-    cache: &mut HashMap<usize, cairo::ImageSurface>,
+    cache: &mut PageCache,
     index: usize,
     page: &Page,
     zoom: f64,
@@ -7147,6 +7484,79 @@ mod tests {
     }
 
     #[test]
+    fn a_spot_on_a_page_is_found_again_at_another_zoom() {
+        let pages = vec![a4_page(), a4_page(), a4_page()];
+        // A point a third down page 2, at 100% in an area 900 wide.
+        let (x0, y0) = page_origin(&pages, 1.0, 900.0, 1).unwrap();
+        assert_eq!(y0, PAGE_GAP + A4.1 + PAGE_GAP);
+        let spot = page_spot(&pages, 1.0, 900.0, (x0 + 100.0, y0 + 280.0)).unwrap();
+        assert_eq!(spot, (1, 100.0, 280.0));
+        // At 200% (gaps stay 16 px) the same spot lies there.
+        let (x2, y2) = page_origin(&pages, 2.0, 1300.0, 1).unwrap();
+        assert_eq!((x2, y2), ((1300.0 - 2.0 * A4.0) / 2.0, PAGE_GAP + 2.0 * A4.1 + PAGE_GAP));
+        // In a gap, the page above it; past the end, the last page.
+        assert_eq!(page_spot(&pages, 1.0, 900.0, (450.0, y0 - 4.0)).unwrap().0, 0);
+        assert_eq!(page_spot(&pages, 1.0, 900.0, (450.0, 1e6)).unwrap().0, 2);
+        assert_eq!(page_spot(&[], 1.0, 900.0, (0.0, 0.0)), None);
+    }
+
+    #[test]
+    fn a_zoom_gesture_scales_around_the_fingers_and_follows_them() {
+        // A wide, long document scrolled into its middle: free to follow.
+        let live = LiveZoom {
+            base: 1.0,
+            scale: 2.0,
+            anchor: (1300.0, 5300.0),
+            start: (100.0, 200.0),
+            now: (130.0, 190.0),
+            view: (1000.0, 800.0),
+            scroll: (1200.0, 5100.0),
+            content: (3000.0, 20000.0),
+            area_w: 3000.0,
+        };
+        // The anchor moves with the fingers; the rest spreads out from it.
+        assert_eq!(live.shows((1300.0, 5300.0)), (1330.0, 5290.0));
+        assert_eq!(live.shows((1310.0, 5300.0)), (1350.0, 5290.0));
+        for p in [(0.0, 0.0), (1310.0, 5320.0), (-40.0, 900.0)] {
+            let back = live.under(live.shows(p));
+            assert!((back.0 - p.0).abs() < 1e-9 && (back.1 - p.1).abs() < 1e-9);
+        }
+        // A page narrower than the view stays centered, as laid out after.
+        let narrow = LiveZoom {
+            base: 1.0,
+            scale: 1.5,
+            anchor: (900.0, 400.0),
+            start: (900.0, 400.0),
+            now: (900.0, 400.0),
+            view: (1280.0, 750.0),
+            scroll: (0.0, 0.0),
+            content: (644.0, 8000.0),
+            area_w: 1280.0,
+        };
+        assert_eq!(narrow.shows((640.0, 0.0)).0, 640.0);
+        // At the document's top, zooming out keeps the top at the view's top.
+        let out = LiveZoom { scale: 0.5, ..narrow };
+        assert_eq!(out.shows((640.0, 0.0)), (640.0, 0.0));
+    }
+
+    #[test]
+    fn renders_from_before_a_zoom_stay_until_the_page_changes() {
+        let surface = || cairo::ImageSurface::create(cairo::Format::ARgb32, 4, 4).unwrap();
+        let mut cache = PageCache::default();
+        cache.insert(0, surface());
+        cache.insert(1, surface());
+        cache.zoomed(1.5);
+        assert!(cache.get(&0).is_none());
+        assert_eq!(cache.stale(&0).map(|(_, at)| *at), Some(1.5));
+        // Rendering a page anew replaces its stale render...
+        cache.insert(0, surface());
+        assert!(cache.get(&0).is_some() && cache.stale(&0).is_none());
+        // ...and a page that changed shows no stale render of itself.
+        cache.remove(&1);
+        assert!(cache.stale(&1).is_none());
+    }
+
+    #[test]
     fn hit_test_maps_click_to_page_local_point() {
         let pages = vec![a4_page(), a4_page()];
         let width = A4.0 + 2.0 * PAGE_GAP;
@@ -7299,7 +7709,7 @@ mod tests {
     #[test]
     fn text_annotation_renders_pixels() {
         let page = text_page(50.0, 50.0, "Hello");
-        let mut cache = HashMap::new();
+        let mut cache = PageCache::default();
         let (pw, ph) = (A4.0.ceil() as i32, A4.1.ceil() as i32);
         let mut surface = page_surface(None, &mut cache, 0, &page, 1.0, pw, ph).unwrap();
         drop(cache);
@@ -7333,7 +7743,7 @@ mod tests {
                 }),
             }],
         };
-        let mut cache = HashMap::new();
+        let mut cache = PageCache::default();
         let mut surface = page_surface(None, &mut cache, 0, &page, 2.0, 400, 400).unwrap();
         drop(cache);
         surface.flush();
@@ -7561,7 +7971,7 @@ mod tests {
             }),
         });
 
-        let mut cache = HashMap::new();
+        let mut cache = PageCache::default();
         let (pw, ph) = (A4.0.ceil() as i32, A4.1.ceil() as i32);
         let mut surface = page_surface(None, &mut cache, 0, &page, 1.0, pw, ph).unwrap();
         drop(cache);
@@ -7586,7 +7996,7 @@ mod tests {
         // first to set one) used to inherit whatever the page background was
         // last painted with and render white-on-white.
         let page = text_page(50.0, 50.0, "$\\alpha + \\beta$");
-        let mut cache = HashMap::new();
+        let mut cache = PageCache::default();
         let (pw, ph) = (A4.0.ceil() as i32, A4.1.ceil() as i32);
         let mut surface = page_surface(None, &mut cache, 0, &page, 1.0, pw, ph).unwrap();
         drop(cache);
@@ -7642,7 +8052,7 @@ mod tests {
                 source: "# Heading\n\nSome **bold** text and $\\frac{a}{b}$".to_string(),
             }),
         });
-        let mut cache = HashMap::new();
+        let mut cache = PageCache::default();
         let (pw, ph) = (A4.0.ceil() as i32, A4.1.ceil() as i32);
         let mut surface = page_surface(None, &mut cache, 0, &page, 1.0, pw, ph).unwrap();
         drop(cache);
@@ -7665,7 +8075,7 @@ mod tests {
                 source: "\\frac{\\frac{a}{b}}{c}".to_string(),
             }),
         });
-        let mut cache = HashMap::new();
+        let mut cache = PageCache::default();
         let (pw, ph) = (A4.0.ceil() as i32, A4.1.ceil() as i32);
         let mut surface = page_surface(None, &mut cache, 0, &page, 1.0, pw, ph).unwrap();
         drop(cache);
@@ -7992,7 +8402,7 @@ mod tests {
                 }],
             }),
         });
-        let mut cache = HashMap::new();
+        let mut cache = PageCache::default();
         let (pw, ph) = (A4.0.ceil() as i32, A4.1.ceil() as i32);
         let mut surface = page_surface(None, &mut cache, 0, &page, 1.0, pw, ph).unwrap();
         drop(cache);
@@ -8184,7 +8594,7 @@ mod tests {
                 pressures: Vec::new(),
             }),
         });
-        let mut cache = HashMap::new();
+        let mut cache = PageCache::default();
         let (pw, ph) = (A4.0.ceil() as i32, A4.1.ceil() as i32);
         let mut surface = page_surface(None, &mut cache, 0, &page, 1.0, pw, ph).unwrap();
         drop(cache);
