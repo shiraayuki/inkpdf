@@ -64,9 +64,10 @@ const COMPONENTS: &str = "
   color: @rl_ink;
   min-height: 48px;
 }
-.rl-topbar-side { padding-left: 6px; padding-right: 6px; }
-.rl-topbar-side.open { border-bottom: 1px solid @rl_line; border-right: 1px solid @rl_line; }
-.rl-topbar-main { padding-left: 10px; padding-right: 6px; }
+.rl-topbar-side { padding-left: 6px; }
+.rl-topbar-side.open { border-bottom: 1px solid @rl_line; border-right: 1px solid @rl_line; padding-right: 6px; }
+/* No padding on the left: the first tab's flare is the gap. */
+.rl-topbar-main { padding-right: 6px; }
 .rl-float {
   background-color: @rl_chrome;
   color: @rl_ink;

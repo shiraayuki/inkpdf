@@ -2,7 +2,8 @@
 //! whatever its name, as wide as `TAB_MAX` while the bar has room for that
 //! and narrower (down to `TAB_MIN`) once it fills up - past that the strip
 //! scrolls. Children without the `rl-tab` class (the new-tab button) keep
-//! their natural width and follow the tabs.
+//! their natural width and follow the tabs, tucked `TUCK` pixels into the
+//! last tab's (transparent) flare so they sit close to it.
 
 use gtk::glib;
 use gtk::prelude::*;
@@ -12,6 +13,9 @@ use gtk::subclass::prelude::*;
 pub const TAB_MAX: i32 = 340;
 /// Narrowest a tab gets before the strip starts to scroll.
 pub const TAB_MIN: i32 = 120;
+
+/// How far a child that follows a tab moves into that tab's flare.
+pub const TUCK: i32 = 8;
 
 /// The CSS class that marks a child as a tab.
 pub const TAB_CLASS: &str = "rl-tab";
@@ -41,7 +45,8 @@ mod imp {
             if orientation == gtk::Orientation::Horizontal {
                 let tab_min = parts.tab_min.max(TAB_MIN);
                 let tab_nat = parts.tab_min.max(TAB_MAX);
-                (parts.tabs * tab_min + parts.others_min, parts.tabs * tab_nat + parts.others_nat, -1, -1)
+                let tuck = parts.tuck();
+                (parts.tabs * tab_min + parts.others_min - tuck, parts.tabs * tab_nat + parts.others_nat - tuck, -1, -1)
             } else {
                 let (mut min, mut nat) = (0, 0);
                 for child in children(widget) {
@@ -57,12 +62,18 @@ mod imp {
             let parts = Parts::of(widget);
             let tab_width = tab_width(width, &parts);
             let mut x = 0;
+            let mut after_tab = false;
             for child in children(widget) {
-                let child_width = if child.has_css_class(TAB_CLASS) {
+                let is_tab = child.has_css_class(TAB_CLASS);
+                let child_width = if is_tab {
                     tab_width
                 } else {
+                    if after_tab {
+                        x -= TUCK;
+                    }
                     child.measure(gtk::Orientation::Horizontal, -1).1
                 };
+                after_tab = is_tab;
                 child.size_allocate(&gtk::Allocation::new(x, 0, child_width, height), -1);
                 x += child_width;
             }
@@ -90,6 +101,11 @@ struct Parts {
 }
 
 impl Parts {
+    /// The room saved by tucking the first child after the tabs in.
+    fn tuck(&self) -> i32 {
+        if self.tabs > 0 && self.others_nat > 0 { TUCK } else { 0 }
+    }
+
     fn of(widget: &gtk::Widget) -> Self {
         let mut parts = Parts { tabs: 0, tab_min: 0, others_min: 0, others_nat: 0 };
         for child in children(widget) {
@@ -113,7 +129,7 @@ fn tab_width(width: i32, parts: &Parts) -> i32 {
     }
     let lower = parts.tab_min.max(TAB_MIN);
     let upper = parts.tab_min.max(TAB_MAX);
-    ((width - parts.others_nat) / parts.tabs).clamp(lower, upper)
+    ((width - parts.others_nat + parts.tuck()) / parts.tabs).clamp(lower, upper)
 }
 
 /// The children that take part in layout, in order.
@@ -136,8 +152,8 @@ mod tests {
 
     #[test]
     fn tabs_share_the_room_once_it_runs_out() {
-        // 1000 - 40 for the new-tab button, over 4 tabs.
-        assert_eq!(tab_width(1000, &parts(4)), 240);
+        // 1000 - 40 for the new-tab button + 8 tucked in, over 4 tabs.
+        assert_eq!(tab_width(1000, &parts(4)), 242);
     }
 
     #[test]
