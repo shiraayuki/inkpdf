@@ -1,0 +1,56 @@
+# Maintainer: shiraayuki
+#
+# The release package for the AUR. At a release: set pkgver, reset
+# pkgrel to 1, run `updpkgsums` (fills sha256sums from the tag's
+# archive) and `makepkg --printsrcinfo > .SRCINFO`, then push both files
+# to the AUR repository.
+
+pkgname=inkpdf
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Write on PDFs with a pen: a PDF viewer and annotator'
+arch=('x86_64' 'aarch64')
+url='https://github.com/shiraayuki/inkpdf'
+license=('MIT')
+depends=('gtk4' 'libadwaita' 'poppler-glib' 'glib2' 'cairo' 'pango' 'gdk-pixbuf2' 'hicolor-icon-theme' 'libgcc' 'glibc')
+makedepends=('cargo')
+# Rust release builds have no debug symbols to split off.
+options=('!debug')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --release
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/inkpdf -t "$pkgdir/usr/bin/"
+  install -Dm644 data/io.github.shiraayuki.inkpdf.desktop -t "$pkgdir/usr/share/applications/"
+  install -Dm644 data/io.github.shiraayuki.inkpdf.metainfo.xml -t "$pkgdir/usr/share/metainfo/"
+  install -Dm644 data/io.github.shiraayuki.inkpdf.mime.xml \
+    "$pkgdir/usr/share/mime/packages/io.github.shiraayuki.inkpdf.xml"
+  install -Dm644 data/icons/hicolor/scalable/apps/io.github.shiraayuki.inkpdf.svg \
+    -t "$pkgdir/usr/share/icons/hicolor/scalable/apps/"
+  # The tool icons, where inkpdf looks for them: next to its binary, in
+  # ../share/inkpdf/icons.
+  install -Dm644 data/icons/hicolor/scalable/actions/*.svg \
+    -t "$pkgdir/usr/share/inkpdf/icons/hicolor/scalable/actions/"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
+}
