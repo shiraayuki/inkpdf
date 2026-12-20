@@ -6899,7 +6899,7 @@ fn measure_latex(size: f64, source: &str) -> (f64, f64) {
 fn draw_annotation(c: &cairo::Context, kind: &AnnotationKind) {
     match kind {
         AnnotationKind::Text(t) => draw_glyphs_with_math(c, t.x, t.y, t.size, &ann_glyphs(t)),
-        AnnotationKind::Stroke(s) => draw_stroke(c, &s.points, &s.pressures, s.color, s.width),
+        AnnotationKind::Stroke(s) => draw_stroke(c, Joined::one(&s.points), Joined::one(&s.pressures), s.color, s.width),
         AnnotationKind::Shape(s) => draw_shape(c, s),
         AnnotationKind::Markdown(m) => {
             let _ = layout_and_draw_markdown(c, m.x, m.y, m.size, &m.source, true);
@@ -7356,7 +7356,41 @@ fn is_touchscreen(event: Option<gdk::Event>) -> bool {
 /// (rendered as cubic Béziers), so it looks smooth instead of polygonal.
 /// A single point renders as a dot. With a pressure per point the stroke's
 /// width follows it (see `draw_pressure_stroke`).
-fn draw_stroke(c: &cairo::Context, points: &[(f64, f64)], pressures: &[f64], color: Color, width: f64) {
+/// A stroke's points (or pressures) read as one list from two - those
+/// drawn so far and the ones predicted after them - without copying them
+/// together.
+#[derive(Clone, Copy)]
+struct Joined<'a, T> {
+    head: &'a [T],
+    tail: &'a [T],
+}
+
+impl<'a, T> Joined<'a, T> {
+    fn one(all: &'a [T]) -> Self {
+        Joined { head: all, tail: &[] }
+    }
+
+    fn len(&self) -> usize {
+        self.head.len() + self.tail.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl<T> std::ops::Index<usize> for Joined<'_, T> {
+    type Output = T;
+
+    fn index(&self, i: usize) -> &T {
+        match self.head.get(i) {
+            Some(item) => item,
+            None => &self.tail[i - self.head.len()],
+        }
+    }
+}
+
+fn draw_stroke(c: &cairo::Context, points: Joined<(f64, f64)>, pressures: Joined<f64>, color: Color, width: f64) {
     if points.is_empty() {
         return;
     }
@@ -7397,7 +7431,7 @@ fn pressure_width(width: f64, pressure: f64) -> f64 {
 
 /// Points along the stroke's spline (the same Catmull-Rom curve
 /// `draw_stroke` draws), several per input segment, each with its width.
-fn pressure_samples(points: &[(f64, f64)], pressures: &[f64], width: f64) -> Vec<((f64, f64), f64)> {
+fn pressure_samples(points: Joined<(f64, f64)>, pressures: Joined<f64>, width: f64) -> Vec<((f64, f64), f64)> {
     const STEPS: usize = 4;
     let mut out = vec![(points[0], pressure_width(width, pressures[0]))];
     for i in 0..points.len() - 1 {
@@ -7426,7 +7460,7 @@ fn pressure_samples(points: &[(f64, f64)], pressures: &[f64], width: f64) -> Vec
 /// spline, offset by half the local width to either side, filled, with
 /// round ends. A translucent stroke is filled in one go so its overlaps
 /// don't darken.
-fn draw_pressure_stroke(c: &cairo::Context, points: &[(f64, f64)], pressures: &[f64], color: Color, width: f64) {
+fn draw_pressure_stroke(c: &cairo::Context, points: Joined<(f64, f64)>, pressures: Joined<f64>, color: Color, width: f64) {
     let samples = pressure_samples(points, pressures, width);
     let normal = |i: usize| {
         let (a, _) = samples[i.saturating_sub(1)];
@@ -7751,18 +7785,18 @@ fn draw_overlay(c: &cairo::Context, page: &Page, index: usize, zoom: f64, overla
     if let Some(draw) = overlay.drawing {
         match draw {
             Draw::Stroke { page, points, pressures, pressured, color, width, model, .. } if *page == index => {
+                // The predicted points (a few) after the ones drawn so far.
+                let tail: Vec<(f64, f64)> = model.prediction.iter().map(|(point, _)| *point).collect();
+                let tail_pressures: Vec<f64> =
+                    if *pressured { model.prediction.iter().map(|(_, p)| *p).collect() } else { Vec::new() };
                 let pressures: &[f64] = if *pressured { pressures } else { &[] };
-                if model.prediction.is_empty() {
-                    draw_stroke(c, points, pressures, *color, *width);
-                } else {
-                    let mut with_tail = points.clone();
-                    with_tail.extend(model.prediction.iter().map(|(point, _)| *point));
-                    let mut tail_pressures = pressures.to_vec();
-                    if *pressured {
-                        tail_pressures.extend(model.prediction.iter().map(|(_, p)| *p));
-                    }
-                    draw_stroke(c, &with_tail, &tail_pressures, *color, *width);
-                }
+                draw_stroke(
+                    c,
+                    Joined { head: points, tail: &tail },
+                    Joined { head: pressures, tail: &tail_pressures },
+                    *color,
+                    *width,
+                );
             }
             Draw::Shape { page, shape, start, end, color, width, .. } if *page == index => {
                 draw_shape(
@@ -8143,6 +8177,22 @@ mod tests {
     }
 
     #[test]
+    fn two_lists_read_as_one() {
+        let joined = Joined { head: &[1, 2][..], tail: &[3][..] };
+        assert_eq!((joined.len(), joined[0], joined[1], joined[2]), (3, 1, 2, 3));
+        assert!(Joined::<u8>::one(&[]).is_empty());
+        // Drawn the same whether the prediction is apart or copied on.
+        let points = [(0.0, 0.0), (10.0, 5.0), (20.0, 0.0), (30.0, 5.0)];
+        let pressures = [0.2, 0.4, 0.6, 0.8];
+        let apart = pressure_samples(
+            Joined { head: &points[..2], tail: &points[2..] },
+            Joined { head: &pressures[..3], tail: &pressures[3..] },
+            8.0,
+        );
+        assert_eq!(apart, pressure_samples(Joined::one(&points), Joined::one(&pressures), 8.0));
+    }
+
+    #[test]
     fn a_height_falls_in_the_slot_of_the_page_above_it() {
         let tops = [16.0, 116.0, 316.0, 416.0];
         assert_eq!(page_slot(&tops, -5.0), Some(0));
@@ -8165,7 +8215,7 @@ mod tests {
         assert_eq!(pressure_width(10.0, 1.0), 10.0);
         assert_eq!(pressure_width(10.0, 0.0), 2.0);
         assert_eq!(pressure_width(10.0, 7.0), 10.0);
-        let samples = pressure_samples(&[(0.0, 0.0), (10.0, 0.0), (20.0, 0.0)], &[0.0, 0.5, 1.0], 10.0);
+        let samples = pressure_samples(Joined::one(&[(0.0, 0.0), (10.0, 0.0), (20.0, 0.0)]), Joined::one(&[0.0, 0.5, 1.0]), 10.0);
         // The first point, then four per segment, ending on the last point.
         assert_eq!(samples.len(), 9);
         assert_eq!(samples[8].0, (20.0, 0.0));
