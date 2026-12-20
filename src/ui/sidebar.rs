@@ -17,7 +17,7 @@ use crate::ui::file_browser::FileBrowser;
 use crate::ui::canvas::SnapGrid;
 use crate::ui::style;
 use crate::ui::widgets::{
-    PAD, ROW_GAP, mono, outline_button, section, segmented, separator, setting_row, stepper, tab_column,
+    PAD, ROW_GAP, flare, mono, outline_button, section, segmented, separator, setting_row, stepper, tab_column,
 };
 use crate::ui::window::{WindowUi, add_secondary_click, set_dark, show_menu};
 
@@ -79,8 +79,10 @@ pub fn build(ui: &WindowUi) -> Sidebar {
     title.set_margin_start(PAD);
     title.set_margin_end(PAD);
 
-    // A slim rail of section buttons down the sidebar's left edge.
-    let rail = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    // A slim rail of section buttons down the sidebar's left edge. Like a
+    // document tab, the active one takes the panel's color and opens into
+    // it, curving out into the rail's edge above and below.
+    let rail = gtk::Box::new(gtk::Orientation::Vertical, 0);
     rail.add_css_class("rl-siderail");
     let mut tabs: Vec<gtk::ToggleButton> = Vec::new();
     for (i, (name, label, icon)) in SECTIONS.into_iter().enumerate() {
@@ -91,14 +93,28 @@ pub fn build(ui: &WindowUi) -> Sidebar {
             button.set_group(Some(first));
         }
         button.set_active(i == 0);
+        let item = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        item.add_css_class("rl-rail-item");
+        let (above, below) = (flare("rl-flare-rt"), flare("rl-flare-rb"));
+        above.set_halign(gtk::Align::End);
+        below.set_halign(gtk::Align::End);
+        item.append(&above);
+        item.append(&button);
+        item.append(&below);
+        if i == 0 {
+            item.add_css_class("on");
+        }
         let stack = stack.clone();
         let title = title.clone();
         let refresh_pages = pages.refresh.clone();
         let refresh_settings = settings.refresh.clone();
+        let marked = item.clone();
         button.connect_toggled(move |button| {
             if !button.is_active() {
+                marked.remove_css_class("on");
                 return;
             }
+            marked.add_css_class("on");
             stack.set_visible_child_name(name);
             title.set_text(label);
             match name {
@@ -107,7 +123,7 @@ pub fn build(ui: &WindowUi) -> Sidebar {
                 _ => {}
             }
         });
-        rail.append(&button);
+        rail.append(&item);
         tabs.push(button);
     }
 

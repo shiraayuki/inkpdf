@@ -163,8 +163,21 @@ button.rl-btn.rl-tab-close {
 .rl-tab.on button.rl-btn.rl-tab-close { opacity: 1; }
 .rl-dot { background-color: @rl_ink; border-radius: 50%; min-width: 7px; min-height: 7px; }
 
-.rl-siderail { border-right: 1px solid @rl_line; padding: 10px 8px; }
+/* The sidebar's section rail stands on the canvas color; the active
+   section's button takes the panel's color and runs into it. */
+.rl-siderail { background-color: @rl_desk; padding: 0 0 10px 8px; min-width: 52px; }
 .rl-siderail image { -gtk-icon-size: 20px; }
+.rl-rail-item button.rl-btn {
+  min-width: 52px;
+  min-height: 44px;
+  border-radius: 11px 0 0 11px;
+  color: @rl_mute;
+}
+.rl-rail-item button.rl-btn:hover { background-color: alpha(@rl_ink, 0.06); color: @rl_ink; }
+.rl-rail-item.on button.rl-btn,
+.rl-rail-item.on button.rl-btn:hover { background-color: @rl_chrome; color: @rl_ink; }
+.rl-rail-item.on .rl-flare-rt { background-image: radial-gradient(circle at 0 0, transparent 9.5px, @rl_chrome 10.5px); }
+.rl-rail-item.on .rl-flare-rb { background-image: radial-gradient(circle at 0 100%, transparent 9.5px, @rl_chrome 10.5px); }
 .rl-panel-title { font-size: 15px; font-weight: 600; }
 
 button.rl-btn.rl-row { min-height: 36px; padding: 0 8px; border-radius: 8px; }
