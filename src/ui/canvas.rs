@@ -4444,6 +4444,48 @@ impl Canvas {
         self.state.borrow().doc.as_ref().and_then(|d| d.pages.get(index)) == Some(page)
     }
 
+    /// Like `render_page_thumbnail`, but with the PDF page rendered in the
+    /// background: comes with the page as it was drawn. `None` if there
+    /// is no such page.
+    pub fn render_page_thumbnail_later(
+        &self,
+        index: usize,
+        width: i32,
+    ) -> impl std::future::Future<Output = Option<(Page, cairo::ImageSurface)>> + use<> {
+        let request = {
+            let st = self.state.borrow();
+            st.doc.as_ref().and_then(|d| d.pages.get(index)).filter(|page| width > 0 && page.width > 0.0).map(|page| {
+                let zoom = width as f64 / page.width;
+                let height = (page.height * zoom).ceil() as i32;
+                let raster = background_raster(page, zoom, width, height).zip(st.pdf.as_ref()).map(
+                    |((source, pdf_page, size), pdf)| {
+                        pdf.render_later(source, pdf_page, size, zoom, Urgency::Soon, RenderTicket::default())
+                    },
+                );
+                (zoom, height, BackgroundKey::of(page, width, height), raster)
+            })
+        };
+        let canvas = self.clone();
+        async move {
+            let (zoom, height, key, raster) = request?;
+            let raster = match raster {
+                Some(raster) => raster.await.and_then(Result::ok).and_then(|r| r.into_surface().ok()),
+                None => None,
+            };
+            let st = canvas.state.borrow();
+            let page = st.doc.as_ref()?.pages.get(index)?;
+            if BackgroundKey::of(page, width, height) == key {
+                let surface = with_annotations(&compose_background(page, zoom, width, height, raster)?, page, zoom)?;
+                return Some((page.clone(), surface));
+            }
+            // The page changed under the render (turned, resized): drawn
+            // as it is now, at once.
+            let page = page.clone();
+            drop(st);
+            Some((page, canvas.render_page_thumbnail(index, width)?))
+        }
+    }
+
     /// Renders page `index` (background plus annotations) `width` pixels wide,
     /// outside the canvas's own raster cache. PDF pages go through the
     /// sandboxed render worker like on the canvas itself.
@@ -5877,16 +5919,22 @@ fn page_surface(
             background
         }
     };
-    // Nothing on the page: the background is the page.
+    let surface = with_annotations(&background, page, zoom)?;
+    cache.insert(index, surface.clone());
+    Some(surface)
+}
+
+/// `page` at `zoom`: its `background` with its annotations drawn over it,
+/// on a copy - or the background itself, for a page without any.
+fn with_annotations(background: &cairo::ImageSurface, page: &Page, zoom: f64) -> Option<cairo::ImageSurface> {
     if page.annotations.is_empty() {
-        cache.insert(index, background.clone());
-        return Some(background);
+        return Some(background.clone());
     }
-    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph).ok()?;
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, background.width(), background.height()).ok()?;
     {
         let c = cairo::Context::new(&surface).ok()?;
         c.set_operator(cairo::Operator::Source);
-        c.set_source_surface(&background, 0.0, 0.0).ok()?;
+        c.set_source_surface(background, 0.0, 0.0).ok()?;
         c.paint().ok()?;
         c.set_operator(cairo::Operator::Over);
         c.scale(zoom, zoom);
@@ -5894,7 +5942,6 @@ fn page_surface(
             draw_annotation(&c, &annotation.kind);
         }
     }
-    cache.insert(index, surface.clone());
     Some(surface)
 }
 

@@ -282,6 +282,8 @@ popover.rl-menu > contents {
   padding: 6px 12px 6px 16px;
 }
 
+gridview.rl-thumbs { background: none; }
+gridview.rl-thumbs > child { padding: 2px; background: none; box-shadow: none; outline: none; }
 button.rl-btn.rl-thumb { padding: 6px; border-radius: 11px; }
 button.rl-btn.rl-thumb:drop(active) { box-shadow: inset 0 0 0 2px @rl_accent; }
 button.rl-btn.rl-thumb.on,

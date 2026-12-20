@@ -39,9 +39,9 @@ const SECTIONS: [(&str, &str, &str); 4] = [
 ];
 /// Points added/removed per click on the page width/height steppers.
 const PAGE_SIZE_STEP: f64 = 10.0;
-/// Rendered thumbnails kept before the cache is dropped and rebuilt from
-/// whatever is on screen - a bound for very long documents.
-const THUMB_CACHE_LIMIT: usize = 240;
+/// How many bytes of rendered thumbnails are kept at most; past that the
+/// least recently shown are let go.
+const THUMB_CACHE_BYTES: usize = 24 << 20;
 
 /// Page patterns offered for blank pages, in display order.
 const PAGE_PATTERNS: [(&str, PagePattern); 4] = [
@@ -776,19 +776,76 @@ fn shortcuts_group(ui: &WindowUi) -> (adw::PreferencesGroup, Rc<dyn Fn()>) {
 /// its pages' rounded sizes.
 type RowsKey = (u64, Vec<(i32, i32)>);
 
-/// Rendered thumbnails by page index, each with the page state it shows.
+/// One thumbnail of the Pages tab: its page and the page's rounded size.
+#[derive(Clone, Copy)]
+struct Thumb {
+    index: usize,
+    size: (i32, i32),
+}
+
+/// Rendered thumbnails by page index, each with the page state it shows,
+/// up to `THUMB_CACHE_BYTES`.
 #[derive(Default)]
 struct ThumbCache {
     epoch: u64,
-    entries: HashMap<usize, (Page, cairo::ImageSurface)>,
+    entries: HashMap<usize, ThumbEntry>,
+    bytes: usize,
+    clock: u64,
+    /// The pages whose thumbnails are being rendered, at what width.
+    pending: HashMap<usize, i32>,
 }
 
-struct ThumbRow {
+struct ThumbEntry {
+    page: Page,
+    surface: cairo::ImageSurface,
+    used: u64,
+}
+
+impl ThumbCache {
+    /// Forgets everything when another document is on show.
+    fn follow(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            *self = ThumbCache { epoch, ..ThumbCache::default() };
+        }
+    }
+
+    /// Page `index`'s thumbnail, `width` pixels wide, if it shows the page
+    /// as it is.
+    fn fresh(&mut self, canvas: &Canvas, index: usize, width: i32) -> Option<cairo::ImageSurface> {
+        self.clock += 1;
+        let entry = self.entries.get_mut(&index)?;
+        if entry.surface.width() != width || !canvas.page_matches(index, &entry.page) {
+            return None;
+        }
+        entry.used = self.clock;
+        Some(entry.surface.clone())
+    }
+
+    fn insert(&mut self, index: usize, page: Page, surface: cairo::ImageSurface) {
+        self.clock += 1;
+        self.bytes += surface_bytes(&surface);
+        let entry = ThumbEntry { page, surface, used: self.clock };
+        if let Some(old) = self.entries.insert(index, entry) {
+            self.bytes -= surface_bytes(&old.surface);
+        }
+        while self.bytes > THUMB_CACHE_BYTES {
+            let oldest = self.entries.iter().filter(|(i, _)| **i != index).min_by_key(|(_, e)| e.used).map(|(i, _)| *i);
+            let Some(old) = oldest.and_then(|i| self.entries.remove(&i)) else {
+                break;
+            };
+            self.bytes -= surface_bytes(&old.surface);
+        }
+    }
+}
+
+fn surface_bytes(surface: &cairo::ImageSurface) -> usize {
+    surface.stride().max(0) as usize * surface.height().max(0) as usize
+}
+
+/// The widgets of a thumbnail on show.
+struct ThumbWidgets {
     button: gtk::Button,
     area: gtk::DrawingArea,
-    /// Whether the last draw painted the real thumbnail (as opposed to the
-    /// blank placeholder used while the row is scrolled out of view).
-    painted: Rc<Cell<bool>>,
 }
 
 struct PagesTab {
@@ -798,38 +855,33 @@ struct PagesTab {
 
 impl PagesTab {
     fn build(canvas: &Canvas) -> Self {
-        // The thumbnail buttons bring 6 px of padding of their own; the
-        // margins make up the rest of `PAD`.
-        let list = gtk::Grid::builder().column_homogeneous(true).row_spacing(4).column_spacing(4).build();
-        list.set_margin_top(PAD - 6);
-        list.set_margin_bottom(PAD - 6);
-        list.set_margin_start(PAD - 6);
-        list.set_margin_end(PAD - 6);
+        let cache: Rc<RefCell<ThumbCache>> = Rc::new(RefCell::new(ThumbCache::default()));
+        let current: Rc<Cell<usize>> = Rc::new(Cell::new(usize::MAX));
+        // The thumbnails on show, by page.
+        let shown: Rc<RefCell<HashMap<usize, ThumbWidgets>>> = Rc::default();
+        // What the list was last built for: the document and its page sizes.
+        let built_for: RefCell<Option<RowsKey>> = RefCell::new(None);
+        let checked: Cell<Option<(u64, u64)>> = Cell::new(None);
+
+        // A grid view makes widgets only for the thumbnails on show (and
+        // a few either side), however long the document.
+        let store = gtk::gio::ListStore::new::<gtk::glib::BoxedAnyObject>();
+        let factory = thumb_factory(canvas, &cache, &current, &shown);
+        let list = gtk::GridView::new(Some(gtk::NoSelection::new(Some(store.clone()))), Some(factory));
+        list.set_min_columns(THUMB_COLUMNS as u32);
+        list.set_max_columns(THUMB_COLUMNS as u32);
+        list.add_css_class("rl-thumbs");
+        // The thumbnail buttons bring 6 px of padding of their own and the
+        // grid's cells 2 px; the margins make up the rest of `PAD`.
+        list.set_margin_top(PAD - 8);
+        list.set_margin_bottom(PAD - 8);
+        list.set_margin_start(PAD - 8);
+        list.set_margin_end(PAD - 8);
         let scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
             .child(&list)
             .build();
-
-        let rows: Rc<RefCell<Vec<ThumbRow>>> = Rc::new(RefCell::new(Vec::new()));
-        let cache: Rc<RefCell<ThumbCache>> = Rc::new(RefCell::new(ThumbCache::default()));
-        let current: Rc<Cell<usize>> = Rc::new(Cell::new(usize::MAX));
-        // What the row list was last built for: the document and its page sizes.
-        let built_for: RefCell<Option<RowsKey>> = RefCell::new(None);
-        let checked: Cell<Option<(u64, u64)>> = Cell::new(None);
-
-        // Rows scrolled into view still show their placeholder: paint them.
-        {
-            let rows = rows.clone();
-            let scroller_ref = scroller.clone();
-            scroller.vadjustment().connect_value_changed(move |_| {
-                for row in rows.borrow().iter() {
-                    if !row.painted.get() && in_view(&row.area, &scroller_ref) {
-                        row.area.queue_draw();
-                    }
-                }
-            });
-        }
 
         let paper = PaperSection::build(canvas);
 
@@ -924,29 +976,32 @@ impl PagesTab {
                     );
                     let changed = built_for.borrow().as_ref() != Some(&key);
                     if changed {
-                        rebuild_rows(&canvas, &list, &scroller, &rows, &cache, &current, &key.1);
+                        let thumbs: Vec<_> = key
+                            .1
+                            .iter()
+                            .enumerate()
+                            .map(|(index, &size)| gtk::glib::BoxedAnyObject::new(Thumb { index, size }))
+                            .collect();
+                        store.splice(0, store.n_items(), &thumbs);
                         *built_for.borrow_mut() = Some(key);
                     }
                     changed
                 };
 
+                // The thumbnails on show repaint (rendered again if their
+                // page changed), the current one marked.
                 let index = canvas.current_index();
                 let moved = current.replace(index) != index;
-                for (i, row) in rows.borrow().iter().enumerate() {
+                for (&i, thumb) in shown.borrow().iter() {
                     if i == index {
-                        row.button.add_css_class("on");
+                        thumb.button.add_css_class("on");
                     } else {
-                        row.button.remove_css_class("on");
+                        thumb.button.remove_css_class("on");
                     }
-                    // Visible rows repaint (and re-render if their page
-                    // changed); hidden ones fall back to the placeholder
-                    // until they scroll into view again.
-                    if in_view(&row.area, &scroller) || row.painted.get() {
-                        row.area.queue_draw();
-                    }
+                    thumb.area.queue_draw();
                 }
-                if (moved || rebuilt) && let Some(row) = rows.borrow().get(index) {
-                    reveal(&row.button, &list, &scroller);
+                if (moved || rebuilt) && index < store.n_items() as usize {
+                    list.scroll_to(index as u32, gtk::ListScrollFlags::NONE, None);
                 }
             })
         };
@@ -955,114 +1010,159 @@ impl PagesTab {
     }
 }
 
-/// Replaces the thumbnail rows with one per page of the current document.
-fn rebuild_rows(
+/// The page `item` shows, if any.
+fn thumb_of(item: &gtk::glib::WeakRef<gtk::ListItem>) -> Option<Thumb> {
+    let object = item.upgrade()?.item()?.downcast::<gtk::glib::BoxedAnyObject>().ok()?;
+    let thumb = *object.borrow::<Thumb>();
+    Some(thumb)
+}
+
+/// Makes the thumbnails of the Pages tab: each a button with the page
+/// drawn and its number under it; click to go to the page, right-click
+/// for its menu, drag onto another to move it there.
+fn thumb_factory(
     canvas: &Canvas,
-    list: &gtk::Grid,
-    scroller: &gtk::ScrolledWindow,
-    rows: &Rc<RefCell<Vec<ThumbRow>>>,
     cache: &Rc<RefCell<ThumbCache>>,
     current: &Rc<Cell<usize>>,
-    sizes: &[(i32, i32)],
-) {
-    while let Some(child) = list.first_child() {
-        list.remove(&child);
-    }
-    let mut built = Vec::with_capacity(sizes.len());
-
-    for (index, (page_w, page_h)) in sizes.iter().copied().enumerate() {
-        let height = (THUMB_WIDTH as f64 * page_h as f64 / page_w.max(1) as f64).round() as i32;
-        let area = gtk::DrawingArea::builder()
-            .content_width(THUMB_WIDTH)
-            .content_height(height.clamp(24, 4 * THUMB_WIDTH))
-            .halign(gtk::Align::Center)
-            .can_target(false)
-            .build();
-        let painted = Rc::new(Cell::new(false));
-        {
-            let canvas = canvas.clone();
-            let cache = cache.clone();
-            let current = current.clone();
-            let painted = painted.clone();
-            let scroller = scroller.clone();
-            area.set_draw_func(move |area, c, w, h| {
-                let (r, g, b) = style::paper_rgb();
-                c.set_source_rgb(r, g, b);
-                let _ = c.paint();
-
-                let visible = in_view(area, &scroller);
-                painted.set(visible);
-                if visible {
+    shown: &Rc<RefCell<HashMap<usize, ThumbWidgets>>>,
+) -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    {
+        let (canvas, cache, current) = (canvas.clone(), cache.clone(), current.clone());
+        factory.connect_setup(move |_, object| {
+            let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            item.set_activatable(false);
+            let weak = item.downgrade();
+            let area = gtk::DrawingArea::builder()
+                .content_width(THUMB_WIDTH)
+                .halign(gtk::Align::Center)
+                .can_target(false)
+                .build();
+            {
+                let (canvas, cache, current, weak) = (canvas.clone(), cache.clone(), current.clone(), weak.clone());
+                area.set_draw_func(move |area, c, w, h| {
+                    let (r, g, b) = style::paper_rgb();
+                    c.set_source_rgb(r, g, b);
+                    let _ = c.paint();
+                    let Some(thumb) = thumb_of(&weak) else {
+                        return;
+                    };
                     let scale = area.scale_factor().max(1);
-                    if let Some(surface) = thumbnail(&canvas, &cache, index, w * scale) {
+                    if let Some(surface) = thumbnail(&canvas, &cache, thumb.index, w * scale, area) {
                         let _ = c.save();
                         c.scale(1.0 / scale as f64, 1.0 / scale as f64);
                         let _ = c.set_source_surface(&surface, 0.0, 0.0);
                         let _ = c.paint();
                         let _ = c.restore();
                     }
-                }
+                    // Outline: inked in for the current page, hairline otherwise.
+                    if thumb.index == current.get() {
+                        let (r, g, b) = style::ink_rgb();
+                        c.set_source_rgb(r, g, b);
+                        c.set_line_width(2.0);
+                        c.rectangle(1.0, 1.0, w as f64 - 2.0, h as f64 - 2.0);
+                    } else {
+                        c.set_source_rgba(0.0, 0.0, 0.0, 0.3);
+                        c.set_line_width(1.0);
+                        c.rectangle(0.5, 0.5, w as f64 - 1.0, h as f64 - 1.0);
+                    }
+                    let _ = c.stroke();
+                });
+            }
 
-                // Outline: inked in for the current page, hairline otherwise.
-                if index == current.get() {
-                    let (r, g, b) = style::ink_rgb();
-                    c.set_source_rgb(r, g, b);
-                    c.set_line_width(2.0);
-                    c.rectangle(1.0, 1.0, w as f64 - 2.0, h as f64 - 2.0);
-                } else {
-                    c.set_source_rgba(0.0, 0.0, 0.0, 0.3);
-                    c.set_line_width(1.0);
-                    c.rectangle(0.5, 0.5, w as f64 - 1.0, h as f64 - 1.0);
-                }
-                let _ = c.stroke();
-            });
-        }
-
-        let number = mono(&(index + 1).to_string());
-        let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        column.append(&area);
-        column.append(&number);
-
-        let tip = format!("Go to page {} (right-click for more, drag to move)", index + 1);
-        let button = gtk::Button::builder().tooltip_text(&tip).focus_on_click(false).child(&column).build();
-        button.add_css_class("rl-btn");
-        button.add_css_class("rl-thumb");
-        button.update_property(&[gtk::accessible::Property::Label(&tip)]);
-        {
-            let canvas = canvas.clone();
-            button.connect_clicked(move |_| canvas.scroll_to_page(index));
-        }
-        {
-            let canvas = canvas.clone();
-            let anchor = button.clone();
-            add_secondary_click(&button, move || show_page_menu(&canvas, &anchor, index));
-        }
-        // Drag a thumbnail onto another to move its page there.
-        let drag = gtk::DragSource::builder().actions(gtk::gdk::DragAction::MOVE).build();
-        drag.connect_prepare(move |_, _, _| Some(gtk::gdk::ContentProvider::for_value(&(index as u32).to_value())));
-        button.add_controller(drag);
-        let drop = gtk::DropTarget::new(u32::static_type(), gtk::gdk::DragAction::MOVE);
-        {
-            let canvas = canvas.clone();
-            drop.connect_drop(move |_, value, _, _| {
-                let Ok(from) = value.get::<u32>() else {
-                    return false;
-                };
-                canvas.move_page(from as usize, index);
-                true
-            });
-        }
-        button.add_controller(drop);
-        // Top-aligned: pages of different heights in one row line up at the top.
-        button.set_valign(gtk::Align::Start);
-        list.attach(&button, (index % THUMB_COLUMNS) as i32, (index / THUMB_COLUMNS) as i32, 1, 1);
-        built.push(ThumbRow { button, area, painted });
+            let number = mono("");
+            let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            column.append(&area);
+            column.append(&number);
+            let button = gtk::Button::builder().focus_on_click(false).child(&column).build();
+            button.add_css_class("rl-btn");
+            button.add_css_class("rl-thumb");
+            // Top-aligned: pages of different heights in one row line up at the top.
+            button.set_valign(gtk::Align::Start);
+            {
+                let (canvas, weak) = (canvas.clone(), weak.clone());
+                button.connect_clicked(move |_| {
+                    if let Some(thumb) = thumb_of(&weak) {
+                        canvas.scroll_to_page(thumb.index);
+                    }
+                });
+            }
+            {
+                let (canvas, weak, anchor) = (canvas.clone(), weak.clone(), button.clone());
+                add_secondary_click(&button, move || {
+                    if let Some(thumb) = thumb_of(&weak) {
+                        show_page_menu(&canvas, &anchor, thumb.index);
+                    }
+                });
+            }
+            let drag = gtk::DragSource::builder().actions(gtk::gdk::DragAction::MOVE).build();
+            {
+                let weak = weak.clone();
+                drag.connect_prepare(move |_, _, _| {
+                    let thumb = thumb_of(&weak)?;
+                    Some(gtk::gdk::ContentProvider::for_value(&(thumb.index as u32).to_value()))
+                });
+            }
+            button.add_controller(drag);
+            let drop = gtk::DropTarget::new(u32::static_type(), gtk::gdk::DragAction::MOVE);
+            {
+                let canvas = canvas.clone();
+                drop.connect_drop(move |_, value, _, _| {
+                    let (Ok(from), Some(to)) = (value.get::<u32>(), thumb_of(&weak)) else {
+                        return false;
+                    };
+                    canvas.move_page(from as usize, to.index);
+                    true
+                });
+            }
+            button.add_controller(drop);
+            item.set_child(Some(&button));
+        });
     }
-    // A lone page keeps to its column instead of stretching across both.
-    for column in built.len()..THUMB_COLUMNS {
-        list.attach(&gtk::Box::new(gtk::Orientation::Horizontal, 0), column as i32, 0, 1, 1);
+    {
+        let (current, shown) = (current.clone(), shown.clone());
+        factory.connect_bind(move |_, object| {
+            let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let (Some(thumb), Some(button)) = (thumb_of(&item.downgrade()), item.child().and_downcast::<gtk::Button>())
+            else {
+                return;
+            };
+            let column = button.child();
+            let area = column.as_ref().and_then(|c| c.first_child()).and_downcast::<gtk::DrawingArea>();
+            let number = area.as_ref().and_then(|a| a.next_sibling()).and_downcast::<gtk::Label>();
+            let (Some(area), Some(number)) = (area, number) else {
+                return;
+            };
+            let (page_w, page_h) = thumb.size;
+            let height = (THUMB_WIDTH as f64 * page_h as f64 / page_w.max(1) as f64).round() as i32;
+            area.set_content_height(height.clamp(24, 4 * THUMB_WIDTH));
+            number.set_text(&(thumb.index + 1).to_string());
+            let tip = format!("Go to page {} (right-click for more, drag to move)", thumb.index + 1);
+            button.set_tooltip_text(Some(&tip));
+            button.update_property(&[gtk::accessible::Property::Label(&tip)]);
+            if thumb.index == current.get() {
+                button.add_css_class("on");
+            } else {
+                button.remove_css_class("on");
+            }
+            area.queue_draw();
+            shown.borrow_mut().insert(thumb.index, ThumbWidgets { button, area });
+        });
     }
-    *rows.borrow_mut() = built;
+    {
+        let shown = shown.clone();
+        factory.connect_unbind(move |_, object| {
+            let Some(button) = object.downcast_ref::<gtk::ListItem>().and_then(|item| item.child()) else {
+                return;
+            };
+            shown.borrow_mut().retain(|_, thumb| thumb.button.upcast_ref::<gtk::Widget>() != &button);
+        });
+    }
+    factory
 }
 
 /// The right-click menu of page `index`'s thumbnail.
@@ -1086,51 +1186,44 @@ fn show_page_menu(canvas: &Canvas, anchor: &gtk::Button, index: usize) {
     );
 }
 
-/// The thumbnail of page `index`, `width` device pixels wide: from the cache
-/// if the page still looks the same, freshly rendered otherwise.
-fn thumbnail(canvas: &Canvas, cache: &Rc<RefCell<ThumbCache>>, index: usize, width: i32) -> Option<cairo::ImageSurface> {
-    let mut cache = cache.borrow_mut();
-    let epoch = canvas.doc_epoch();
-    if cache.epoch != epoch || cache.entries.len() > THUMB_CACHE_LIMIT {
-        cache.entries.clear();
-        cache.epoch = epoch;
+/// The thumbnail of page `index`, `width` device pixels wide, from the
+/// cache if it shows the page as it is; else it is rendered in the
+/// background and `area` redrawn when it comes - meanwhile the one from
+/// before (if any) shows.
+fn thumbnail(
+    canvas: &Canvas,
+    cache: &Rc<RefCell<ThumbCache>>,
+    index: usize,
+    width: i32,
+    area: &gtk::DrawingArea,
+) -> Option<cairo::ImageSurface> {
+    let mut thumbs = cache.borrow_mut();
+    thumbs.follow(canvas.doc_epoch());
+    if let Some(surface) = thumbs.fresh(canvas, index, width) {
+        return Some(surface);
     }
-    let fresh = cache
-        .entries
-        .get(&index)
-        .is_some_and(|(page, surface)| surface.width() == width && canvas.page_matches(index, page));
-    if !fresh {
-        let page = canvas.page_snapshot(index)?;
-        let surface = canvas.render_page_thumbnail(index, width)?;
-        cache.entries.insert(index, (page, surface));
+    if thumbs.pending.get(&index) != Some(&width) {
+        thumbs.pending.insert(index, width);
+        let render = canvas.render_page_thumbnail_later(index, width);
+        let (cache, area, epoch) = (cache.clone(), area.downgrade(), thumbs.epoch);
+        gtk::glib::spawn_future_local(async move {
+            let rendered = render.await;
+            let mut thumbs = cache.borrow_mut();
+            if thumbs.pending.get(&index) == Some(&width) {
+                thumbs.pending.remove(&index);
+            }
+            // Gone (no such page any more), or another document by now.
+            let Some((page, surface)) = rendered.filter(|_| thumbs.epoch == epoch) else {
+                return;
+            };
+            thumbs.insert(index, page, surface);
+            drop(thumbs);
+            if let Some(area) = area.upgrade() {
+                area.queue_draw();
+            }
+        });
     }
-    cache.entries.get(&index).map(|(_, surface)| surface.clone())
-}
-
-/// Whether any part of `widget` lies inside `scroller`'s viewport.
-fn in_view(widget: &impl IsA<gtk::Widget>, scroller: &gtk::ScrolledWindow) -> bool {
-    widget.compute_bounds(scroller).is_some_and(|bounds| {
-        bounds.y() + bounds.height() >= 0.0 && bounds.y() <= scroller.height() as f32
-    })
-}
-
-/// Scrolls `list` inside `scroller` just far enough that `row` is fully visible.
-fn reveal(row: &impl IsA<gtk::Widget>, list: &gtk::Grid, scroller: &gtk::ScrolledWindow) {
-    let Some(bounds) = row.compute_bounds(list) else {
-        return;
-    };
-    let adjustment = scroller.vadjustment();
-    // Bounds are relative to the grid, which sits one top margin into the
-    // scrolled area.
-    let top = bounds.y() as f64 + list.margin_top() as f64;
-    let bottom = top + bounds.height() as f64;
-    let view_top = adjustment.value();
-    let view_bottom = view_top + adjustment.page_size();
-    if top < view_top {
-        adjustment.set_value(top);
-    } else if bottom > view_bottom {
-        adjustment.set_value(bottom - adjustment.page_size());
-    }
+    thumbs.entries.get(&index).map(|entry| entry.surface.clone())
 }
 
 /// "Paper": the ruling of blank pages (pattern and spacing) and the size of
@@ -1256,4 +1349,43 @@ fn pattern_thumbnail(pattern: PagePattern) -> gtk::DrawingArea {
         let _ = c.stroke();
     });
     area
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::document::{Color, Margins, PageKind};
+
+    #[test]
+    fn thumbnails_are_kept_up_to_a_number_of_bytes_least_recently_shown_first() {
+        let page = Page {
+            kind: PageKind::Blank { color: Color::WHITE, pattern: PagePattern::Plain, pattern_spacing: 20.0 },
+            width: 595.0,
+            height: 842.0,
+            margins: Margins::default(),
+            annotations: vec![],
+        };
+        // Each a quarter of the budget.
+        let side = ((THUMB_CACHE_BYTES / 4 / 4) as f64).sqrt() as i32;
+        let surface = || cairo::ImageSurface::create(cairo::Format::ARgb32, side, side).unwrap();
+        let mut cache = ThumbCache::default();
+        for index in 0..4 {
+            cache.insert(index, page.clone(), surface());
+        }
+        assert_eq!(cache.entries.len(), 4);
+        // Page 0 shown again, then a fifth: page 1 goes.
+        cache.clock += 1;
+        cache.entries.get_mut(&0).unwrap().used = cache.clock;
+        cache.insert(4, page.clone(), surface());
+        assert!(cache.bytes <= THUMB_CACHE_BYTES);
+        assert!(!cache.entries.contains_key(&1));
+        assert!(cache.entries.contains_key(&0) && cache.entries.contains_key(&4));
+        // Replacing one counts its bytes once.
+        let before = cache.bytes;
+        cache.insert(4, page.clone(), surface());
+        assert_eq!(cache.bytes, before);
+        // Another document: all gone.
+        cache.follow(7);
+        assert!(cache.entries.is_empty() && cache.bytes == 0);
+    }
 }
