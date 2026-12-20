@@ -41,6 +41,10 @@ struct Tab {
     /// The `.inkpdf` file this tab saves to on plain "Save" (None until it has
     /// one: a fresh doc, or a PDF that has not yet been saved as `.inkpdf`).
     save_path: Option<PathBuf>,
+    /// The PDF the tab was opened from, so that opening it again from the
+    /// file browser - a double click, the way Windows opens files, does it
+    /// twice - comes back to this tab instead of loading it a second time.
+    opened_from: Option<PathBuf>,
     /// Snapshot of the document as it was last loaded/saved, to detect unsaved
     /// changes before an action that would discard them.
     saved_snapshot: Option<Document>,
@@ -197,6 +201,7 @@ impl Tab {
             model,
             pdf: None,
             save_path: None,
+            opened_from: None,
             zoom: 1.0,
             label: UNTITLED.to_string(),
             autosave_id: Uuid::new_v4(),
@@ -332,9 +337,11 @@ impl WindowUi {
         match opened {
             Ok(open) => {
                 let save_path = is_inkpdf.then(|| path.to_path_buf());
+                let opened_from = (!is_inkpdf).then(|| path.to_path_buf());
                 self.with_active_tab(|t| {
                     t.saved_snapshot = Some(open.model.clone());
                     t.save_path = save_path;
+                    t.opened_from = opened_from;
                 });
                 self.canvas.set_open_document(open);
                 self.show_title(Some(path));
@@ -541,6 +548,9 @@ impl WindowUi {
     /// the new name, and pinned folders follow.
     pub(crate) fn path_moved(&self, from: &Path, to: &Path) {
         for tab in self.tabs.borrow_mut().iter_mut() {
+            if let Some(new) = tab.opened_from.as_deref().and_then(|p| moved_path(p, from, to)) {
+                tab.opened_from = Some(new);
+            }
             let Some(new) = tab.save_path.as_deref().and_then(|p| moved_path(p, from, to)) else {
                 continue;
             };
@@ -573,6 +583,9 @@ impl WindowUi {
         for tab in self.tabs.borrow_mut().iter_mut() {
             if tab.save_path.as_deref().is_some_and(|p| p.starts_with(path)) {
                 tab.save_path = None;
+            }
+            if tab.opened_from.as_deref().is_some_and(|p| p.starts_with(path)) {
+                tab.opened_from = None;
             }
         }
         let before = self.places.borrow().len();
@@ -742,19 +755,14 @@ impl WindowUi {
 
     /// Opens `path` as chosen from the embedded file browser - no replace/new-tab
     /// prompt, unlike the header Open button. Unless `force_new_tab` (the
-    /// browser's right-click "open in new tab"): if `path` is an `.inkpdf`
-    /// already open in another tab, switches to it instead of duplicating it;
+    /// browser's right-click "open in new tab"): if `path` is already open in
+    /// a tab (saved there, or the PDF it was opened from), switches to it
+    /// instead of duplicating it;
     /// else if the active tab is still the untouched initial blank page, that
     /// tab is replaced rather than leaving it around unused; else opens a
     /// fresh tab.
     pub(crate) fn open_from_browser(&self, path: &Path, force_new_tab: bool) {
-        let is_inkpdf = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case(FILE_EXTENSION));
-        if !force_new_tab
-            && is_inkpdf
-            && let Some(idx) = self.tab_index_for_path(path)
-        {
+        if !force_new_tab && let Some(idx) = self.tab_index_for_path(path) {
             self.switch_to_tab(idx);
             return;
         }
@@ -766,17 +774,12 @@ impl WindowUi {
         }
     }
 
-    /// Index of the tab whose save path resolves to the same file as `path`
+    /// Index of the tab that saves to `path` or was opened from it
     /// (symlink/relative-path safe via canonicalization), if any.
     fn tab_index_for_path(&self, path: &Path) -> Option<usize> {
         let target = std::fs::canonicalize(path).ok()?;
-        self.tabs.borrow().iter().position(|t| {
-            t.save_path
-                .as_deref()
-                .and_then(|p| std::fs::canonicalize(p).ok())
-                .as_ref()
-                == Some(&target)
-        })
+        let is_target = |p: &Option<PathBuf>| p.as_deref().and_then(|p| std::fs::canonicalize(p).ok()).as_ref() == Some(&target);
+        self.tabs.borrow().iter().position(|t| is_target(&t.save_path) || is_target(&t.opened_from))
     }
 
     /// Whether the active tab is still exactly the pristine blank page it
