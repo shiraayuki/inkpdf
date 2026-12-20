@@ -54,4 +54,16 @@ RUN curl -fsSL https://github.com/spdx/license-list-data/archive/refs/tags/v3.29
         | tar -xz -C /opt && mv /opt/license-list-data-3.29.0/text /opt/spdx-licenses \
         && rm -rf /opt/license-list-data-3.29.0
 
+# Inno Setup, which builds the installer (inkpdf.iss), installed into a
+# Wine prefix of its own.
+ARG INNO_SETUP=6.7.4
+ARG INNO_SETUP_SHA256=a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c
+ENV ISCC_PREFIX=/opt/wine-iss
+RUN curl -fsSL -o /tmp/is.exe "https://github.com/jrsoftware/issrc/releases/download/is-${INNO_SETUP//./_}/innosetup-${INNO_SETUP}.exe" \
+    && echo "${INNO_SETUP_SHA256}  /tmp/is.exe" | sha256sum -c - \
+    && export WINEPREFIX=$ISCC_PREFIX WINEDEBUG=-all \
+    && (wineboot -i >/dev/null 2>&1; wineserver -w) \
+    && xvfb-run -a sh -c 'wine /tmp/is.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CURRENTUSER "/DIR=C:\\iss"; wineserver -w' \
+    && test -f $ISCC_PREFIX/drive_c/iss/ISCC.exe && rm /tmp/is.exe
+
 WORKDIR /src

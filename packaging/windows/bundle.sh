@@ -5,7 +5,8 @@
 # target/windows/inkpdf-windows-x86_64.zip. Runs inside the image that
 # `Containerfile` describes; `build.sh` starts it.
 #
-#   bundle.sh           build and bundle
+#   bundle.sh           build and bundle, and build the installer
+#                       (target/windows/inkpdf-setup-x86_64.exe)
 #   bundle.sh --smoke   then start the bundle once under Wine and Xvfb and
 #                       save a screenshot (target/windows/smoke.png)
 set -euo pipefail
@@ -87,7 +88,12 @@ python3 /src/packaging/windows/notices.py "$DIST" "$SYSROOT" "$OUT/cargo-metadat
 
 rm -f "$OUT/inkpdf-windows-x86_64.zip"
 (cd "$OUT" && python3 -m zipfile -c inkpdf-windows-x86_64.zip inkpdf)
-du -sh "$DIST" "$OUT/inkpdf-windows-x86_64.zip"
+
+# The installer (inkpdf.iss), next to the zip.
+rm -f "$OUT/inkpdf-setup-x86_64.exe"
+WINEPREFIX=$ISCC_PREFIX wine 'C:\iss\ISCC.exe' /Q "/DAppVersion=$VERSION" "/DBundleDir=Z:$DIST" "/OZ:$OUT" \
+    'Z:\src\packaging\windows\inkpdf.iss'
+du -sh "$DIST" "$OUT/inkpdf-windows-x86_64.zip" "$OUT/inkpdf-setup-x86_64.exe"
 
 if [[ ${1:-} == --smoke ]]; then
     Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &
