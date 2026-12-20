@@ -843,6 +843,11 @@ impl PageCache {
         self.stale.clear();
     }
 
+    /// Lets go of everything, backgrounds included.
+    fn reset(&mut self) {
+        *self = PageCache::default();
+    }
+
     /// Page `index`'s background, if it was rendered for `key`.
     fn background(&self, index: usize, key: &BackgroundKey) -> Option<cairo::ImageSurface> {
         self.backgrounds.get(&index).filter(|(k, _)| k == key).map(|(_, s)| s.clone())
@@ -1083,6 +1088,10 @@ struct State {
     /// The pages whose backgrounds the PDF worker is rendering, with what
     /// for (see `request_backgrounds`).
     rendering: HashMap<usize, (BackgroundKey, RenderTicket)>,
+    /// Device pixels per logical pixel on the screen the canvas is on:
+    /// pages are rendered at `zoom * scale` (see `State::render_zoom`) and
+    /// drawn scaled down, so they are sharp on a HiDPI screen.
+    scale: f64,
     /// The pointer over the pages, in the drawing area's coordinates.
     pointer: Option<(f64, f64)>,
     /// The stylus pressure of the latest pointer event (1 for a mouse).
@@ -1280,6 +1289,7 @@ impl Canvas {
             live_zoom: None,
             refine_ready: false,
             rendering: HashMap::new(),
+            scale: 1.0,
             pointer: None,
             show_grid: false,
             shape_regular: false,
@@ -1298,6 +1308,18 @@ impl Canvas {
             let pending = Rc::new(Cell::new(false));
             let (hadj, vadj) = (root.hadjustment(), root.vadjustment());
             area.set_draw_func(move |area, ctx, width, _height| {
+                // Rendered anew for another screen scale.
+                let scale = f64::from(area.scale_factor().max(1));
+                {
+                    let mut st = state.borrow_mut();
+                    if st.scale != scale {
+                        st.scale = scale;
+                        st.cache.reset();
+                        for (_, (_, ticket)) in st.rendering.drain() {
+                            ticket.cancel();
+                        }
+                    }
+                }
                 // Only what is in view is drawn: the drawing area is as big as
                 // the whole document, and so is the cairo context's clip.
                 let view = (hadj.value(), vadj.value(), hadj.page_size(), vadj.page_size());
@@ -1541,8 +1563,9 @@ impl Canvas {
             for (_, (_, ticket)) in st.rendering.drain() {
                 ticket.cancel();
             }
-            // Renders kept at another zoom would be the wrong size.
-            if let Some(caches) = caches.filter(|c| c.zoom == zoom) {
+            // Renders kept at another zoom (or screen scale) would be the
+            // wrong size.
+            if let Some(caches) = caches.filter(|c| c.render_zoom == zoom * st.scale) {
                 st.cache = caches.cache;
                 st.page_texts = caches.page_texts;
                 st.search_texts = caches.search_texts;
@@ -1626,7 +1649,7 @@ impl Canvas {
             ticket.cancel();
         }
         let caches = Caches {
-            zoom: st.zoom,
+            render_zoom: st.render_zoom(),
             cache: std::mem::take(&mut st.cache),
             page_texts: std::mem::take(&mut st.page_texts),
             search_texts: std::mem::take(&mut st.search_texts),
@@ -2456,7 +2479,7 @@ impl Canvas {
             let new = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
             let changed = (new - st.zoom).abs() >= f64::EPSILON;
             if changed {
-                let old = st.zoom;
+                let old = st.render_zoom();
                 st.zoom = new;
                 st.cache.zoomed(old);
                 st.refine_ready = false;
@@ -4853,15 +4876,14 @@ impl Canvas {
 
     fn push_annotation(&self, page: usize, kind: AnnotationKind) {
         let mut st = self.state.borrow_mut();
-        let zoom = st.zoom;
+        let zoom = st.render_zoom();
         let State { doc, cache, .. } = &mut *st;
         let Some(p) = doc.as_mut().and_then(|d| d.pages.get_mut(page)) else {
             return;
         };
         // Drawn onto the page's render as it is, if it has one of the
         // right size; else the page is put together again.
-        let pixels = ((p.width * zoom).ceil() as i32, (p.height * zoom).ceil() as i32);
-        if !cache.draw_onto(page, pixels, zoom, &kind) {
+        if !cache.draw_onto(page, page_pixels(p, zoom), zoom, &kind) {
             cache.remove(&page);
         }
         p.annotations.push(Annotation { id: Uuid::new_v4(), kind });
@@ -5374,11 +5396,18 @@ fn cursor_at(size: f64, glyphs: &[Glyph], dx: f64, dy: f64) -> usize {
 /// drawing area coordinates); returns whether some are shown from an
 /// earlier zoom and still need rendering sharp. Renders of pages well out
 /// of view are let go.
+impl State {
+    /// The zoom pages are rendered at: as many pixels as the screen shows.
+    fn render_zoom(&self) -> f64 {
+        self.zoom * self.scale
+    }
+}
+
 /// What the canvas keeps for a document besides the document itself - its
 /// pages' renders, PDF texts and contents - handed out with it when another
 /// one is shown (see `Canvas::take_open_document`), to show it again at once.
 pub struct Caches {
-    zoom: f64,
+    render_zoom: f64,
     cache: PageCache,
     page_texts: TextCache,
     search_texts: HashMap<(usize, usize), Rc<SearchText>>,
@@ -5400,7 +5429,7 @@ fn request_backgrounds(state: &Rc<RefCell<State>>, area: &gtk::DrawingArea, want
         return;
     }
     let mut st = state.borrow_mut();
-    let (zoom, epoch) = (st.zoom, st.doc_epoch);
+    let (zoom, epoch) = (st.render_zoom(), st.doc_epoch);
     let State { doc, pdf, rendering, .. } = &mut *st;
     let (Some(doc), Some(pdf)) = (doc.as_ref(), pdf.as_ref()) else {
         return;
@@ -5430,7 +5459,7 @@ fn request_backgrounds(state: &Rc<RefCell<State>>, area: &gtk::DrawingArea, want
             };
             let mut st = state.borrow_mut();
             let still_wanted = st.doc_epoch == epoch
-                && st.zoom == zoom
+                && st.render_zoom() == zoom
                 && st.rendering.get(&index).is_some_and(|(k, _)| *k == key);
             if !still_wanted {
                 return;
@@ -5494,6 +5523,7 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32, view: (f64
         refine_ready,
         rendering,
         tops,
+        scale,
         ..
     } = &mut *st;
     let mut wanted = Vec::new();
@@ -5511,6 +5541,8 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32, view: (f64
     let mut budget = usize::from(std::mem::take(refine_ready));
     let mut unsharp = false;
     let z = *zoom;
+    // What pages are rendered at: as many pixels as the screen has.
+    let rz = z * *scale;
     let grid = show_grid.then_some(*snap);
     let overlay = Overlay {
         place_kind: *place_kind,
@@ -5548,14 +5580,16 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32, view: (f64
             // still shown from before the zoom changed, it is its turn;
             // else the render from before, scaled, or a plain sheet, while
             // zooming or until the worker has rendered the background.
+            // Each with how much to scale it by: from the zoom it was
+            // rendered at to the zoom on show.
             let stale = || cache.stale(&i).map(|(surface, at)| (surface.clone(), z / at));
             let shown = match cache.get(&i).cloned() {
-                Some(surface) => Some((surface, 1.0)),
+                Some(surface) => Some((surface, z / rz)),
                 None if live.is_some() => stale(),
                 None => {
-                    let (pwi, phi) = page_pixels(page, z);
+                    let (pwi, phi) = page_pixels(page, rz);
                     let ready = pdf.is_none()
-                        || background_raster(page, z, pwi, phi).is_none()
+                        || background_raster(page, rz, pwi, phi).is_none()
                         || cache.background(i, &BackgroundKey::of(page, pwi, phi)).is_some();
                     let before = stale();
                     match before {
@@ -5575,7 +5609,7 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32, view: (f64
                             if before.is_some() {
                                 budget -= 1;
                             }
-                            page_surface(pdf.as_ref(), cache, i, page, z, pwi, phi).map(|surface| (surface, 1.0))
+                            page_surface(pdf.as_ref(), cache, i, page, rz, pwi, phi).map(|surface| (surface, z / rz))
                         }
                     }
                 }
@@ -5652,8 +5686,8 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32, view: (f64
     {
         for i in (from..=to.min(doc.pages.len().saturating_sub(1))).filter(|i| cache.get(i).is_none()) {
             let page = &doc.pages[i];
-            let (pwi, phi) = page_pixels(page, z);
-            if background_raster(page, z, pwi, phi).is_some()
+            let (pwi, phi) = page_pixels(page, rz);
+            if background_raster(page, rz, pwi, phi).is_some()
                 && cache.background(i, &BackgroundKey::of(page, pwi, phi)).is_none()
                 && !wanted.iter().any(|&(w, _)| w == i)
             {
