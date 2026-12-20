@@ -74,8 +74,9 @@ pub fn spawn_export_worker(doc: &Document, path: &Path) -> Result<()> {
     let mut stdin = child.stdin.take().expect("piped stdin");
     let mut stdout = child.stdout.take().expect("piped stdout");
 
-    let json = serde_json::to_vec(doc).context("serializing document for export")?;
-    write_message(&mut stdin, &ExportRequest::Export, &json)?;
+    // As in a saved file: the PDFs and pictures raw, not as JSON numbers.
+    let packed = crate::engine::storage::to_bytes(doc).context("serializing document for export")?;
+    write_message(&mut stdin, &ExportRequest::Export, &packed)?;
     drop(stdin); // EOF, so the worker's single read_message call unblocks
 
     let (resp, _): (ExportResponse, Vec<u8>) = read_message(&mut stdout)?;
@@ -314,7 +315,7 @@ pub fn run_export_worker(dest: PathBuf) -> ! {
 
     let result: Result<()> = (|| {
         let (_req, blob): (ExportRequest, Vec<u8>) = read_message(&mut stdin)?;
-        let doc: Document = serde_json::from_slice(&blob).context("parsing document to export")?;
+        let doc: Document = crate::engine::storage::from_bytes(&blob).context("parsing document to export")?;
         // Reaches into `ui::canvas` for the actual drawing code (annotation
         // rendering, page patterns, math/markdown layout) rather than
         // duplicating ~thousands of lines of pure-Cairo logic that happens

@@ -1,22 +1,62 @@
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 
-use crate::engine::document::Document;
+use crate::engine::document::{Document, blobs};
 
-/// Writes a document as gzipped JSON (`.inkpdf`).
+/// The start of a `.inkpdf` file in the current format. Files from before
+/// are plain gzipped JSON (starting 1f 8b) and still load.
+const MAGIC: &[u8; 8] = b"INKPDF\x00\x02";
+
+/// Writes a document to `path` (`.inkpdf`): see `to_bytes`. Written to a
+/// temporary file beside it first and then renamed over it, so a crash
+/// or a full disk mid-save never leaves a broken file behind.
 pub fn save(doc: &Document, path: &Path) -> Result<()> {
-    let json = serde_json::to_vec(doc).context("serializing document")?;
-    let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
-    let mut encoder = GzEncoder::new(BufWriter::new(file), Compression::default());
-    encoder.write_all(&json).context("writing document")?;
-    encoder.finish().context("finalizing document")?;
-    Ok(())
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let bytes = to_bytes(doc)?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_file_name(format!(".{name}.{}-{n}.tmp", std::process::id()));
+    let written = (|| -> Result<()> {
+        let mut file = File::create(&temp).with_context(|| format!("creating {}", temp.display()))?;
+        file.write_all(&bytes).context("writing document")?;
+        file.sync_all().context("writing document")?;
+        std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))
+    })();
+    if written.is_err() {
+        std::fs::remove_file(&temp).ok();
+    }
+    written
+}
+
+/// A document as `.inkpdf` bytes: the magic, then the document as gzipped
+/// JSON in which embedded PDFs and pictures are only blob numbers, then
+/// those blobs as they are (they are compressed formats already).
+pub fn to_bytes(doc: &Document) -> Result<Vec<u8>> {
+    let (json, blobs) = blobs::collect(|| serde_json::to_vec(doc));
+    let json = json.context("serializing document")?;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&json).context("compressing document")?;
+    let packed = encoder.finish().context("compressing document")?;
+
+    let total = 8 + 8 + packed.len() + 4 + blobs.iter().map(|b| 8 + b.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&(packed.len() as u64).to_le_bytes());
+    out.extend_from_slice(&packed);
+    out.extend_from_slice(&(blobs.len() as u32).to_le_bytes());
+    for blob in &blobs {
+        out.extend_from_slice(&(blob.len() as u64).to_le_bytes());
+        out.extend_from_slice(blob);
+    }
+    Ok(out)
 }
 
 /// Refuses to decompress more than this many bytes, so a small malicious
@@ -25,24 +65,54 @@ pub fn save(doc: &Document, path: &Path) -> Result<()> {
 const MAX_DECOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 
 pub fn load(path: &Path) -> Result<Document> {
-    load_capped(path, MAX_DECOMPRESSED_BYTES)
+    let bytes = std::fs::read(path).with_context(|| format!("opening {}", path.display()))?;
+    from_bytes_capped(&bytes, MAX_DECOMPRESSED_BYTES)
 }
 
-fn load_capped(path: &Path, max_bytes: u64) -> Result<Document> {
-    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let decoder = GzDecoder::new(BufReader::new(file));
+/// Reads a document from `.inkpdf` bytes, in the current format or the
+/// one before (plain gzipped JSON).
+pub fn from_bytes(bytes: &[u8]) -> Result<Document> {
+    from_bytes_capped(bytes, MAX_DECOMPRESSED_BYTES)
+}
+
+fn from_bytes_capped(bytes: &[u8], max_bytes: u64) -> Result<Document> {
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        let json = gunzip_capped(bytes, max_bytes)?;
+        return serde_json::from_slice(&json).context("parsing document");
+    }
+    let mut rest = bytes.strip_prefix(MAGIC).context("not an inkpdf document")?;
+    let mut take = |n: usize| -> Result<&[u8]> {
+        anyhow::ensure!(rest.len() >= n, "the document is cut short");
+        let (head, tail) = rest.split_at(n);
+        rest = tail;
+        Ok(head)
+    };
+    let json_len = u64::from_le_bytes(take(8)?.try_into()?) as usize;
+    let packed = take(json_len)?;
+    let count = u32::from_le_bytes(take(4)?.try_into()?) as usize;
+    let mut blobs: Vec<Arc<[u8]>> = Vec::with_capacity(count.min(1 << 16));
+    for _ in 0..count {
+        let len = u64::from_le_bytes(take(8)?.try_into()?) as usize;
+        blobs.push(take(len)?.into());
+    }
+    let json = gunzip_capped(packed, max_bytes)?;
+    blobs::provide(blobs, || serde_json::from_slice(&json)).context("parsing document")
+}
+
+fn gunzip_capped(packed: &[u8], max_bytes: u64) -> Result<Vec<u8>> {
     let mut json = Vec::new();
-    decoder.take(max_bytes + 1).read_to_end(&mut json).context("decompressing document")?;
+    GzDecoder::new(packed).take(max_bytes + 1).read_to_end(&mut json).context("decompressing document")?;
     if json.len() as u64 > max_bytes {
         anyhow::bail!("document exceeds the maximum decompressed size ({max_bytes} bytes)");
     }
-    serde_json::from_slice(&json).context("parsing document")
+    Ok(json)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::document::*;
+    use std::io::BufWriter;
     use uuid::Uuid;
 
     fn sample() -> Document {
@@ -103,6 +173,91 @@ mod tests {
     }
 
     #[test]
+    fn files_in_the_format_before_still_load() {
+        let doc = sample();
+        let json = serde_json::to_vec(&doc).unwrap();
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&json).unwrap();
+        let old = encoder.finish().unwrap();
+        assert_eq!(from_bytes(&old).unwrap(), doc);
+    }
+
+    #[test]
+    fn embedded_bytes_are_stored_raw_and_once() {
+        let mut doc = sample();
+        let pdf = doc.source.as_ref().unwrap().bytes.clone();
+        // The same picture twice (a copied page shares it).
+        let mut seed = 0x2545_f491_u32;
+        let picture: Arc<[u8]> = (0..50_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect::<Vec<_>>()
+            .into();
+        for _ in 0..2 {
+            doc.pages[1].annotations.push(Annotation {
+                id: Uuid::new_v4(),
+                kind: AnnotationKind::Image(ImageAnnotation {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                    bytes: picture.clone(),
+                    crop: None,
+                }),
+            });
+        }
+        let bytes = to_bytes(&doc).unwrap();
+        assert!(bytes.starts_with(MAGIC));
+        // Raw, once each: hardly bigger than the two blobs together.
+        assert!(bytes.len() < pdf.len() + picture.len() + 2_000, "{} bytes", bytes.len());
+        let windows = |needle: &[u8]| bytes.windows(needle.len()).filter(|w| *w == needle).count();
+        assert_eq!(windows(&picture[..64]), 1);
+        let loaded = from_bytes(&bytes).unwrap();
+        assert_eq!(loaded, doc);
+        // Read back, the two pictures share their bytes again.
+        let shared: Vec<_> = loaded.pages[1]
+            .annotations
+            .iter()
+            .filter_map(|a| match &a.kind {
+                AnnotationKind::Image(img) => Some(img.bytes.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(Arc::ptr_eq(&shared[0], &shared[1]));
+    }
+
+    #[test]
+    fn a_cut_short_or_lying_file_is_refused() {
+        let bytes = to_bytes(&sample()).unwrap();
+        for cut in [4, 12, 20, bytes.len() - 1] {
+            assert!(from_bytes(&bytes[..cut]).is_err(), "cut at {cut}");
+        }
+        // A blob length far past the end of the file.
+        let mut lying = bytes.clone();
+        let count_at = 16 + u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+        lying[count_at + 4..count_at + 12].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(from_bytes(&lying).is_err());
+    }
+
+    #[test]
+    fn saving_leaves_no_temporary_file() {
+        let path = temp_path();
+        save(&sample(), &path).unwrap();
+        save(&sample(), &path).unwrap();
+        let dir = path.parent().unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let leftovers = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&format!(".{name}")))
+            .count();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
     fn load_rejects_garbage() {
         let path = temp_path();
         std::fs::write(&path, b"not gzip").unwrap();
@@ -120,7 +275,7 @@ mod tests {
         encoder.write_all(&vec![0u8; 10_000]).unwrap();
         encoder.finish().unwrap();
 
-        let result = load_capped(&path, 100);
+        let result = from_bytes_capped(&std::fs::read(&path).unwrap(), 100);
         std::fs::remove_file(&path).ok();
         assert!(result.is_err(), "decompressing past the cap should error out, not allocate unbounded memory");
     }
@@ -130,8 +285,9 @@ mod tests {
         let doc = sample();
         let path = temp_path();
         save(&doc, &path).unwrap();
-        let loaded = load_capped(&path, MAX_DECOMPRESSED_BYTES);
+        let loaded = from_bytes_capped(&std::fs::read(&path).unwrap(), MAX_DECOMPRESSED_BYTES);
         std::fs::remove_file(&path).ok();
         assert_eq!(doc, loaded.unwrap());
     }
 }
+

@@ -217,6 +217,27 @@ impl WindowUi {
         f(&mut tabs[self.active_tab.get()])
     }
 
+    /// Runs `f` on the tab `id` names (its `autosave_id`), if it is still
+    /// open - for work that ends after the user may have switched tabs.
+    fn with_tab(&self, id: Uuid, f: impl FnOnce(&mut Tab)) {
+        if let Some(tab) = self.tabs.borrow_mut().iter_mut().find(|t| t.autosave_id == id) {
+            f(tab);
+        }
+    }
+
+    /// Writes `model` to `path` on a background thread, then calls
+    /// `done` with the outcome back on the main thread; the window stays
+    /// responsive meanwhile.
+    fn save_in_background(&self, model: Document, path: PathBuf, done: impl FnOnce(&WindowUi, anyhow::Result<()>) + 'static) {
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || storage::save(&model, &path))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("saving stopped unexpectedly")));
+            done(&ui, result);
+        });
+    }
+
     fn save_path(&self) -> Option<PathBuf> {
         self.tabs.borrow()[self.active_tab.get()].save_path.clone()
     }
@@ -284,14 +305,15 @@ impl WindowUi {
                 let Some(model) = self.canvas.document() else {
                     return;
                 };
-                match storage::save(&model, &path) {
+                let tab = self.with_active_tab(|t| t.autosave_id);
+                self.save_in_background(model.clone(), path, move |ui, result| match result {
                     Ok(()) => {
-                        self.with_active_tab(|t| t.saved_snapshot = Some(model));
-                        self.refresh_dirty();
-                        and_then(self);
+                        ui.with_tab(tab, |t| t.saved_snapshot = Some(model));
+                        ui.refresh_dirty();
+                        and_then(ui);
                     }
-                    Err(err) => show_error(&self.window, &format!("{err:#}")),
-                }
+                    Err(err) => show_error(&ui.window, &format!("{err:#}")),
+                });
             }
             None => save_dialog_then(self, and_then),
         }
@@ -1659,6 +1681,7 @@ fn save_dialog_then(ui: &WindowUi, and_then: impl Fn(&WindowUi) + 'static) {
     let Some(model) = ui.canvas.document() else {
         return;
     };
+    let tab = ui.with_active_tab(|t| t.autosave_id);
 
     // Default the file name to the opened document's name (with the .inkpdf ext).
     let title = ui.active_label();
@@ -1689,17 +1712,20 @@ fn save_dialog_then(ui: &WindowUi, and_then: impl Fn(&WindowUi) + 'static) {
         };
         let path = with_extension(path);
 
-        match storage::save(&model, &path) {
+        let saved = model.clone();
+        ui.save_in_background(model.clone(), path.clone(), move |ui, result| match result {
             Ok(()) => {
-                ui.with_active_tab(|t| {
+                ui.with_tab(tab, |t| {
                     t.save_path = Some(path.clone());
-                    t.saved_snapshot = Some(model.clone());
+                    t.saved_snapshot = Some(saved);
+                    t.label = file_label(&path);
                 });
-                ui.show_title(Some(&path));
-                and_then(&ui);
+                ui.sync_title();
+                ui.refresh_dirty();
+                and_then(ui);
             }
             Err(err) => show_error(&ui.window, &format!("{err:#}")),
-        }
+        });
     });
 }
 
@@ -1739,9 +1765,19 @@ fn export_pdf_dialog(ui: &WindowUi) {
         if path.extension().is_none_or(|e| !e.eq_ignore_ascii_case("pdf")) {
             path.set_extension("pdf");
         }
-        if let Err(err) = ui.canvas.export_pdf(&path) {
-            show_error(&ui.window, &format!("{err:#}"));
-        }
+        // Flattening a long document takes a while: in the background.
+        let Some(doc) = ui.canvas.document() else {
+            return;
+        };
+        let ui = ui.clone();
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || crate::engine::pdf_worker::spawn_export_worker(&doc, &path))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("exporting stopped unexpectedly")));
+            if let Err(err) = result {
+                show_error(&ui.window, &format!("{err:#}"));
+            }
+        });
     });
 }
 

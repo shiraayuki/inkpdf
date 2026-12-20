@@ -1373,18 +1373,6 @@ impl Canvas {
         self.state.borrow().doc.clone()
     }
 
-    /// Flattens the current document (PDF/blank backgrounds + every
-    /// annotation) into a real PDF file at `path`. Runs in a freshly
-    /// spawned, sandboxed subprocess (see `engine::pdf_worker`) rather than
-    /// parsing the embedded PDF bytes here, since this is exactly the kind
-    /// of untrusted-input parsing the sandbox exists for.
-    pub fn export_pdf(&self, path: &std::path::Path) -> anyhow::Result<()> {
-        self.commit_editing();
-        let st = self.state.borrow();
-        let doc = st.doc.as_ref().ok_or_else(|| anyhow::anyhow!("no document open"))?;
-        crate::engine::pdf_worker::spawn_export_worker(doc, path)
-    }
-
     /// Takes the document + pdf handle out of the canvas (e.g. when switching away
     /// from a tab), leaving the canvas without an open document. Unlike
     /// `document()`, this does not clone: the pdf handle isn't `Clone`.

@@ -212,6 +212,7 @@ pub struct ImageAnnotation {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    #[serde(with = "blobs")]
     pub bytes: std::sync::Arc<[u8]>,
     /// The part of the picture shown, as fractions of its full width and
     /// height: (x, y, width, height). `None`: all of it. The bytes stay
@@ -288,7 +289,97 @@ impl Page {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct PdfSource {
     pub name: String,
+    #[serde(with = "blobs")]
     pub bytes: std::sync::Arc<[u8]>,
+}
+
+/// How the big byte fields (embedded PDFs, pictures) are written. Plain
+/// serde writes them as a list of numbers - in JSON about 3.5 times their
+/// size, slow to write and to compress. Inside `blobs::collect` each one
+/// is written as its index in a list of blobs instead, to be stored raw
+/// beside the JSON; inside `blobs::provide` such an index is read back
+/// from that list. Lists of numbers (files from before) are always read.
+pub mod blobs {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    thread_local! {
+        static OUT: RefCell<Option<Vec<Arc<[u8]>>>> = const { RefCell::new(None) };
+        static IN: RefCell<Option<Vec<Arc<[u8]>>>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `write` (which serializes something) with the blobs collected
+    /// instead of written inline; returns its result and the blobs, each
+    /// shared one once.
+    pub fn collect<T>(write: impl FnOnce() -> T) -> (T, Vec<Arc<[u8]>>) {
+        OUT.with(|out| *out.borrow_mut() = Some(Vec::new()));
+        let result = write();
+        let blobs = OUT.with(|out| out.borrow_mut().take()).unwrap_or_default();
+        (result, blobs)
+    }
+
+    /// Runs `read` (which deserializes something) with `blobs` as the list
+    /// indices refer to.
+    pub fn provide<T>(blobs: Vec<Arc<[u8]>>, read: impl FnOnce() -> T) -> T {
+        IN.with(|list| *list.borrow_mut() = Some(blobs));
+        let result = read();
+        IN.with(|list| list.borrow_mut().take());
+        result
+    }
+
+    pub fn serialize<S: Serializer>(bytes: &Arc<[u8]>, s: S) -> Result<S::Ok, S::Error> {
+        let index = OUT.with(|out| {
+            let mut out = out.borrow_mut();
+            let list = out.as_mut()?;
+            // A blob shared by several pages or copies is stored once.
+            Some(match list.iter().position(|b| Arc::ptr_eq(b, bytes)) {
+                Some(i) => i,
+                None => {
+                    list.push(bytes.clone());
+                    list.len() - 1
+                }
+            })
+        });
+        match index {
+            Some(i) => s.serialize_u64(i as u64),
+            None => s.serialize_bytes(bytes),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<[u8]>, D::Error> {
+        struct Blob;
+        impl<'de> Visitor<'de> for Blob {
+            type Value = Arc<[u8]>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a list of bytes or a blob index")
+            }
+
+            fn visit_u64<E: de::Error>(self, i: u64) -> Result<Arc<[u8]>, E> {
+                IN.with(|list| {
+                    let list = list.borrow();
+                    let blob = list.as_ref().and_then(|l| l.get(i as usize));
+                    blob.cloned().ok_or_else(|| E::custom(format!("no blob #{i}")))
+                })
+            }
+
+            fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<Arc<[u8]>, E> {
+                Ok(bytes.into())
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Arc<[u8]>, A::Error> {
+                let mut bytes = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    bytes.push(b);
+                }
+                Ok(bytes.into())
+            }
+        }
+        d.deserialize_any(Blob)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
