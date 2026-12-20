@@ -217,6 +217,8 @@ impl ContentsTab {
         // What the rows were last built for, the rows, and the row last
         // clicked (marked while its page is on show).
         let built: RefCell<Option<Vec<ContentsEntry>>> = RefCell::new(None);
+        // The pages' layout the rows were last checked against.
+        let checked: Cell<Option<(u64, u64)>> = Cell::new(None);
         let rows: Rc<RefCell<Vec<ContentsRow>>> = Rc::new(RefCell::new(Vec::new()));
         let clicked: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
         let refresh: Rc<dyn Fn()> = {
@@ -224,6 +226,12 @@ impl ContentsTab {
             let widget = widget.clone();
             Rc::new(move || {
                 if !widget.is_mapped() {
+                    return;
+                }
+                // The entries only change with the pages' layout.
+                let layout = canvas.layout_key();
+                if checked.replace(Some(layout)) == Some(layout) {
+                    mark_current_row(&rows.borrow(), canvas.current_index(), clicked.get());
                     return;
                 }
                 let entries = canvas.contents();
@@ -808,6 +816,7 @@ impl PagesTab {
         let current: Rc<Cell<usize>> = Rc::new(Cell::new(usize::MAX));
         // What the row list was last built for: the document and its page sizes.
         let built_for: RefCell<Option<RowsKey>> = RefCell::new(None);
+        let checked: Cell<Option<(u64, u64)>> = Cell::new(None);
 
         // Rows scrolled into view still show their placeholder: paint them.
         {
@@ -902,19 +911,24 @@ impl PagesTab {
                 }
                 refresh_paper();
 
-                let key: RowsKey = (
-                    canvas.doc_epoch(),
-                    canvas
-                        .page_sizes()
-                        .iter()
-                        .map(|(w, h)| (w.round() as i32, h.round() as i32))
-                        .collect::<Vec<_>>(),
-                );
-                let rebuilt = built_for.borrow().as_ref() != Some(&key);
-                if rebuilt {
-                    rebuild_rows(&canvas, &list, &scroller, &rows, &cache, &current, &key.1);
-                    *built_for.borrow_mut() = Some(key);
-                }
+                // The rows only change with the pages' layout.
+                let layout = canvas.layout_key();
+                let rebuilt = checked.replace(Some(layout)) != Some(layout) && {
+                    let key: RowsKey = (
+                        canvas.doc_epoch(),
+                        canvas
+                            .page_sizes()
+                            .iter()
+                            .map(|(w, h)| (w.round() as i32, h.round() as i32))
+                            .collect::<Vec<_>>(),
+                    );
+                    let changed = built_for.borrow().as_ref() != Some(&key);
+                    if changed {
+                        rebuild_rows(&canvas, &list, &scroller, &rows, &cache, &current, &key.1);
+                        *built_for.borrow_mut() = Some(key);
+                    }
+                    changed
+                };
 
                 let index = canvas.current_index();
                 let moved = current.replace(index) != index;

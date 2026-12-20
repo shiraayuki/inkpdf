@@ -906,6 +906,10 @@ struct State {
     /// Bumped whenever a different document is put on the canvas, so caches
     /// keyed by page index (the sidebar's thumbnails) can tell documents apart.
     doc_epoch: u64,
+    /// Goes up whenever the pages are laid out anew (added, removed,
+    /// moved, resized, turned, zoomed), so lists that follow the pages
+    /// know when to look again.
+    layout_revision: u64,
     /// Whether a selection drag also takes objects it only touches (true) or
     /// just the ones it fully encloses (false).
     select_touching: bool,
@@ -1111,6 +1115,7 @@ impl Canvas {
             lasso_op: None,
             lasso_shape: LassoShape::Rect,
             doc_epoch: 0,
+            layout_revision: 0,
             select_touching: true,
             snap: SnapGrid::default(),
             straighten: true,
@@ -1413,6 +1418,14 @@ impl Canvas {
     /// another one is loaded or switched to.
     pub fn doc_epoch(&self) -> u64 {
         self.state.borrow().doc_epoch
+    }
+
+    /// Changes whenever another document is on show or the pages are laid
+    /// out anew; equal means the pages, their order and sizes are as they
+    /// were (their annotations may have changed).
+    pub fn layout_key(&self) -> (u64, u64) {
+        let st = self.state.borrow();
+        (st.doc_epoch, st.layout_revision)
     }
 
     pub fn can_undo(&self) -> bool {
@@ -3842,7 +3855,11 @@ impl Canvas {
     /// (staying near the current one, without scrolling) and lets go of
     /// picked-out PDF text, whose page may be another now.
     fn pages_rearranged(&self) {
-        self.state.borrow_mut().pdf_selection = None;
+        {
+            let mut st = self.state.borrow_mut();
+            st.pdf_selection = None;
+            st.layout_revision += 1;
+        }
         let Some(query) = self.search_query() else {
             return;
         };
@@ -4635,7 +4652,8 @@ impl Canvas {
 
     fn update_layout(&self) {
         let (w, h) = {
-            let st = self.state.borrow();
+            let mut st = self.state.borrow_mut();
+            st.layout_revision += 1;
             content_size(&st)
         };
         self.area.set_content_width(w as i32);

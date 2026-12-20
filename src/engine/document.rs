@@ -140,7 +140,7 @@ impl TextAnnotation {
 }
 
 /// A freehand pen stroke: a polyline in page points.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct StrokeAnnotation {
     /// Shared, never changed in place: an undo snapshot of the page then
     /// costs a pointer per stroke, not a copy of every point.
@@ -157,6 +157,38 @@ pub struct StrokeAnnotation {
 
 fn is_empty<T>(list: &Arc<[T]>) -> bool {
     list.is_empty()
+}
+
+/// Whether two shared lists hold the same: at once if they are one and
+/// the same (as in a page and its undo snapshot, or a document and the
+/// copy it was saved as), else item by item.
+fn same<T: PartialEq>(a: &Arc<[T]>, b: &Arc<[T]>) -> bool {
+    Arc::ptr_eq(a, b) || a == b
+}
+
+// Compared often (has the document changed since it was saved? did this
+// page change?), so the big shared parts are compared by identity first.
+impl PartialEq for StrokeAnnotation {
+    fn eq(&self, other: &Self) -> bool {
+        self.color == other.color
+            && self.width == other.width
+            && same(&self.points, &other.points)
+            && same(&self.pressures, &other.pressures)
+    }
+}
+
+impl PartialEq for ImageAnnotation {
+    fn eq(&self, other: &Self) -> bool {
+        (self.x, self.y, self.width, self.height) == (other.x, other.y, other.width, other.height)
+            && self.crop == other.crop
+            && same(&self.bytes, &other.bytes)
+    }
+}
+
+impl PartialEq for PdfSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && same(&self.bytes, &other.bytes)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -206,7 +238,7 @@ pub struct LatexAnnotation {
 /// render time - so saving never re-encodes and the document stays
 /// self-contained (same idea as `PdfSource.bytes`). `width`/`height` are the
 /// display size in page points.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ImageAnnotation {
     pub x: f64,
     pub y: f64,
@@ -286,7 +318,7 @@ impl Page {
 /// The imported PDF, embedded so a saved document stays self-contained.
 /// `bytes` is `Arc`-shared with the runtime poppler handle (`PdfDocument`)
 /// rather than duplicated, since both need their own owner of the same data.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct PdfSource {
     pub name: String,
     #[serde(with = "blobs")]
@@ -463,6 +495,20 @@ impl Default for Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_parts_compare_equal_at_once_and_copies_by_content() {
+        let points: Arc<[(f64, f64)]> = Arc::from([(1.0, 2.0), (3.0, 4.0)]);
+        let stroke = |points: Arc<[(f64, f64)]>| StrokeAnnotation { points, color: Color::BLACK, width: 2.0, pressures: Arc::default() };
+        let a = stroke(points.clone());
+        assert_eq!(a, stroke(points));
+        assert_eq!(a, stroke(Arc::from([(1.0, 2.0), (3.0, 4.0)])));
+        assert_ne!(a, stroke(Arc::from([(1.0, 2.0), (3.0, 5.0)])));
+        assert_ne!(a, StrokeAnnotation { width: 3.0, ..a.clone() });
+        let pdf = |bytes: &[u8]| PdfSource { name: "a.pdf".into(), bytes: bytes.into() };
+        assert_eq!(pdf(b"%PDF-1"), pdf(b"%PDF-1"));
+        assert_ne!(pdf(b"%PDF-1"), pdf(b"%PDF-2"));
+    }
 
     #[test]
     fn insert_blank_page_adds_page_at_index() {
