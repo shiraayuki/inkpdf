@@ -1041,6 +1041,11 @@ struct State {
     /// moved, resized, turned, zoomed), so lists that follow the pages
     /// know when to look again.
     layout_revision: u64,
+    /// Where each page's top edge is in the drawing area, and after the
+    /// last one where the content ends (see `page_tops`); with the
+    /// content's size. Laid out anew in `update_layout`.
+    tops: Vec<f64>,
+    content: (f64, f64),
     /// Whether a selection drag also takes objects it only touches (true) or
     /// just the ones it fully encloses (false).
     select_touching: bool,
@@ -1252,6 +1257,8 @@ impl Canvas {
             lasso_shape: LassoShape::Rect,
             doc_epoch: 0,
             layout_revision: 0,
+            tops: Vec::new(),
+            content: (0.0, 0.0),
             select_touching: true,
             snap: SnapGrid::default(),
             straighten: true,
@@ -2086,19 +2093,16 @@ impl Canvas {
         let st = self.state.borrow();
         let doc = st.doc.as_ref()?;
         let (z, width) = (st.zoom, self.area.width() as f64);
-        let mut top = PAGE_GAP;
-        for (i, page) in doc.pages.iter().enumerate() {
-            let (pw, ph) = (page.width * z, page.height * z);
-            let left = (width - pw) / 2.0;
-            let (right, bottom) = (left + pw, top + ph);
-            let near_right = x >= right && x <= right + EDGE_GRAB && y >= top && y <= bottom + EDGE_GRAB;
-            let near_bottom = y >= bottom && y <= bottom + EDGE_GRAB && x >= left && x <= right + EDGE_GRAB;
-            if near_right || near_bottom {
-                return Some((i, near_right, near_bottom));
-            }
-            top = bottom + PAGE_GAP;
-        }
-        None
+        // Only the page whose slot the press is in can be near enough: the
+        // grab reaches less far below a page than the gap after it.
+        let i = page_slot(&st.tops, y)?;
+        let (page, top) = (doc.pages.get(i)?, st.tops[i]);
+        let (pw, ph) = (page.width * z, page.height * z);
+        let left = (width - pw) / 2.0;
+        let (right, bottom) = (left + pw, top + ph);
+        let near_right = x >= right && x <= right + EDGE_GRAB && y >= top && y <= bottom + EDGE_GRAB;
+        let near_bottom = y >= bottom && y <= bottom + EDGE_GRAB && x >= left && x <= right + EDGE_GRAB;
+        (near_right || near_bottom).then_some((i, near_right, near_bottom))
     }
 
     /// Starts dragging a page's edge, if (`x`, `y`) grabs one.
@@ -2429,7 +2433,7 @@ impl Canvas {
         let spot = {
             let st = self.state.borrow();
             let pages = st.doc.as_ref().map_or(&[][..], |d| &d.pages[..]);
-            page_spot(pages, st.zoom, self.area.width() as f64, point)
+            page_spot(pages, &st.tops, st.zoom, self.area.width() as f64, point)
         };
         self.zoom_keeping(zoom, spot, (x, y));
     }
@@ -2467,7 +2471,7 @@ impl Canvas {
             let (cw, ch) = content_size(&st);
             let area_w = cw.max(hadj.page_size());
             let pages = st.doc.as_ref().map_or(&[][..], |d| &d.pages[..]);
-            (cw, ch, page_origin(pages, st.zoom, area_w, page), st.zoom)
+            (cw, ch, page_origin(pages, &st.tops, st.zoom, area_w, page), st.zoom)
         };
         let Some((px, py)) = origin else {
             return;
@@ -2528,7 +2532,7 @@ impl Canvas {
         let spot = {
             let st = self.state.borrow();
             let pages = st.doc.as_ref().map_or(&[][..], |d| &d.pages[..]);
-            page_spot(pages, st.zoom, self.area.width() as f64, point)
+            page_spot(pages, &st.tops, st.zoom, self.area.width() as f64, point)
         };
         self.zoom_keeping(live.base * live.scale, spot, live.now);
     }
@@ -2696,19 +2700,10 @@ impl Canvas {
         if doc.pages.is_empty() {
             return 0;
         }
-        let z = st.zoom;
         let adj = self.root.vadjustment();
         let center = adj.value() + adj.page_size() / 2.0;
-
-        let mut top = PAGE_GAP;
-        for (i, page) in doc.pages.iter().enumerate() {
-            let ph = page.height * z;
-            if center < top + ph + PAGE_GAP / 2.0 {
-                return i;
-            }
-            top += ph + PAGE_GAP;
-        }
-        doc.pages.len() - 1
+        // The page whose bottom, half a gap down, is below the middle.
+        page_slot(&st.tops, center + PAGE_GAP / 2.0).unwrap_or(0).min(doc.pages.len() - 1)
     }
 
     fn recompute_current(&self) {
@@ -2728,7 +2723,7 @@ impl Canvas {
     fn page_hit(&self, x: f64, y: f64) -> Option<(usize, f64, f64)> {
         let st = self.state.borrow();
         let doc = st.doc.as_ref()?;
-        hit_test(&doc.pages, st.zoom, self.area.width() as f64, x, y)
+        hit_test(&doc.pages, &st.tops, st.zoom, self.area.width() as f64, x, y)
     }
 
     /// Widget-space point -> (page index, annotation index) if it lands on a text box.
@@ -4418,10 +4413,11 @@ impl Canvas {
             let Some((page, rects)) = search.hits.get(search.current) else {
                 return;
             };
-            let z = st.zoom;
-            let top = PAGE_GAP + doc.pages.iter().take(*page).map(|p| p.height * z + PAGE_GAP).sum::<f64>();
+            let Some(&top) = st.tops.get(*page).filter(|_| *page < doc.pages.len()) else {
+                return;
+            };
             let y = rects.first().map_or(0.0, |r| r.1);
-            top + y * z
+            top + y * st.zoom
         };
         let vadj = self.root.vadjustment();
         let (value, view) = (vadj.value(), vadj.page_size());
@@ -4437,11 +4433,13 @@ impl Canvas {
             let Some(doc) = st.doc.as_ref() else {
                 return;
             };
-            let z = st.zoom;
-            doc.pages.iter().take(index).map(|p| p.height * z + PAGE_GAP).sum::<f64>()
+            match st.tops.get(index.min(doc.pages.len())) {
+                Some(&top) => top,
+                None => return,
+            }
         };
         // Half a gap of backdrop stays visible above the page.
-        self.root.vadjustment().set_value(top + PAGE_GAP / 2.0);
+        self.root.vadjustment().set_value(top - PAGE_GAP / 2.0);
     }
 
     /// Scrolls so that the point `y` points down page `index` sits near the
@@ -4452,8 +4450,10 @@ impl Canvas {
             let Some(doc) = st.doc.as_ref() else {
                 return;
             };
-            let z = st.zoom;
-            PAGE_GAP + doc.pages.iter().take(index).map(|p| p.height * z + PAGE_GAP).sum::<f64>() + y * z
+            match st.tops.get(index.min(doc.pages.len())) {
+                Some(&top) => top + y * st.zoom,
+                None => return,
+            }
         };
         self.root.vadjustment().set_value(top - PAGE_GAP);
     }
@@ -4598,16 +4598,8 @@ impl Canvas {
         let st = self.state.borrow();
         let doc = st.doc.as_ref()?;
         let z = st.zoom;
-        let width = self.area.width() as f64;
-        let mut top = PAGE_GAP;
-        for (i, p) in doc.pages.iter().enumerate() {
-            if i == page {
-                let left = (width - p.width * z) / 2.0;
-                return Some(((wx - left) / z, (wy - top) / z));
-            }
-            top += p.height * z + PAGE_GAP;
-        }
-        None
+        let (left, top) = page_origin(&doc.pages, &st.tops, z, self.area.width() as f64, page)?;
+        Some(((wx - left) / z, (wy - top) / z))
     }
 
     /// Starts a pen/shape/erase gesture at the pressed point.
@@ -4950,7 +4942,18 @@ impl Canvas {
         let (w, h) = {
             let mut st = self.state.borrow_mut();
             st.layout_revision += 1;
-            content_size(&st)
+            let (tops, content) = match st.doc.as_ref() {
+                Some(doc) => {
+                    let tops = page_tops(&doc.pages, st.zoom);
+                    let widest = doc.pages.iter().map(|p| p.width * st.zoom).fold(0.0, f64::max);
+                    let height = tops.last().copied().unwrap_or(PAGE_GAP);
+                    (tops, (widest + 2.0 * PAGE_GAP, height))
+                }
+                None => (Vec::new(), (0.0, 0.0)),
+            };
+            st.tops = tops;
+            st.content = content;
+            content
         };
         self.area.set_content_width(w as i32);
         self.area.set_content_height(h as i32);
@@ -5185,60 +5188,51 @@ fn restyle_kind(kind: &AnnotationKind, color: Option<Color>, width: Option<f64>)
 
 /// Where page `index` starts (its top-left corner) in a drawing area
 /// `area_w` wide, at zoom `z`.
-fn page_origin(pages: &[Page], z: f64, area_w: f64, index: usize) -> Option<(f64, f64)> {
-    let mut top = PAGE_GAP;
-    for (i, page) in pages.iter().enumerate() {
-        if i == index {
-            return Some(((area_w - page.width * z) / 2.0, top));
-        }
-        top += page.height * z + PAGE_GAP;
-    }
-    None
+fn page_origin(pages: &[Page], tops: &[f64], z: f64, area_w: f64, index: usize) -> Option<(f64, f64)> {
+    Some(((area_w - pages.get(index)?.width * z) / 2.0, *tops.get(index)?))
 }
 
 /// The page nearest to `point` (drawing area coordinates, in an area
 /// `area_w` wide, at zoom `z`) and the point on it, in points -
 /// which may lie beside the page or in the gap after it.
-fn page_spot(pages: &[Page], z: f64, area_w: f64, (x, y): (f64, f64)) -> Option<(usize, f64, f64)> {
-    let mut top = PAGE_GAP;
-    for (i, page) in pages.iter().enumerate() {
-        let bottom = top + page.height * z;
-        if y < bottom + PAGE_GAP || i + 1 == pages.len() {
-            let left = (area_w - page.width * z) / 2.0;
-            return Some((i, (x - left) / z, (y - top) / z));
-        }
-        top = bottom + PAGE_GAP;
-    }
-    None
+fn page_spot(pages: &[Page], tops: &[f64], z: f64, area_w: f64, (x, y): (f64, f64)) -> Option<(usize, f64, f64)> {
+    let i = page_slot(tops, y)?;
+    let left = (area_w - pages.get(i)?.width * z) / 2.0;
+    Some((i, (x - left) / z, (y - tops[i]) / z))
 }
 
 fn content_size(st: &State) -> (f64, f64) {
-    let Some(doc) = st.doc.as_ref() else {
-        return (0.0, 0.0);
-    };
-    let z = st.zoom;
-    let mut total_h = PAGE_GAP;
-    let mut max_w = 0.0_f64;
-    for page in &doc.pages {
-        total_h += page.height * z + PAGE_GAP;
-        max_w = max_w.max(page.width * z);
+    st.content
+}
+
+/// Where each of `pages`' top edges is in the drawing area at zoom `z`
+/// (they are stacked `PAGE_GAP` apart), then where the content ends.
+fn page_tops(pages: &[Page], z: f64) -> Vec<f64> {
+    let mut tops = Vec::with_capacity(pages.len() + 1);
+    let mut top = PAGE_GAP;
+    for page in pages {
+        tops.push(top);
+        top += page.height * z + PAGE_GAP;
     }
-    (max_w + 2.0 * PAGE_GAP, total_h)
+    tops.push(top);
+    tops
+}
+
+/// The page whose slot - it and the gap after it - holds height `y`, by
+/// `tops` (see `page_tops`): the first above everything, the last below
+/// everything. `None` without pages.
+fn page_slot(tops: &[f64], y: f64) -> Option<usize> {
+    let pages = tops.len().checked_sub(1).filter(|&n| n > 0)?;
+    Some(tops[1..pages].partition_point(|&top| top <= y))
 }
 
 /// Maps a widget-space click to a page index and page-local point (in PDF points).
-fn hit_test(pages: &[Page], zoom: f64, width: f64, x: f64, y: f64) -> Option<(usize, f64, f64)> {
-    let mut top = PAGE_GAP;
-    for (i, page) in pages.iter().enumerate() {
-        let pw = page.width * zoom;
-        let ph = page.height * zoom;
-        let left = (width - pw) / 2.0;
-        if x >= left && x <= left + pw && y >= top && y <= top + ph {
-            return Some((i, (x - left) / zoom, (y - top) / zoom));
-        }
-        top += ph + PAGE_GAP;
-    }
-    None
+fn hit_test(pages: &[Page], tops: &[f64], zoom: f64, width: f64, x: f64, y: f64) -> Option<(usize, f64, f64)> {
+    let i = page_slot(tops, y)?;
+    let (page, top) = (pages.get(i)?, tops[i]);
+    let (pw, ph) = (page.width * zoom, page.height * zoom);
+    let left = (width - pw) / 2.0;
+    (x >= left && x <= left + pw && y >= top && y <= top + ph).then(|| (i, (x - left) / zoom, (y - top) / zoom))
 }
 
 /// Topmost annotation (any kind) whose bounding box contains the page-local
@@ -5483,6 +5477,7 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32, view: (f64
         live_zoom,
         refine_ready,
         rendering,
+        tops,
         ..
     } = &mut *st;
     let mut wanted = Vec::new();
@@ -5519,8 +5514,10 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32, view: (f64
     };
     let mut shown_pages: Option<(usize, usize)> = None;
 
-    let mut y = PAGE_GAP;
-    for (i, page) in doc.pages.iter().enumerate() {
+    // From the page whose slot reaches into view on.
+    let first = page_slot(tops, cy0).filter(|&i| i < doc.pages.len()).unwrap_or(0);
+    let mut y = tops.get(first).copied().unwrap_or(PAGE_GAP);
+    for (i, page) in doc.pages.iter().enumerate().skip(first) {
         let pw = page.width * z;
         let ph = page.height * z;
         let x = ((width as f64) - pw) / 2.0;
@@ -8146,6 +8143,18 @@ mod tests {
     }
 
     #[test]
+    fn a_height_falls_in_the_slot_of_the_page_above_it() {
+        let tops = [16.0, 116.0, 316.0, 416.0];
+        assert_eq!(page_slot(&tops, -5.0), Some(0));
+        assert_eq!(page_slot(&tops, 115.9), Some(0));
+        assert_eq!(page_slot(&tops, 116.0), Some(1));
+        assert_eq!(page_slot(&tops, 350.0), Some(2));
+        assert_eq!(page_slot(&tops, 1e9), Some(2));
+        assert_eq!(page_slot(&[16.0], 50.0), None);
+        assert_eq!(page_slot(&[], 50.0), None);
+    }
+
+    #[test]
     fn search_finds_every_occurrence() {
         let text = page_text(&[("abab ab", 10.0)]);
         assert_eq!(find_in_page_text(&text, "ab").len(), 3);
@@ -8392,17 +8401,20 @@ mod tests {
     fn a_spot_on_a_page_is_found_again_at_another_zoom() {
         let pages = vec![a4_page(), a4_page(), a4_page()];
         // A point a third down page 2, at 100% in an area 900 wide.
-        let (x0, y0) = page_origin(&pages, 1.0, 900.0, 1).unwrap();
+        let (tops1, tops2) = (page_tops(&pages, 1.0), page_tops(&pages, 2.0));
+        let (x0, y0) = page_origin(&pages, &tops1, 1.0, 900.0, 1).unwrap();
         assert_eq!(y0, PAGE_GAP + A4.1 + PAGE_GAP);
-        let spot = page_spot(&pages, 1.0, 900.0, (x0 + 100.0, y0 + 280.0)).unwrap();
+        let spot = page_spot(&pages, &tops1, 1.0, 900.0, (x0 + 100.0, y0 + 280.0)).unwrap();
         assert_eq!(spot, (1, 100.0, 280.0));
         // At 200% (gaps stay 16 px) the same spot lies there.
-        let (x2, y2) = page_origin(&pages, 2.0, 1300.0, 1).unwrap();
+        let (x2, y2) = page_origin(&pages, &tops2, 2.0, 1300.0, 1).unwrap();
         assert_eq!((x2, y2), ((1300.0 - 2.0 * A4.0) / 2.0, PAGE_GAP + 2.0 * A4.1 + PAGE_GAP));
         // In a gap, the page above it; past the end, the last page.
-        assert_eq!(page_spot(&pages, 1.0, 900.0, (450.0, y0 - 4.0)).unwrap().0, 0);
-        assert_eq!(page_spot(&pages, 1.0, 900.0, (450.0, 1e6)).unwrap().0, 2);
-        assert_eq!(page_spot(&[], 1.0, 900.0, (0.0, 0.0)), None);
+        assert_eq!(page_spot(&pages, &tops1, 1.0, 900.0, (450.0, y0 - 4.0)).unwrap().0, 0);
+        assert_eq!(page_spot(&pages, &tops1, 1.0, 900.0, (450.0, y0 + 1.0)).unwrap().0, 1);
+        assert_eq!(page_spot(&pages, &tops1, 1.0, 900.0, (450.0, -50.0)).unwrap().0, 0);
+        assert_eq!(page_spot(&pages, &tops1, 1.0, 900.0, (450.0, 1e6)).unwrap().0, 2);
+        assert_eq!(page_spot(&[], &page_tops(&[], 1.0), 1.0, 900.0, (0.0, 0.0)), None);
     }
 
     #[test]
@@ -8467,14 +8479,14 @@ mod tests {
         let width = A4.0 + 2.0 * PAGE_GAP;
         let left = PAGE_GAP;
 
-        let hit = hit_test(&pages, 1.0, width, left + 10.0, PAGE_GAP + 20.0);
+        let hit = hit_test(&pages, &page_tops(&pages, 1.0), 1.0, width, left + 10.0, PAGE_GAP + 20.0);
         assert_eq!(hit, Some((0, 10.0, 20.0)));
 
         let second_top = PAGE_GAP + A4.1 + PAGE_GAP;
-        let hit2 = hit_test(&pages, 1.0, width, left + 5.0, second_top + 1.0);
+        let hit2 = hit_test(&pages, &page_tops(&pages, 1.0), 1.0, width, left + 5.0, second_top + 1.0);
         assert_eq!(hit2, Some((1, 5.0, 1.0)));
 
-        assert_eq!(hit_test(&pages, 1.0, width, 2.0, 2.0), None);
+        assert_eq!(hit_test(&pages, &page_tops(&pages, 1.0), 1.0, width, 2.0, 2.0), None);
     }
 
     #[test]
