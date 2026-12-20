@@ -3612,7 +3612,9 @@ impl Canvas {
         let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
 
         match keyval {
-            gdk::Key::Escape => self.cancel_editing(),
+            // Escape is done typing, as a click elsewhere is: the box stays
+            // (rendered, for Markdown and LaTeX); undo takes it back.
+            gdk::Key::Escape => self.commit_editing(),
             gdk::Key::Return | gdk::Key::KP_Enter => {
                 // Text commits on Ctrl+Enter; Markdown/Latex commit (and
                 // render) on Shift+Enter, since Shift'd text is otherwise
