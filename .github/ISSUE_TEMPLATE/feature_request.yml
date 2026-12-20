@@ -1,0 +1,16 @@
+name: Feature idea
+description: Something inkpdf could do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you're trying to do
+      description: The task or situation, and what makes it hard with inkpdf today.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How it could work
+      description: Your idea, if you have one. Examples from other apps are welcome.
