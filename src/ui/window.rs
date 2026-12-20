@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -13,7 +14,7 @@ use crate::engine::autosave::{self, AutosaveMeta};
 use crate::engine::document::{A4, Color, Document, FILE_EXTENSION, PagePattern};
 use crate::engine::pdf::PdfDocument;
 use crate::engine::storage;
-use crate::ui::canvas::{Canvas, Relative, SnapGrid};
+use crate::ui::canvas::{Caches, Canvas, Relative, SnapGrid};
 use crate::ui::settings::{self, AppSettings};
 use crate::ui::shortcuts::{self, Command, Keymap};
 use crate::ui::tab_strip::TabStripLayout;
@@ -49,7 +50,16 @@ struct Tab {
     autosave_id: Uuid,
     /// Snapshot as of the last autosave, so unchanged tabs skip the disk write.
     autosaved_snapshot: Option<Document>,
+    /// What the canvas kept for the document while it was shown, for when
+    /// it is shown again.
+    caches: Option<Caches>,
+    /// Since when the tab is not shown (`None` while it is).
+    hidden_at: Option<Instant>,
 }
+
+/// How long a tab may stay in the background before its PDF workers are
+/// stopped and its caches let go - started again when it is shown.
+const TAB_IDLE: Duration = Duration::from_secs(120);
 
 impl Tab {
     /// A new document of one blank A4 page with the given ruling.
@@ -65,7 +75,22 @@ impl Tab {
             label: UNTITLED.to_string(),
             autosave_id: Uuid::new_v4(),
             autosaved_snapshot: None,
+            caches: None,
+            hidden_at: None,
         }
+    }
+
+    /// What the canvas needs to show the tab: its document - with its PDF
+    /// workers, started again if they were stopped - zoom and caches.
+    fn take_for_canvas(&mut self) -> (OpenDocument, f64, Option<Caches>) {
+        self.hidden_at = None;
+        let pdf = self.pdf.take().or_else(|| {
+            PdfDocument::from_sources(self.model.sources().map(|source| source.bytes.clone())).unwrap_or_else(|e| {
+                eprintln!("inkpdf: the PDF could not be opened again: {e:#}");
+                None
+            })
+        });
+        (OpenDocument { model: self.model.clone(), pdf }, self.zoom, self.caches.take())
     }
 }
 
@@ -567,25 +592,42 @@ impl WindowUi {
             return;
         }
 
-        if let Some(open) = self.canvas.take_open_document() {
+        if let Some((open, caches)) = self.canvas.take_open_document() {
             let zoom = self.canvas.zoom();
             let mut tabs = self.tabs.borrow_mut();
-            tabs[old_idx].model = open.model;
-            tabs[old_idx].pdf = open.pdf;
-            tabs[old_idx].zoom = zoom;
+            let tab = &mut tabs[old_idx];
+            tab.model = open.model;
+            tab.pdf = open.pdf;
+            tab.zoom = zoom;
+            tab.caches = Some(caches);
+            tab.hidden_at = Some(Instant::now());
+            self.idle_tab_later(tab.autosave_id);
         }
 
-        let (model, pdf, zoom) = {
-            let mut tabs = self.tabs.borrow_mut();
-            let tab = &mut tabs[new_idx];
-            (tab.model.clone(), tab.pdf.take(), tab.zoom)
-        };
+        let (open, zoom, caches) = self.tabs.borrow_mut()[new_idx].take_for_canvas();
         self.active_tab.set(new_idx);
-        self.canvas
-            .set_open_document_with_zoom(OpenDocument { model, pdf }, zoom);
+        self.canvas.set_open_document_with_caches(open, zoom, caches);
         // The tab keeps its label: an opened PDF has no save path, but is
         // still named after its file.
         self.sync_title();
+    }
+
+    /// Stops the PDF workers of the tab `id` names and lets go of its caches
+    /// once it has stayed in the background for `TAB_IDLE`.
+    fn idle_tab_later(&self, id: Uuid) {
+        let ui = self.clone();
+        glib::timeout_add_local_once(TAB_IDLE + Duration::from_secs(1), move || {
+            let active = ui.active_tab.get();
+            let mut tabs = ui.tabs.borrow_mut();
+            if let Some((_, tab)) = tabs.iter_mut().enumerate().find(|(i, t)| *i != active && t.autosave_id == id)
+                && tab.hidden_at.is_some_and(|since| since.elapsed() >= TAB_IDLE)
+            {
+                tab.pdf = None;
+                tab.caches = None;
+                drop(tabs);
+                crate::ui::canvas::release_freed_memory();
+            }
+        });
     }
 
     /// Closes a tab, asking for confirmation first if it has unsaved changes.
@@ -642,13 +684,8 @@ impl WindowUi {
         if active == idx {
             let new_active = idx.min(count - 1);
             self.active_tab.set(new_active);
-            let (model, pdf, zoom) = {
-                let mut tabs = self.tabs.borrow_mut();
-                let tab = &mut tabs[new_active];
-                (tab.model.clone(), tab.pdf.take(), tab.zoom)
-            };
-            self.canvas
-                .set_open_document_with_zoom(OpenDocument { model, pdf }, zoom);
+            let (open, zoom, caches) = self.tabs.borrow_mut()[new_active].take_for_canvas();
+            self.canvas.set_open_document_with_caches(open, zoom, caches);
             self.sync_title();
         } else {
             if active > idx {
@@ -1025,12 +1062,8 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
     };
 
     // Start on the first (blank) tab.
-    let (model, pdf, zoom) = {
-        let mut tabs = ui.tabs.borrow_mut();
-        let tab = &mut tabs[0];
-        (tab.model.clone(), tab.pdf.take(), tab.zoom)
-    };
-    canvas.set_open_document_with_zoom(OpenDocument { model, pdf }, zoom);
+    let (open, zoom, caches) = ui.tabs.borrow_mut()[0].take_for_canvas();
+    canvas.set_open_document_with_caches(open, zoom, caches);
     ui.show_title(None);
 
     // Sidebar: Files (the embedded browser - picking a file opens it straight

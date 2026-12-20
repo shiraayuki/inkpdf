@@ -891,7 +891,7 @@ impl PageCache {
 
 /// Hands memory freed by big buffers (page renders) back to the system;
 /// glibc otherwise keeps much of it for reuse.
-fn release_freed_memory() {
+pub(crate) fn release_freed_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trim only walks the allocator's own free lists.
     unsafe {
@@ -1493,6 +1493,13 @@ impl Canvas {
     /// Like `set_open_document`, but restores a specific zoom instead of resetting
     /// to 1.0 (used when switching back to a tab that had its own zoom level).
     pub fn set_open_document_with_zoom(&self, open: OpenDocument, zoom: f64) {
+        self.set_open_document_with_caches(open, zoom, None);
+    }
+
+    /// Like `set_open_document_with_zoom`, with what the canvas kept for
+    /// the document when it was last shown (see `take_open_document`), so
+    /// its pages, texts and contents are there at once.
+    pub fn set_open_document_with_caches(&self, open: OpenDocument, zoom: f64, caches: Option<Caches>) {
         {
             let mut st = self.state.borrow_mut();
             st.editing = None;
@@ -1518,6 +1525,13 @@ impl Canvas {
             st.cache.clear();
             for (_, (_, ticket)) in st.rendering.drain() {
                 ticket.cancel();
+            }
+            // Renders kept at another zoom would be the wrong size.
+            if let Some(caches) = caches.filter(|c| c.zoom == zoom) {
+                st.cache = caches.cache;
+                st.page_texts = caches.page_texts;
+                st.search_texts = caches.search_texts;
+                st.outlines = caches.outlines;
             }
             st.doc_epoch += 1;
         }
@@ -1588,12 +1602,22 @@ impl Canvas {
     /// Takes the document + pdf handle out of the canvas (e.g. when switching away
     /// from a tab), leaving the canvas without an open document. Unlike
     /// `document()`, this does not clone: the pdf handle isn't `Clone`.
-    pub fn take_open_document(&self) -> Option<OpenDocument> {
+    pub fn take_open_document(&self) -> Option<(OpenDocument, Caches)> {
         self.commit_editing();
         let mut st = self.state.borrow_mut();
         let model = st.doc.take()?;
         let pdf = st.pdf.take();
-        Some(OpenDocument { model, pdf })
+        for (_, (_, ticket)) in st.rendering.drain() {
+            ticket.cancel();
+        }
+        let caches = Caches {
+            zoom: st.zoom,
+            cache: std::mem::take(&mut st.cache),
+            page_texts: std::mem::take(&mut st.page_texts),
+            search_texts: std::mem::take(&mut st.search_texts),
+            outlines: std::mem::take(&mut st.outlines),
+        };
+        Some((OpenDocument { model, pdf }, caches))
     }
 
     /// Pushes the current page state onto the undo stack before a mutation.
@@ -5340,6 +5364,17 @@ fn cursor_at(size: f64, glyphs: &[Glyph], dx: f64, dy: f64) -> usize {
 /// drawing area coordinates); returns whether some are shown from an
 /// earlier zoom and still need rendering sharp. Renders of pages well out
 /// of view are let go.
+/// What the canvas keeps for a document besides the document itself - its
+/// pages' renders, PDF texts and contents - handed out with it when another
+/// one is shown (see `Canvas::take_open_document`), to show it again at once.
+pub struct Caches {
+    zoom: f64,
+    cache: PageCache,
+    page_texts: TextCache,
+    search_texts: HashMap<(usize, usize), Rc<SearchText>>,
+    outlines: HashMap<usize, Rc<Vec<OutlineEntry>>>,
+}
+
 /// What a frame left to do: show pages sharper next frame (`unsharp`),
 /// and have the PDF worker render backgrounds that weren't there yet.
 struct Frame {
