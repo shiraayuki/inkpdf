@@ -19,3 +19,12 @@ serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0.150"
 thiserror = "2.0.18"
 uuid = { version = "1.23.4", features = ["v4", "serde"] }
+
+# The hot paths are in cairo and poppler, so this is mostly about size:
+# one optimized unit, no unwinding tables (a panic in a GTK callback
+# aborts anyway, and the PDF workers are separate processes), no symbols.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
