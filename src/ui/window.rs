@@ -106,6 +106,8 @@ pub struct WindowUi {
     search_bar: SearchBar,
     /// The keyboard shortcuts in force.
     keymap: Rc<RefCell<Keymap>>,
+    /// Shows the shortcuts in force in the tool rail's tooltips.
+    show_tool_keys: Rc<dyn Fn(&Keymap)>,
 }
 
 impl WindowUi {
@@ -140,6 +142,7 @@ impl WindowUi {
                 app.set_accels_for_action(&format!("win.{}", shortcuts::info(command).id), &accels);
             }
         }
+        (self.show_tool_keys)(&keymap);
         self.canvas.set_keymap(keymap);
     }
 
@@ -1018,6 +1021,7 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
         settings_opener: Rc::new(RefCell::new(None)),
         search_bar,
         keymap: Rc::new(RefCell::new(Keymap::with_changes(saved.shortcuts.clone()))),
+        show_tool_keys: tool_ui.show_keys.clone(),
     };
 
     // Start on the first (blank) tab.
@@ -1205,12 +1209,15 @@ fn build_main_menu() -> gtk::MenuButton {
     popover.add_css_class("rl-menu");
 
     // The actions themselves are registered on the window (`register_actions`),
-    // which is also where their keyboard shortcuts come from.
-    let item = |label: &str, shortcut: &str, action: &str| {
+    // which is also where their keyboard shortcuts come from; each item
+    // shows the shortcut its action has when the menu opens.
+    let hints: Rc<RefCell<Vec<(gtk::Label, String)>>> = Rc::new(RefCell::new(Vec::new()));
+    let item = |label: &str, action: &str| {
         let name = gtk::Label::new(Some(label));
         name.set_xalign(0.0);
         name.set_hexpand(true);
-        let keys = mono(shortcut);
+        let keys = mono("");
+        hints.borrow_mut().push((keys.clone(), action.to_string()));
         keys.add_css_class("rl-hint");
         let face = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         face.append(&name);
@@ -1231,14 +1238,24 @@ fn build_main_menu() -> gtk::MenuButton {
         line
     };
 
-    list.append(&item("Open…", "Ctrl+O", "win.open"));
-    list.append(&item("Save", "Ctrl+S", "win.save"));
-    list.append(&item("Save as…", "Ctrl+Shift+S", "win.save-as"));
-    list.append(&item("Export as PDF…", "", "win.export-pdf"));
+    list.append(&item("Open…", "win.open"));
+    list.append(&item("Save", "win.save"));
+    list.append(&item("Save as…", "win.save-as"));
+    list.append(&item("Export as PDF…", "win.export-pdf"));
     list.append(&line());
-    list.append(&item("Insert PDF into this document…", "", "win.insert-pdf"));
+    list.append(&item("Insert PDF into this document…", "win.insert-pdf"));
     list.append(&line());
-    list.append(&item("Settings", "Ctrl+,", "win.settings"));
+    list.append(&item("Settings", "win.settings"));
+    popover.connect_show(move |popover| {
+        let app = popover.root().and_downcast::<gtk::Window>().and_then(|w| w.application());
+        let Some(app) = app else {
+            return;
+        };
+        for (keys, action) in hints.borrow().iter() {
+            let accels: Vec<String> = app.accels_for_action(action).iter().take(1).map(|a| a.to_string()).collect();
+            keys.set_text(&if accels.is_empty() { String::new() } else { shortcuts::label(&accels) });
+        }
+    });
 
     let button = gtk::MenuButton::builder()
         .icon_name("inkpdf-more-symbolic")

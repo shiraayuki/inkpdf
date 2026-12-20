@@ -13,6 +13,7 @@ use gtk::{cairo, gdk, gio};
 
 use crate::engine::document::{Color, ShapeKind};
 use crate::ui::canvas::{Canvas, LassoShape, Tool};
+use crate::ui::shortcuts::{self, Command, Keymap};
 use crate::ui::style;
 use crate::ui::widgets::{
     caption, check, color_of, hint, icon_button, mono, outline_button, rgba_of, same_rgb, segmented, separator,
@@ -103,6 +104,17 @@ pub struct ToolUi {
     /// and tells which one is picked.
     pub pick: Rc<dyn Fn(usize)>,
     pub picked: Rc<dyn Fn() -> usize>,
+    /// Puts the keys of `keymap` into the rail's tooltips.
+    pub show_keys: Rc<dyn Fn(&Keymap)>,
+}
+
+/// "Name (Key)", or just the name for a command without a shortcut.
+fn with_keys(name: &str, keymap: &Keymap, command: Command) -> String {
+    let accels = keymap.accels(command);
+    match accels.first() {
+        Some(first) => format!("{name} ({})", shortcuts::label(std::slice::from_ref(first))),
+        None => name.to_string(),
+    }
 }
 
 /// Builds the rail and the options card and adds both to `overlay`, which must
@@ -283,6 +295,7 @@ pub fn build(canvas: &Canvas, overlay: &gtk::Overlay) -> ToolUi {
     let refresh: Rc<dyn Fn()> = {
         let canvas = canvas.clone();
         let refreshers = refreshers.clone();
+        let (undo, redo) = (undo.clone(), redo.clone());
         Rc::new(move || {
             undo.set_sensitive(canvas.can_undo());
             redo.set_sensitive(canvas.can_redo());
@@ -306,7 +319,17 @@ pub fn build(canvas: &Canvas, overlay: &gtk::Overlay) -> ToolUi {
         })
     };
     let picked: Rc<dyn Fn() -> usize> = Rc::new(move || active.get());
-    ToolUi { refresh, pick, picked }
+    let show_keys: Rc<dyn Fn(&Keymap)> = {
+        let (buttons, undo, redo) = (buttons.clone(), undo.clone(), redo.clone());
+        Rc::new(move |keymap: &Keymap| {
+            for ((button, (_, _, name, _)), command) in buttons.iter().zip(SLOTS).zip(shortcuts::TOOLS) {
+                button.set_tooltip_text(Some(&with_keys(name, keymap, command)));
+            }
+            undo.set_tooltip_text(Some(&with_keys("Undo", keymap, Command::Undo)));
+            redo.set_tooltip_text(Some(&with_keys("Redo", keymap, Command::Redo)));
+        })
+    };
+    ToolUi { refresh, pick, picked, show_keys }
 }
 
 /// One tool button of the rail; tools with a color of their own also get a
