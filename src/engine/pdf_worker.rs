@@ -93,7 +93,9 @@ pub fn run_render_worker() -> ! {
     sandbox::apply(&[]);
 
     let mut stdin = stdin().lock();
-    let mut stdout = stdout().lock();
+    // Rust's stdout writes out at every newline - in a page's pixels, every
+    // 0x0A byte. Buffered, a reply goes out in a few big writes.
+    let mut stdout = std::io::BufWriter::with_capacity(1 << 16, stdout().lock());
     let mut doc: Option<poppler::Document> = None;
 
     loop {
@@ -130,12 +132,27 @@ pub fn run_render_worker() -> ! {
                 let _ = write_message(&mut stdout, &resp, &[]);
             }
             RenderRequest::RenderPage { page_index, width, height, zoom } => {
-                let resp = render_one_page(doc.as_ref(), page_index, width, height, zoom);
-                let (header, blob) = match resp {
-                    Ok((w, h, stride, data)) => (RenderResponse::Rendered { width: w, height: h, stride }, data),
-                    Err(e) => (RenderResponse::Error(format!("{e:#}")), Vec::new()),
-                };
-                let _ = write_message(&mut stdout, &header, &blob);
+                match render_one_page(doc.as_ref(), page_index, width, height, zoom) {
+                    Ok(mut surface) => {
+                        let header = RenderResponse::Rendered {
+                            width: surface.width(),
+                            height: surface.height(),
+                            stride: surface.stride(),
+                        };
+                        // Sent straight from the surface, not copied first.
+                        match surface.data() {
+                            Ok(data) => {
+                                let _ = write_message(&mut stdout, &header, &data);
+                            }
+                            Err(e) => {
+                                let _ = write_message(&mut stdout, &RenderResponse::Error(format!("{e}")), &[]);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = write_message(&mut stdout, &RenderResponse::Error(format!("{e:#}")), &[]);
+                    }
+                }
             }
         }
     }
@@ -270,10 +287,10 @@ fn render_one_page(
     width: i32,
     height: i32,
     zoom: f64,
-) -> Result<(i32, i32, i32, Vec<u8>)> {
+) -> Result<cairo::ImageSurface> {
     let doc = doc.ok_or_else(|| anyhow::anyhow!("no PDF loaded"))?;
     let page = doc.page(page_index as i32).ok_or_else(|| anyhow::anyhow!("page index out of range"))?;
-    let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)?;
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)?;
     {
         let c = cairo::Context::new(&surface)?;
         c.set_source_rgb(1.0, 1.0, 1.0);
@@ -282,9 +299,7 @@ fn render_one_page(
         page.render(&c);
     }
     surface.flush();
-    let stride = surface.stride();
-    let data = surface.data()?.to_vec();
-    Ok((width, height, stride, data))
+    Ok(surface)
 }
 
 /// Entry point when re-invoked with [`EXPORT_WORKER_ARG`]. Sandboxed with

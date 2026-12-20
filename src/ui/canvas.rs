@@ -5479,6 +5479,25 @@ fn page_surface(
         return None;
     }
 
+    // A plain PDF page (unturned, no room added): the worker's raster - on
+    // white already - is the page; the annotations go straight onto it.
+    if let PageKind::Pdf { page_index, source, turns: 0 } = &page.kind
+        && page.margins.is_zero()
+        && let Some(pdf) = pdf
+        && let Ok(surface) = pdf.render_page_argb(*source, *page_index, pw, ph, zoom)
+        && (surface.width(), surface.height()) == (pw, ph)
+    {
+        {
+            let c = cairo::Context::new(&surface).ok()?;
+            c.scale(zoom, zoom);
+            for annotation in &page.annotations {
+                draw_annotation(&c, &annotation.kind);
+            }
+        }
+        cache.insert(index, surface.clone());
+        return Some(surface);
+    }
+
     let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph).ok()?;
     {
         let c = cairo::Context::new(&surface).ok()?;
