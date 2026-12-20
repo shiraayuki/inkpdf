@@ -4,7 +4,7 @@ pub mod ui;
 use adw::prelude::*;
 use gtk::gio;
 
-const APP_ID: &str = "de.nikolas.inkpdf";
+const APP_ID: &str = "io.github.shiraayuki.inkpdf";
 
 pub fn run() -> gtk::glib::ExitCode {
     // Sandboxed subprocess entry points (see engine::pdf_worker) - re-
@@ -26,6 +26,9 @@ pub fn run() -> gtk::glib::ExitCode {
     #[cfg(windows)]
     draw_with_the_gpu();
     adw::init().expect("failed to initialize libadwaita");
+    // The app icon, installed under the app ID (on Windows from the icons
+    // bundled next to the program), for window lists and the About dialog.
+    gtk::Window::set_default_icon_name(APP_ID);
 
     let app = adw::Application::builder()
         .application_id(APP_ID)

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>de.nikolas.inkpdf</id>
+  <id>io.github.shiraayuki.inkpdf</id>
   <name>inkpdf</name>
   <summary>PDF viewer and annotator</summary>
   <metadata_license>CC0-1.0</metadata_license>
@@ -13,7 +13,7 @@
       the rendered PDF and export back into a real, flattened PDF file.
     </p>
   </description>
-  <launchable type="desktop-id">de.nikolas.inkpdf.desktop</launchable>
+  <launchable type="desktop-id">io.github.shiraayuki.inkpdf.desktop</launchable>
   <content_rating type="oars-1.1"/>
   <releases>
     <release version="0.1.0" date="2026-07-13"/>

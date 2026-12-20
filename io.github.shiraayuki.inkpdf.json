@@ -1,5 +1,5 @@
 {
-    "app-id": "de.nikolas.inkpdf",
+    "app-id": "io.github.shiraayuki.inkpdf",
     "runtime": "org.gnome.Platform",
     "runtime-version": "49",
     "sdk": "org.gnome.Sdk",
@@ -58,9 +58,9 @@
             "build-commands": [
                 "cargo --offline build --release",
                 "install -Dm755 target/release/inkpdf /app/bin/inkpdf",
-                "install -Dm644 data/de.nikolas.inkpdf.desktop /app/share/applications/de.nikolas.inkpdf.desktop",
-                "install -Dm644 data/de.nikolas.inkpdf.metainfo.xml /app/share/metainfo/de.nikolas.inkpdf.metainfo.xml",
-                "install -Dm644 data/icons/hicolor/scalable/apps/de.nikolas.inkpdf.svg /app/share/icons/hicolor/scalable/apps/de.nikolas.inkpdf.svg",
+                "install -Dm644 data/io.github.shiraayuki.inkpdf.desktop /app/share/applications/io.github.shiraayuki.inkpdf.desktop",
+                "install -Dm644 data/io.github.shiraayuki.inkpdf.metainfo.xml /app/share/metainfo/io.github.shiraayuki.inkpdf.metainfo.xml",
+                "install -Dm644 data/icons/hicolor/scalable/apps/io.github.shiraayuki.inkpdf.svg /app/share/icons/hicolor/scalable/apps/io.github.shiraayuki.inkpdf.svg",
                 "mkdir -p /app/share/inkpdf/icons/hicolor/scalable/actions",
                 "cp data/icons/hicolor/scalable/actions/*.svg /app/share/inkpdf/icons/hicolor/scalable/actions/"
             ],

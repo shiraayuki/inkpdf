@@ -51,8 +51,8 @@ Then, from a checkout of this repo:
 ```sh
 flatpak install --user flathub org.gnome.Platform//49 org.gnome.Sdk//49 \
     org.freedesktop.Sdk.Extension.rust-stable//25.08
-flatpak-builder --user --install --force-clean build-dir de.nikolas.inkpdf.json
-flatpak run de.nikolas.inkpdf
+flatpak-builder --user --install --force-clean build-dir io.github.shiraayuki.inkpdf.json
+flatpak run io.github.shiraayuki.inkpdf
 ```
 
 This builds poppler from source and inkpdf offline against the vendored crates in
