@@ -661,6 +661,31 @@ struct PageCache {
     fresh: HashMap<usize, cairo::ImageSurface>,
     /// Renders from an earlier zoom, with that zoom.
     stale: HashMap<usize, (cairo::ImageSurface, f64)>,
+    /// The pages' backgrounds (PDF page or paper, without annotations),
+    /// with what they were rendered for: when only annotations change,
+    /// a page is put together again from its background, without a trip
+    /// to the PDF worker. Checked against the page rather than dropped
+    /// with it, so they outlive every edit that leaves them as they are.
+    backgrounds: HashMap<usize, (BackgroundKey, cairo::ImageSurface)>,
+}
+
+/// What a page's background depends on.
+#[derive(Clone, PartialEq, Debug)]
+struct BackgroundKey {
+    kind: PageKind,
+    margins: [u64; 4],
+    pixels: (i32, i32),
+}
+
+impl BackgroundKey {
+    fn of(page: &Page, pw: i32, ph: i32) -> Self {
+        let m = page.margins;
+        BackgroundKey {
+            kind: page.kind.clone(),
+            margins: [m.left.to_bits(), m.top.to_bits(), m.right.to_bits(), m.bottom.to_bits()],
+            pixels: (pw, ph),
+        }
+    }
 }
 
 impl PageCache {
@@ -683,8 +708,38 @@ impl PageCache {
         self.stale.clear();
     }
 
-    /// The zoom changed from `old`: every render becomes a stale one.
+    /// Page `index`'s background, if it was rendered for `key`.
+    fn background(&self, index: usize, key: &BackgroundKey) -> Option<cairo::ImageSurface> {
+        self.backgrounds.get(&index).filter(|(k, _)| k == key).map(|(_, s)| s.clone())
+    }
+
+    fn set_background(&mut self, index: usize, key: BackgroundKey, surface: cairo::ImageSurface) {
+        self.backgrounds.insert(index, (key, surface));
+    }
+
+    /// Draws `annotation` onto page `index`'s render, if it has one of
+    /// `pixels` size of its own (not shared with its background); returns
+    /// whether it did. Then the page needn't be put together again.
+    fn draw_onto(&mut self, index: usize, pixels: (i32, i32), zoom: f64, annotation: &AnnotationKind) -> bool {
+        let Some(surface) = self.fresh.get(&index) else {
+            return false;
+        };
+        let shared = self.backgrounds.get(&index).is_some_and(|(_, b)| b.to_raw_none() == surface.to_raw_none());
+        if shared || (surface.width(), surface.height()) != pixels {
+            return false;
+        }
+        let Ok(c) = cairo::Context::new(surface) else {
+            return false;
+        };
+        c.scale(zoom, zoom);
+        draw_annotation(&c, annotation);
+        true
+    }
+
+    /// The zoom changed from `old`: every render becomes a stale one (and
+    /// the backgrounds, now the wrong size, are let go).
     fn zoomed(&mut self, old: f64) {
+        self.backgrounds.clear();
         for (index, surface) in self.fresh.drain() {
             self.stale.insert(index, (surface, old));
         }
@@ -700,6 +755,7 @@ impl PageCache {
         let before = self.fresh.len() + self.stale.len();
         self.fresh.retain(|index, _| near(index));
         self.stale.retain(|index, _| near(index));
+        self.backgrounds.retain(|index, _| near(index));
         if self.fresh.len() + self.stale.len() < before {
             release_freed_memory();
         }
@@ -4484,10 +4540,18 @@ impl Canvas {
 
     fn push_annotation(&self, page: usize, kind: AnnotationKind) {
         let mut st = self.state.borrow_mut();
-        if let Some(p) = st.doc.as_mut().and_then(|d| d.pages.get_mut(page)) {
-            p.annotations.push(Annotation { id: Uuid::new_v4(), kind });
+        let zoom = st.zoom;
+        let State { doc, cache, .. } = &mut *st;
+        let Some(p) = doc.as_mut().and_then(|d| d.pages.get_mut(page)) else {
+            return;
+        };
+        // Drawn onto the page's render as it is, if it has one of the
+        // right size; else the page is put together again.
+        let pixels = ((p.width * zoom).ceil() as i32, (p.height * zoom).ceil() as i32);
+        if !cache.draw_onto(page, pixels, zoom, &kind) {
+            cache.remove(&page);
         }
-        st.cache.remove(&page);
+        p.annotations.push(Annotation { id: Uuid::new_v4(), kind });
     }
 
     /// Inserts encoded image bytes (PNG/JPEG/... kept verbatim) as a new
@@ -5451,6 +5515,9 @@ pub(crate) fn draw_page_pattern(c: &cairo::Context, pattern: PagePattern, spacin
     }
 }
 
+/// The page `index` (`page`, `pw` x `ph` pixels at `zoom`) as shown: from
+/// `cache`, or else its background (cached on its own, as only it costs a
+/// trip to the PDF worker) with the annotations drawn over it.
 fn page_surface(
     pdf: Option<&PdfDocument>,
     cache: &mut PageCache,
@@ -5466,23 +5533,47 @@ fn page_surface(
     if pw <= 0 || ph <= 0 {
         return None;
     }
+    let key = BackgroundKey::of(page, pw, ph);
+    let background = match cache.background(index, &key) {
+        Some(background) => background,
+        None => {
+            let background = render_background(pdf, page, zoom, pw, ph)?;
+            cache.set_background(index, key, background.clone());
+            background
+        }
+    };
+    // Nothing on the page: the background is the page.
+    if page.annotations.is_empty() {
+        cache.insert(index, background.clone());
+        return Some(background);
+    }
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph).ok()?;
+    {
+        let c = cairo::Context::new(&surface).ok()?;
+        c.set_operator(cairo::Operator::Source);
+        c.set_source_surface(&background, 0.0, 0.0).ok()?;
+        c.paint().ok()?;
+        c.set_operator(cairo::Operator::Over);
+        c.scale(zoom, zoom);
+        for annotation in &page.annotations {
+            draw_annotation(&c, &annotation.kind);
+        }
+    }
+    cache.insert(index, surface.clone());
+    Some(surface)
+}
 
+/// The page without its annotations - its PDF page (from the worker) or
+/// paper - `pw` x `ph` pixels at `zoom`.
+fn render_background(pdf: Option<&PdfDocument>, page: &Page, zoom: f64, pw: i32, ph: i32) -> Option<cairo::ImageSurface> {
     // A plain PDF page (unturned, no room added): the worker's raster - on
-    // white already - is the page; the annotations go straight onto it.
+    // white already - is the whole background.
     if let PageKind::Pdf { page_index, source, turns: 0 } = &page.kind
         && page.margins.is_zero()
         && let Some(pdf) = pdf
         && let Ok(surface) = pdf.render_page_argb(*source, *page_index, pw, ph, zoom)
         && (surface.width(), surface.height()) == (pw, ph)
     {
-        {
-            let c = cairo::Context::new(&surface).ok()?;
-            c.scale(zoom, zoom);
-            for annotation in &page.annotations {
-                draw_annotation(&c, &annotation.kind);
-            }
-        }
-        cache.insert(index, surface.clone());
         return Some(surface);
     }
 
@@ -5545,12 +5636,7 @@ fn page_surface(
                 draw_page_pattern(&c, *pattern, *pattern_spacing, page.width, page.height);
             }
         }
-        for annotation in &page.annotations {
-            draw_annotation(&c, &annotation.kind);
-        }
     }
-
-    cache.insert(index, surface.clone());
     Some(surface)
 }
 
@@ -7778,6 +7864,39 @@ mod tests {
         assert_eq!((data[0], data[2]), (255, 0), "blue (BGRA)");
         // ...and once trimmed, it is let go.
         assert!(!cache.pictures.contains_key(&red_key));
+    }
+
+    #[test]
+    fn a_page_is_put_together_again_from_its_kept_background() {
+        let mut page = a4_page();
+        let (pw, ph) = (A4.0.ceil() as i32, A4.1.ceil() as i32);
+        let mut cache = PageCache::default();
+        // An empty page is its background.
+        let bare = page_surface(None, &mut cache, 0, &page, 1.0, pw, ph).unwrap();
+        let background = cache.background(0, &BackgroundKey::of(&page, pw, ph)).unwrap();
+        assert_eq!(bare.to_raw_none(), background.to_raw_none());
+        // Drawing onto it would spoil the background: refused.
+        let line = AnnotationKind::Stroke(StrokeAnnotation {
+            points: Arc::from([(10.0, 10.0), (200.0, 10.0)]),
+            color: Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+            width: 4.0,
+            pressures: Arc::default(),
+        });
+        assert!(!cache.draw_onto(0, (pw, ph), 1.0, &line));
+        // The page changes: put together from the same background.
+        page.annotations.push(Annotation { id: Uuid::new_v4(), kind: line.clone() });
+        cache.remove(&0);
+        let drawn = page_surface(None, &mut cache, 0, &page, 1.0, pw, ph).unwrap();
+        assert_ne!(drawn.to_raw_none(), background.to_raw_none());
+        let kept = cache.background(0, &BackgroundKey::of(&page, pw, ph)).unwrap();
+        assert_eq!(kept.to_raw_none(), background.to_raw_none());
+        // Now a render of its own: a new stroke goes straight onto it.
+        assert!(cache.draw_onto(0, (pw, ph), 1.0, &line));
+        assert!(!cache.draw_onto(0, (pw + 1, ph), 1.0, &line), "not onto one of another size");
+        // A background for other paper doesn't count.
+        let mut ruled = page.clone();
+        ruled.kind = PageKind::Blank { color: Color::WHITE, pattern: PagePattern::Grid, pattern_spacing: 20.0 };
+        assert!(cache.background(0, &BackgroundKey::of(&ruled, pw, ph)).is_none());
     }
 
     #[test]
