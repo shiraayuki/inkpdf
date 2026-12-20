@@ -1,7 +1,7 @@
 {
     "app-id": "io.github.shiraayuki.inkpdf",
     "runtime": "org.gnome.Platform",
-    "runtime-version": "49",
+    "runtime-version": "51",
     "sdk": "org.gnome.Sdk",
     "sdk-extensions": [
         "org.freedesktop.Sdk.Extension.rust-stable"
@@ -39,6 +39,9 @@
                 "-DBUILD_CPP_TESTS=OFF",
                 "-DBUILD_MANUAL_TESTS=OFF"
             ],
+            "post-install": [
+                "install -Dm644 COPYING /app/share/licenses/io.github.shiraayuki.inkpdf/poppler-COPYING"
+            ],
             "sources": [
                 {
                     "type": "archive",
@@ -61,6 +64,8 @@
                 "install -Dm644 data/io.github.shiraayuki.inkpdf.desktop /app/share/applications/io.github.shiraayuki.inkpdf.desktop",
                 "install -Dm644 data/io.github.shiraayuki.inkpdf.metainfo.xml /app/share/metainfo/io.github.shiraayuki.inkpdf.metainfo.xml",
                 "install -Dm644 data/icons/hicolor/scalable/apps/io.github.shiraayuki.inkpdf.svg /app/share/icons/hicolor/scalable/apps/io.github.shiraayuki.inkpdf.svg",
+                "install -Dm644 data/io.github.shiraayuki.inkpdf.mime.xml /app/share/mime/packages/io.github.shiraayuki.inkpdf.xml",
+                "install -Dm644 LICENSE /app/share/licenses/io.github.shiraayuki.inkpdf/LICENSE",
                 "mkdir -p /app/share/inkpdf/icons/hicolor/scalable/actions",
                 "cp data/icons/hicolor/scalable/actions/*.svg /app/share/inkpdf/icons/hicolor/scalable/actions/"
             ],

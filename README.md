@@ -49,8 +49,8 @@ flatpak remote-add --if-not-exists --user flathub https://flathub.org/repo/flath
 Then, from a checkout of this repo:
 
 ```sh
-flatpak install --user flathub org.gnome.Platform//49 org.gnome.Sdk//49 \
-    org.freedesktop.Sdk.Extension.rust-stable//25.08
+flatpak install --user flathub org.gnome.Platform//51 org.gnome.Sdk//51 \
+    org.freedesktop.Sdk.Extension.rust-stable//26.08
 flatpak-builder --user --install --force-clean build-dir io.github.shiraayuki.inkpdf.json
 flatpak run io.github.shiraayuki.inkpdf
 ```

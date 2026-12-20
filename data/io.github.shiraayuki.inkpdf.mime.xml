@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-inkpdf">
+    <comment>inkpdf document</comment>
+    <comment xml:lang="de">inkpdf-Dokument</comment>
+    <generic-icon name="x-office-document"/>
+    <glob pattern="*.inkpdf"/>
+  </mime-type>
+</mime-info>

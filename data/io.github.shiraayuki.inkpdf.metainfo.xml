@@ -2,20 +2,72 @@
 <component type="desktop-application">
   <id>io.github.shiraayuki.inkpdf</id>
   <name>inkpdf</name>
-  <summary>PDF viewer and annotator</summary>
+  <summary>Write on PDFs with a pen</summary>
+  <developer id="io.github.shiraayuki">
+    <name>shiraayuki</name>
+  </developer>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
   <description>
     <p>
-      inkpdf is a PDF viewer and annotator: open a PDF or start from a blank
-      page, then draw, type, or sketch on top with a pen, shapes, text,
-      Markdown, or LaTeX math boxes. Annotations live in their own layer over
-      the rendered PDF and export back into a real, flattened PDF file.
+      inkpdf is a PDF viewer and annotator made for pen input. Open a PDF or
+      start from a blank page, then write, draw and type on top: annotations
+      live in their own layer over the rendered PDF and export back into a
+      real, flattened PDF file.
     </p>
+    <ul>
+      <li>Handwriting with pen pressure, a highlighter, an eraser, and shapes with fill</li>
+      <li>Text, Markdown and LaTeX math boxes, and pictures you can crop</li>
+      <li>Pages: thumbnails, reorder, insert PDFs, blank, lined or grid pages</li>
+      <li>Search and copy PDF text, table of contents, split view and night mode</li>
+      <li>Presentation mode with a laser pointer</li>
+      <li>A file browser with recent files, folders and notes</li>
+      <li>PDFs are read in a sandboxed process, so a malicious file can't reach your files</li>
+    </ul>
   </description>
   <launchable type="desktop-id">io.github.shiraayuki.inkpdf.desktop</launchable>
+  <url type="homepage">https://shiraayuki.github.io/inkpdf/</url>
+  <url type="bugtracker">https://github.com/shiraayuki/inkpdf/issues</url>
+  <url type="vcs-browser">https://github.com/shiraayuki/inkpdf</url>
+  <provides>
+    <binary>inkpdf</binary>
+    <mediatype>application/pdf</mediatype>
+    <mediatype>application/x-inkpdf</mediatype>
+  </provides>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>touch</control>
+    <control>tablet</control>
+  </supports>
+  <branding>
+    <color type="primary" scheme_preference="light">#f2c9bf</color>
+    <color type="primary" scheme_preference="dark">#5c2418</color>
+  </branding>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Lecture notes with handwriting, highlights and a LaTeX box</caption>
+      <image>https://raw.githubusercontent.com/shiraayuki/inkpdf/v0.1.0/docs/screenshots/main-window.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Dark mode with the file browser</caption>
+      <image>https://raw.githubusercontent.com/shiraayuki/inkpdf/v0.1.0/docs/screenshots/dark-mode.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Two documents side by side</caption>
+      <image>https://raw.githubusercontent.com/shiraayuki/inkpdf/v0.1.0/docs/screenshots/split-view.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Night mode: dark pages, light ink</caption>
+      <image>https://raw.githubusercontent.com/shiraayuki/inkpdf/v0.1.0/docs/screenshots/night-mode.png</image>
+    </screenshot>
+  </screenshots>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="0.1.0" date="2026-07-13"/>
+    <release version="0.1.0" date="2026-12-20">
+      <description>
+        <p>The first release, for Linux and Windows.</p>
+      </description>
+    </release>
   </releases>
 </component>
