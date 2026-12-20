@@ -81,9 +81,21 @@ fn default_pattern_spacing() -> f64 {
     DEFAULT_PATTERN_SPACING
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum PageKind {
-    Pdf { page_index: usize },
+    /// Page `page_index` of one of the document's embedded PDFs: `source` 0
+    /// is `Document::source`, `n` > 0 is `Document::extra_sources[n - 1]`
+    /// (see `Document::sources`). Files written before PDFs could be
+    /// inserted have no `source` field, which reads as 0.
+    Pdf {
+        page_index: usize,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        source: usize,
+    },
     Blank {
         color: Color,
         #[serde(default)]
@@ -221,13 +233,53 @@ pub struct PdfSource {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Document {
+    /// The PDF the document was opened from (or the first one inserted into
+    /// a document that had none).
     pub source: Option<PdfSource>,
+    /// PDFs inserted into the document later. Only ever non-empty when
+    /// `source` is set, and never shrinks: undoing an insert leaves its
+    /// source behind so page references stay valid across undo/redo.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_sources: Vec<PdfSource>,
     pub pages: Vec<Page>,
 }
 
 impl Document {
     pub fn new() -> Self {
-        Self { source: None, pages: Vec::new() }
+        Self { source: None, extra_sources: Vec::new(), pages: Vec::new() }
+    }
+
+    /// Every embedded PDF, in the order `PageKind::Pdf::source` indexes them.
+    pub fn sources(&self) -> impl Iterator<Item = &PdfSource> {
+        self.source.iter().chain(self.extra_sources.iter())
+    }
+
+    /// Embeds `pdf` and returns the index its pages refer to it by. A PDF
+    /// that is already embedded (same bytes) is reused instead of stored twice.
+    pub fn add_source(&mut self, pdf: PdfSource) -> usize {
+        if let Some(existing) = self.sources().position(|s| s.bytes == pdf.bytes) {
+            return existing;
+        }
+        if self.source.is_none() {
+            self.source = Some(pdf);
+            0
+        } else {
+            self.extra_sources.push(pdf);
+            self.extra_sources.len()
+        }
+    }
+
+    /// Inserts one page per entry of `sizes` at `at`, showing the pages of
+    /// embedded PDF `source` in order.
+    pub fn insert_pdf_pages(&mut self, at: usize, source: usize, sizes: &[(f64, f64)]) {
+        let at = at.min(self.pages.len());
+        let pages = sizes.iter().enumerate().map(|(page_index, &(width, height))| Page {
+            kind: PageKind::Pdf { page_index, source },
+            width,
+            height,
+            annotations: Vec::new(),
+        });
+        self.pages.splice(at..at, pages);
     }
 
     pub fn insert_blank_page(
@@ -272,6 +324,53 @@ mod tests {
         doc.insert_blank_page(999, 100.0, 100.0, Color::WHITE, PagePattern::Plain, DEFAULT_PATTERN_SPACING);
         assert_eq!(doc.pages.len(), 3);
         assert_eq!(doc.pages[2].width, 100.0);
+    }
+
+    fn pdf(name: &str, bytes: &[u8]) -> PdfSource {
+        PdfSource { name: name.into(), bytes: bytes.to_vec().into() }
+    }
+
+    #[test]
+    fn add_source_numbers_primary_then_extras_and_reuses_duplicates() {
+        let mut doc = Document::new();
+        assert_eq!(doc.add_source(pdf("a.pdf", b"aaa")), 0);
+        assert_eq!(doc.add_source(pdf("b.pdf", b"bbb")), 1);
+        assert_eq!(doc.add_source(pdf("c.pdf", b"ccc")), 2);
+        // Same bytes under another name: no second copy.
+        assert_eq!(doc.add_source(pdf("again.pdf", b"bbb")), 1);
+        let names: Vec<&str> = doc.sources().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["a.pdf", "b.pdf", "c.pdf"]);
+    }
+
+    #[test]
+    fn insert_pdf_pages_splices_in_order() {
+        let mut doc = Document::new();
+        doc.insert_blank_page(0, 10.0, 10.0, Color::WHITE, PagePattern::Plain, DEFAULT_PATTERN_SPACING);
+        doc.insert_blank_page(1, 20.0, 20.0, Color::WHITE, PagePattern::Plain, DEFAULT_PATTERN_SPACING);
+        doc.insert_pdf_pages(1, 2, &[(100.0, 200.0), (300.0, 400.0)]);
+
+        let widths: Vec<f64> = doc.pages.iter().map(|p| p.width).collect();
+        assert_eq!(widths, [10.0, 100.0, 300.0, 20.0]);
+        assert_eq!(doc.pages[1].kind, PageKind::Pdf { page_index: 0, source: 2 });
+        assert_eq!(doc.pages[2].kind, PageKind::Pdf { page_index: 1, source: 2 });
+    }
+
+    #[test]
+    fn documents_without_inserted_pdfs_keep_the_old_file_shape() {
+        // No `source` on the page, no `extra_sources` on the document: files
+        // stay readable by versions from before PDFs could be inserted.
+        let mut doc = Document::new();
+        doc.add_source(pdf("a.pdf", b"aaa"));
+        doc.insert_pdf_pages(0, 0, &[(100.0, 200.0)]);
+        let json = serde_json::to_string(&doc).unwrap();
+        assert!(!json.contains("extra_sources"), "{json}");
+        assert!(!json.contains("\"source\":0"), "{json}");
+
+        // ...and such an old file (no new fields at all) still loads.
+        let old = r#"{"source":null,"pages":[{"kind":{"Pdf":{"page_index":3}},"width":1.0,"height":2.0,"annotations":[]}]}"#;
+        let loaded: Document = serde_json::from_str(old).unwrap();
+        assert_eq!(loaded.pages[0].kind, PageKind::Pdf { page_index: 3, source: 0 });
+        assert!(loaded.extra_sources.is_empty());
     }
 }
 

@@ -1,0 +1,296 @@
+//! The app's look ("Redline"): graphite-neutral surfaces, selection always
+//! inked in (near-black in light mode, near-white in dark), and one vermilion
+//! accent reserved for recovery and selection frames.
+//!
+//! Two ways of showing "this one is active", by level: tabs (documents in
+//! the top bar, the sidebar's sections) are plain text with an ink underline;
+//! tools and choices inside a panel are filled in with ink.
+//!
+//! The palette is a set of named colors swapped as a whole when the color
+//! scheme changes; the component rules below only ever refer to those names.
+
+use gtk::gdk;
+
+const PALETTE_LIGHT: &str = "\
+@define-color rl_desk #E4E6EA;\
+@define-color rl_chrome #FFFFFF;\
+@define-color rl_line #D3D6DC;\
+@define-color rl_ink #16181D;\
+@define-color rl_mute #5A606B;\
+@define-color rl_soft #EEF0F3;\
+@define-color rl_on_ink #FFFFFF;\
+@define-color rl_accent #CF3D22;\
+@define-color rl_on_accent #FFFFFF;\
+@define-color rl_shadow rgba(22, 24, 29, 0.14);";
+
+const PALETTE_DARK: &str = "\
+@define-color rl_desk #101114;\
+@define-color rl_chrome #1C1E23;\
+@define-color rl_line #353942;\
+@define-color rl_ink #ECEDEF;\
+@define-color rl_mute #A2A7B1;\
+@define-color rl_soft #2A2D35;\
+@define-color rl_on_ink #16181D;\
+@define-color rl_accent #FF6B4A;\
+@define-color rl_on_accent #16181D;\
+@define-color rl_shadow rgba(0, 0, 0, 0.5);";
+
+/// libadwaita's own named colors, pointed at the palette so stock widgets
+/// (dialogs, popovers, lists, focus rings) sit in the same look.
+const ADWAITA_BRIDGE: &str = "\
+@define-color window_bg_color @rl_desk;\
+@define-color window_fg_color @rl_ink;\
+@define-color view_bg_color @rl_chrome;\
+@define-color view_fg_color @rl_ink;\
+@define-color headerbar_bg_color @rl_chrome;\
+@define-color headerbar_fg_color @rl_ink;\
+@define-color sidebar_bg_color @rl_chrome;\
+@define-color sidebar_fg_color @rl_ink;\
+@define-color popover_bg_color @rl_chrome;\
+@define-color popover_fg_color @rl_ink;\
+@define-color dialog_bg_color @rl_chrome;\
+@define-color dialog_fg_color @rl_ink;\
+@define-color accent_bg_color @rl_ink;\
+@define-color accent_fg_color @rl_on_ink;\
+@define-color accent_color @rl_ink;";
+
+const COMPONENTS: &str = "
+.rl-topbar {
+  background-color: @rl_chrome;
+  color: @rl_ink;
+  border-bottom: 1px solid @rl_line;
+  min-height: 48px;
+  padding: 0 6px;
+}
+.rl-float {
+  background-color: @rl_chrome;
+  color: @rl_ink;
+  border: 1px solid @rl_line;
+  box-shadow: 0 6px 20px @rl_shadow;
+}
+.rl-rail { border-radius: 16px; padding: 6px; }
+.rl-card { border-radius: 14px; padding: 12px 14px 14px 14px; }
+.rl-chip { border-radius: 15px; padding: 4px; }
+
+.rl-sidebar {
+  background-color: @rl_chrome;
+  color: @rl_ink;
+  border-right: 1px solid @rl_line;
+}
+
+button.rl-btn,
+menubutton.rl-menubutton > button {
+  background: none;
+  color: @rl_ink;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  border-radius: 11px;
+  box-shadow: none;
+  font-weight: normal;
+}
+button.rl-btn:hover,
+menubutton.rl-menubutton > button:hover { background-color: @rl_soft; }
+button.rl-btn:active { background-color: @rl_line; }
+button.rl-btn.on,
+button.rl-btn.on:hover,
+button.rl-btn:checked,
+button.rl-btn:checked:hover,
+menubutton.rl-menubutton > button:checked,
+menubutton.rl-menubutton > button:checked:hover {
+  background-color: @rl_ink;
+  color: @rl_on_ink;
+}
+button.rl-btn:disabled { color: alpha(@rl_mute, 0.45); }
+button.rl-btn.rl-mute { color: @rl_mute; }
+button.rl-btn.rl-quiet,
+button.rl-btn.rl-quiet:checked { background: none; color: @rl_mute; min-width: 40px; min-height: 40px; }
+button.rl-btn.rl-quiet:hover,
+button.rl-btn.rl-quiet:checked:hover { background-color: @rl_soft; color: @rl_ink; }
+button.rl-btn.rl-quiet:checked { color: @rl_ink; }
+button.rl-btn.rl-small { min-width: 28px; min-height: 28px; border-radius: 8px; color: @rl_mute; }
+button.rl-btn.rl-text { padding: 0 12px; }
+button.rl-btn.rl-outline { border: 1px solid @rl_line; padding: 0 14px; font-weight: 500; }
+button.rl-btn.rl-accent,
+button.rl-btn.rl-accent:hover {
+  background-color: @rl_accent;
+  color: @rl_on_accent;
+  padding: 0 18px;
+  font-weight: 600;
+}
+button.rl-btn.rl-swatch { min-width: 38px; border-radius: 10px; }
+button.rl-btn.rl-item { padding: 0 10px; border-radius: 9px; }
+
+.rl-tab { box-shadow: inset 0 -2px 0 transparent; padding: 0 2px; }
+.rl-tab.on { box-shadow: inset 0 -2px 0 @rl_ink; }
+button.rl-btn.rl-tab-label { padding: 0 10px; min-height: 40px; color: @rl_mute; }
+button.rl-btn.rl-tab-label:hover { background: none; color: @rl_ink; }
+.rl-tab.on button.rl-btn.rl-tab-label { color: @rl_ink; font-weight: 600; }
+button.rl-btn.rl-tab-close {
+  min-width: 24px;
+  min-height: 24px;
+  border-radius: 6px;
+  color: @rl_mute;
+  margin-right: 4px;
+  opacity: 0;
+}
+.rl-tab:hover button.rl-btn.rl-tab-close,
+.rl-tab.on button.rl-btn.rl-tab-close { opacity: 1; }
+.rl-dot { background-color: @rl_ink; border-radius: 50%; min-width: 7px; min-height: 7px; }
+
+.rl-sidetabs { border-bottom: 1px solid @rl_line; padding: 0 6px; }
+button.rl-btn.rl-sidetab,
+button.rl-btn.rl-sidetab:checked {
+  background: none;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 10px;
+  border-radius: 0;
+  color: @rl_mute;
+  box-shadow: inset 0 -2px 0 transparent;
+}
+button.rl-btn.rl-sidetab:hover,
+button.rl-btn.rl-sidetab:checked:hover { background: none; color: @rl_ink; }
+button.rl-btn.rl-sidetab:checked,
+button.rl-btn.rl-sidetab:checked:hover { color: @rl_ink; font-weight: 600; box-shadow: inset 0 -2px 0 @rl_ink; }
+
+button.rl-btn.rl-row { min-height: 36px; padding: 0 8px; border-radius: 8px; }
+button.rl-btn.rl-row.on,
+button.rl-btn.rl-row.on:hover { background-color: @rl_soft; color: @rl_ink; font-weight: 600; }
+
+checkbutton.rl-check { min-height: 36px; padding: 0; color: @rl_ink; }
+checkbutton.rl-check label { margin-left: 6px; }
+
+.rl-seg { background-color: @rl_soft; border-radius: 11px; padding: 3px; }
+.rl-seg button.rl-btn { min-width: 0; min-height: 38px; border-radius: 8px; padding: 0 10px; font-size: 12.5px; font-weight: 500; }
+.rl-seg button.rl-btn:hover { background-color: alpha(@rl_ink, 0.06); }
+.rl-seg button.rl-btn:checked:hover { background-color: @rl_ink; }
+
+.rl-caption { font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; color: @rl_mute; }
+.rl-mono { font-family: monospace; font-size: 12px; }
+.rl-hint { font-size: 12px; color: @rl_mute; }
+.rl-title { font-weight: 600; }
+.rl-sep { background-color: @rl_line; min-width: 1px; min-height: 1px; }
+
+entry.rl-entry { min-height: 36px; border-radius: 9px; }
+
+.rl-float scale { min-height: 44px; padding: 0; }
+.rl-float scale trough { min-height: 4px; border-radius: 2px; background-color: @rl_line; }
+.rl-float scale highlight { min-height: 4px; border-radius: 2px; background-color: @rl_ink; }
+.rl-float scale slider {
+  min-width: 14px;
+  min-height: 14px;
+  margin: -7px;
+  border-radius: 50%;
+  background-color: @rl_chrome;
+  border: 2px solid @rl_ink;
+  box-shadow: none;
+}
+
+popover.rl-menu > contents {
+  background-color: @rl_chrome;
+  color: @rl_ink;
+  border: 1px solid @rl_line;
+  border-radius: 14px;
+  padding: 6px;
+  box-shadow: 0 6px 20px @rl_shadow;
+}
+
+.rl-recover {
+  background-color: @rl_chrome;
+  color: @rl_ink;
+  border-bottom: 1px solid @rl_line;
+  padding: 6px 12px 6px 16px;
+}
+
+button.rl-btn.rl-thumb { padding: 6px; border-radius: 11px; }
+button.rl-btn.rl-thumb.on,
+button.rl-btn.rl-thumb.on:hover { background-color: @rl_soft; color: @rl_ink; }
+button.rl-btn.rl-tile { padding: 6px 2px; border-radius: 10px; font-size: 11.5px; }
+button.rl-btn.rl-tile:checked,
+button.rl-btn.rl-tile:checked:hover { background-color: @rl_soft; color: @rl_ink; font-weight: 600; }
+";
+
+/// Installs the look for the default display, once: the palette (kept in step
+/// with the light/dark color scheme), the component rules, and the bundled
+/// tool icons.
+pub fn install() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let Some(display) = gdk::Display::default() else {
+            return;
+        };
+
+        let palette = gtk::CssProvider::new();
+        let load_palette = {
+            let palette = palette.clone();
+            move |dark: bool| {
+                let colors = if dark { PALETTE_DARK } else { PALETTE_LIGHT };
+                palette.load_from_string(&format!("{colors}{ADWAITA_BRIDGE}"));
+            }
+        };
+        let manager = adw::StyleManager::default();
+        load_palette(manager.is_dark());
+        manager.connect_dark_notify(move |manager| load_palette(manager.is_dark()));
+
+        let components = gtk::CssProvider::new();
+        components.load_from_string(COMPONENTS);
+
+        for provider in [&palette, &components] {
+            gtk::style_context_add_provider_for_display(
+                &display,
+                provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+
+        // Bundled tool icons (under a hicolor tree, so every theme finds them).
+        // `add_search_path` is a no-op for a path that doesn't exist, so it's
+        // safe to register both candidates unconditionally: the installed
+        // location (relative to the running binary - works for both the
+        // Flatpak's /app prefix and a hypothetical system package) and the
+        // `cargo run`-from-checkout location. These deliberately live under
+        // `share/inkpdf/icons`, not the shared `share/icons` hicolor tree -
+        // Flatpak's export step silently drops icon files there unless
+        // their name matches the app ID, which our per-tool icon names don't.
+        let icon_theme = gtk::IconTheme::for_display(&display);
+        if let Some(installed) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().and_then(|bin| bin.parent()).map(|prefix| prefix.join("share/inkpdf/icons")))
+        {
+            icon_theme.add_search_path(&installed);
+        }
+        icon_theme.add_search_path(concat!(env!("CARGO_MANIFEST_DIR"), "/data/icons"));
+    });
+}
+
+/// The palette's "paper" tone behind stroke previews and page thumbnails:
+/// white in light mode, a warm off-white in dark mode so it doesn't glare.
+pub fn paper_rgb() -> (f64, f64, f64) {
+    if adw::StyleManager::default().is_dark() {
+        (0.937, 0.933, 0.914)
+    } else {
+        (1.0, 1.0, 1.0)
+    }
+}
+
+/// The palette's chrome tone (bars, floating panels) for custom-drawn widgets.
+pub fn chrome_rgb() -> (f64, f64, f64) {
+    if adw::StyleManager::default().is_dark() {
+        (0.110, 0.118, 0.137)
+    } else {
+        (1.0, 1.0, 1.0)
+    }
+}
+
+/// The palette's ink tone (selection, outlines) for custom-drawn widgets.
+pub fn ink_rgb() -> (f64, f64, f64) {
+    if adw::StyleManager::default().is_dark() {
+        (0.925, 0.929, 0.937)
+    } else {
+        (0.086, 0.094, 0.114)
+    }
+}

@@ -1,5 +1,6 @@
-//! Persists tool defaults (pen/shape/eraser/text, blank-page pattern, theme)
-//! across restarts as a small JSON file under the user's config dir.
+//! Persists the app's settings (tool defaults, blank-page pattern, theme,
+//! grid, folder shortcuts) across restarts as a small JSON file under the
+//! user's config dir.
 
 use std::path::PathBuf;
 
@@ -30,6 +31,20 @@ pub struct AppSettings {
     pub blank_pattern_spacing: f64,
     /// Minutes between crash-recovery autosaves; 0 disables them.
     pub autosave_minutes: u32,
+    /// Whether a selection drag also takes objects it only touches, rather
+    /// than just those it fully encloses.
+    pub select_touching: bool,
+    /// The invisible grid newly placed and drawn objects snap to: on/off,
+    /// cell size and the first line's distance from the page edge (points).
+    pub snap_enabled: bool,
+    pub snap_size: f64,
+    pub snap_offset: f64,
+    /// Whether straight-ish pen and highlighter strokes are straightened.
+    pub straighten_lines: bool,
+    /// Rectangles and ellipses are drawn as squares and circles.
+    pub shape_regular: bool,
+    /// Folders the user pinned in the file browser, in the order pinned.
+    pub places: Vec<PathBuf>,
 }
 
 impl Default for AppSettings {
@@ -51,6 +66,13 @@ impl Default for AppSettings {
             blank_pattern: PagePattern::Plain,
             blank_pattern_spacing: DEFAULT_PATTERN_SPACING,
             autosave_minutes: 2,
+            select_touching: true,
+            snap_enabled: true,
+            snap_size: 10.0,
+            snap_offset: 0.0,
+            straighten_lines: true,
+            shape_regular: false,
+            places: Vec::new(),
         }
     }
 }

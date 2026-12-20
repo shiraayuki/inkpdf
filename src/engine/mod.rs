@@ -38,7 +38,7 @@ impl OpenDocument {
             .map(|i| {
                 let (w, h) = pdf.page_size(i);
                 Page {
-                    kind: PageKind::Pdf { page_index: i },
+                    kind: PageKind::Pdf { page_index: i, source: 0 },
                     width: w,
                     height: h,
                     annotations: Vec::new(),
@@ -46,17 +46,14 @@ impl OpenDocument {
             })
             .collect();
 
-        let model = Document { source: Some(PdfSource { name, bytes: data }), pages };
+        let model = Document { source: Some(PdfSource { name, bytes: data }), extra_sources: Vec::new(), pages };
         Ok(Self { model, pdf: Some(pdf) })
     }
 
     pub fn from_inkpdf_path(path: &Path) -> Result<Self> {
         let model = storage::load(path)?;
-        let pdf = match &model.source {
-            // Cheap Arc clone (refcount bump), not a duplicate of the bytes.
-            Some(src) => Some(PdfDocument::from_bytes(src.bytes.clone())?),
-            None => None,
-        };
+        // Cheap Arc clones (refcount bumps), not duplicates of the bytes.
+        let pdf = PdfDocument::from_sources(model.sources().map(|src| src.bytes.clone()))?;
         Ok(Self { model, pdf })
     }
 }
@@ -70,6 +67,54 @@ fn file_name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A PDF with one empty page per (width, height), written by cairo.
+    fn pdf_with_pages(sizes: &[(f64, f64)]) -> Vec<u8> {
+        let path = std::env::temp_dir().join(format!("inkpdf-it-{}.pdf", uuid::Uuid::new_v4()));
+        {
+            let surface = gtk::cairo::PdfSurface::new(sizes[0].0, sizes[0].1, &path).unwrap();
+            let ctx = gtk::cairo::Context::new(&surface).unwrap();
+            for &(w, h) in sizes {
+                surface.set_size(w, h).unwrap();
+                ctx.show_page().unwrap();
+            }
+            surface.finish();
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        bytes
+    }
+
+    #[test]
+    fn a_document_with_an_inserted_pdf_reopens_with_both_renderers() {
+        let mut opened =
+            OpenDocument::from_pdf_bytes("first.pdf".into(), pdf_with_pages(&[(200.0, 300.0)])).unwrap();
+
+        // What "Insert PDF" does: a second renderer, a second embedded
+        // source, and that PDF's pages spliced in.
+        let second: std::sync::Arc<[u8]> = pdf_with_pages(&[(400.0, 100.0), (400.0, 120.0)]).into();
+        let pdf = opened.pdf.as_mut().unwrap();
+        pdf.add_source(second.clone()).unwrap();
+        let source = opened.model.add_source(document::PdfSource { name: "second.pdf".into(), bytes: second });
+        assert_eq!(source, 1);
+        let sizes = pdf.source_page_sizes(source).to_vec();
+        assert_eq!(sizes, vec![(400.0, 100.0), (400.0, 120.0)]);
+        opened.model.insert_pdf_pages(0, source, &sizes);
+
+        let out = std::env::temp_dir().join(format!("inkpdf-it-{}.inkpdf", uuid::Uuid::new_v4()));
+        storage::save(&opened.model, &out).unwrap();
+        let reopened = OpenDocument::from_inkpdf_path(&out).unwrap();
+        std::fs::remove_file(&out).ok();
+
+        assert_eq!(opened.model, reopened.model);
+        assert_eq!(reopened.model.pages.len(), 3);
+        let pdf = reopened.pdf.expect("renderers rebuilt from the embedded bytes");
+        assert_eq!(pdf.n_sources(), 2);
+        assert_eq!(pdf.source_page_sizes(0), &[(200.0, 300.0)]);
+        assert_eq!(pdf.source_page_sizes(1), &[(400.0, 100.0), (400.0, 120.0)]);
+        // A page of the inserted PDF renders through its own renderer.
+        assert!(pdf.render_page_argb(1, 1, 400, 120, 1.0).is_ok());
+    }
 
     #[test]
     fn pdf_to_inkpdf_roundtrip_rebuilds_renderer() {

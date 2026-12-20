@@ -1,7 +1,7 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gtk::cairo;
 use gtk::gdk;
@@ -15,8 +15,8 @@ use uuid::Uuid;
 use crate::engine::OpenDocument;
 use crate::engine::document::{
     A4, Annotation, AnnotationKind, Color, DEFAULT_PATTERN_SPACING, Document, ImageAnnotation,
-    LatexAnnotation, MarkdownAnnotation, Page, PageKind, PagePattern, ShapeAnnotation, ShapeKind,
-    StrokeAnnotation, TextAnnotation, TextRun, TextStyle,
+    LatexAnnotation, MarkdownAnnotation, Page, PageKind, PagePattern, PdfSource, ShapeAnnotation,
+    ShapeKind, StrokeAnnotation, TextAnnotation, TextRun, TextStyle,
 };
 use crate::engine::pdf::PdfDocument;
 
@@ -35,13 +35,36 @@ const IMAGE_MIN_SIDE: f64 = 8.0;
 /// Largest fraction of the page a freshly inserted image may cover.
 const IMAGE_INSERT_MAX_FRACTION: f64 = 0.6;
 // Canvas backdrop behind the pages, per theme (r, g, b).
-const CANVAS_BG_DARK: (f64, f64, f64) = (0.11, 0.11, 0.13);
-const CANVAS_BG_LIGHT: (f64, f64, f64) = (0.89, 0.89, 0.92);
-// Bounding-box colors (r, g, b, a); the active/selection tones match the app's
-// ink-indigo accent defined in window.rs PANEL_CSS (#6957e8).
-const BOX_ACTIVE: (f64, f64, f64, f64) = (0.41, 0.34, 0.91, 1.0);
+// These match the "desk" tones of the window palette in ui/style.rs
+// (#101114 dark, #E4E6EA light).
+const CANVAS_BG_DARK: (f64, f64, f64) = (0.063, 0.067, 0.078);
+const CANVAS_BG_LIGHT: (f64, f64, f64) = (0.894, 0.902, 0.918);
+// Bounding-box colors (r, g, b, a); the active/selection tones are the app's
+// single vermilion accent from ui/style.rs (#CF3D22).
+const BOX_ACTIVE: (f64, f64, f64, f64) = (0.812, 0.239, 0.133, 1.0);
 const BOX_ANNOTATION: (f64, f64, f64, f64) = (0.55, 0.55, 0.60, 0.9);
-const SELECTION_FILL: (f64, f64, f64, f64) = (0.41, 0.34, 0.91, 0.28);
+const SELECTION_FILL: (f64, f64, f64, f64) = (0.812, 0.239, 0.133, 0.24);
+/// How far (in screen pixels) around a selection frame's corner a press still
+/// grabs that corner's resize handle.
+const HANDLE_REACH: f64 = 9.0;
+/// Half the side of a drawn resize handle, in screen pixels.
+const HANDLE_HALF: f64 = 4.0;
+/// Screen pixels around the selection frame that still count as "on the
+/// selection" for starting a move - without it a perfectly straight line
+/// (a frame with no height) could not be grabbed at all.
+const SELECTION_SLACK: f64 = 5.0;
+/// Smallest factor a selection can be scaled down by in one gesture.
+const MIN_SCALE: f64 = 0.05;
+const TEXT_MIN_SIZE: f64 = 4.0;
+const TEXT_MAX_SIZE: f64 = 400.0;
+/// A pen stroke at least this long (page points) that strays no further
+/// from a horizontal or vertical line than `straight_tolerance` allows is
+/// straightened when it is finished.
+const STRAIGHT_MIN_LENGTH: f64 = 24.0;
+
+/// How long change notifications are held back so a burst of redraws (a pen
+/// stroke in progress, scrolling) reaches the listeners as one call.
+const NOTIFY_DELAY: Duration = Duration::from_millis(80);
 
 /// A single character with its own style (color, font, highlight, weight).
 #[derive(Clone)]
@@ -383,8 +406,19 @@ impl PenModel {
 
 /// An in-progress drawing/erasing gesture (page-local coordinates in points).
 enum Draw {
-    Stroke { page: usize, points: Vec<(f64, f64)>, color: Color, width: f64, model: Box<PenModel> },
-    Shape { page: usize, shape: ShapeKind, start: (f64, f64), end: (f64, f64), color: Color, width: f64 },
+    /// `marker`: drawn with the highlighter rather than the pen.
+    Stroke { page: usize, points: Vec<(f64, f64)>, color: Color, width: f64, model: Box<PenModel>, marker: bool },
+    /// `origin`: where the press actually was, before `start` moved onto
+    /// the grid - what the direction of a line is judged from.
+    Shape {
+        page: usize,
+        shape: ShapeKind,
+        origin: (f64, f64),
+        start: (f64, f64),
+        end: (f64, f64),
+        color: Color,
+        width: f64,
+    },
     /// Erasing: `baseline` is the page snapshot before this drag, recorded on commit
     /// if anything was actually removed.
     Erase { baseline: Vec<Page>, changed: bool },
@@ -445,10 +479,10 @@ struct State {
     /// Rendered pages keyed by index; cleared on zoom or structure change.
     cache: HashMap<usize, cairo::ImageSurface>,
     /// Which box-placement tool is active, if any (Text or Markdown); `None`
-    /// for every other tool (Select, Pen, Shape, Eraser, Lasso, Pages).
+    /// for every other tool (Select, Pen, Shape, Eraser, Lasso).
     place_kind: Option<TextEditKind>,
     editing: Option<TextEdit>,
-    /// Page nearest the viewport center; gets the accent frame and anchors insert/delete.
+    /// Page nearest the viewport center; shown in the page indicator and anchors insert/delete.
     current: usize,
     /// Candidate for a box drag: (page, annotation index).
     drag_start: Option<(usize, usize)>,
@@ -498,6 +532,60 @@ struct State {
     lasso_op: Option<LassoOp>,
     /// Which shape a new Lasso-tool drag builds: rectangle marquee or freeform.
     lasso_shape: LassoShape,
+    /// Bumped whenever a different document is put on the canvas, so caches
+    /// keyed by page index (the sidebar's thumbnails) can tell documents apart.
+    doc_epoch: u64,
+    /// Whether a selection drag also takes objects it only touches (true) or
+    /// just the ones it fully encloses (false).
+    select_touching: bool,
+    /// The invisible grid newly placed and drawn objects snap to.
+    snap: SnapGrid,
+    /// Whether straight-ish pen and highlighter strokes are straightened.
+    straighten: bool,
+    /// Rectangles and ellipses are drawn with equal sides: squares, circles.
+    shape_regular: bool,
+    /// Shift / Alt as of the latest pointer event. Shift keeps proportions
+    /// (resize, shapes); Alt suspends snapping and straightening.
+    shift: bool,
+    alt: bool,
+}
+
+/// An invisible grid: lines every `size` points, the first one `offset`
+/// points in from the page's left and top edges.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SnapGrid {
+    pub enabled: bool,
+    pub size: f64,
+    pub offset: f64,
+}
+
+impl Default for SnapGrid {
+    fn default() -> Self {
+        Self { enabled: true, size: 10.0, offset: 0.0 }
+    }
+}
+
+impl SnapGrid {
+    pub const MIN_SIZE: f64 = 2.0;
+    pub const MAX_SIZE: f64 = 100.0;
+
+    /// The grid line nearest to `v` that lies within `0..=max`.
+    fn coord(&self, v: f64, max: f64) -> f64 {
+        let size = self.size.clamp(Self::MIN_SIZE, Self::MAX_SIZE);
+        let mut snapped = self.offset + ((v - self.offset) / size).round() * size;
+        while snapped > max + 1e-6 {
+            snapped -= size;
+        }
+        while snapped < -1e-6 {
+            snapped += size;
+        }
+        // A page narrower than one cell has no grid line on it at all.
+        if snapped > max + 1e-6 { v.clamp(0.0, max) } else { snapped }
+    }
+
+    fn point(&self, (x, y): (f64, f64), (pw, ph): (f64, f64)) -> (f64, f64) {
+        (self.coord(x, pw), self.coord(y, ph))
+    }
 }
 
 /// Where an insert/delete acts relative to the current page.
@@ -523,7 +611,6 @@ pub enum Tool {
     Markdown,
     /// A box dedicated to a single LaTeX expression - no `$...$` needed.
     Latex,
-    Pages,
 }
 
 /// An in-progress Lasso-tool gesture.
@@ -537,6 +624,18 @@ enum LassoOp {
     /// Group-dragging the lifted annotations; `orig` is the pre-drag snapshot,
     /// parallel to `lifted` by index, and translated fresh from it each frame.
     Move { page: usize, orig: Vec<AnnotationKind>, lifted: Vec<Annotation> },
+    /// Resizing the lifted annotations by dragging corner `corner` of their
+    /// frame (`bounds` as it was at the start); the opposite corner stays
+    /// put. `uniform`: the group holds something that has one size rather
+    /// than a width and a height (text, an image), so both axes scale alike.
+    Scale {
+        page: usize,
+        orig: Vec<AnnotationKind>,
+        lifted: Vec<Annotation>,
+        bounds: (f64, f64, f64, f64),
+        corner: usize,
+        uniform: bool,
+    },
 }
 
 /// Which shape a Lasso-tool drag draws to build a new selection.
@@ -546,11 +645,15 @@ pub enum LassoShape {
     Freeform,
 }
 
+/// Callbacks run (debounced) after the canvas redraws - see `connect_changed`.
+type Listeners = Rc<RefCell<Vec<Rc<dyn Fn()>>>>;
+
 #[derive(Clone)]
 pub struct Canvas {
     pub root: gtk::ScrolledWindow,
     area: gtk::DrawingArea,
     state: Rc<RefCell<State>>,
+    listeners: Listeners,
 }
 
 impl Canvas {
@@ -602,16 +705,41 @@ impl Canvas {
             lasso_start: None,
             lasso_op: None,
             lasso_shape: LassoShape::Rect,
+            doc_epoch: 0,
+            select_touching: true,
+            snap: SnapGrid::default(),
+            straighten: true,
+            shape_regular: false,
+            shift: false,
+            alt: false,
         }));
 
+        // Everything that changes what the canvas shows ends in a redraw, so
+        // the draw function is the one place that sees every change: document
+        // edits, the selection, zoom, the current page. Listeners hear about
+        // it shortly afterwards, once per burst of redraws.
+        let listeners: Listeners = Rc::new(RefCell::new(Vec::new()));
         {
             let state = state.clone();
+            let listeners = listeners.clone();
+            let pending = Rc::new(Cell::new(false));
             area.set_draw_func(move |_area, ctx, width, _height| {
                 draw(&state, ctx, width);
+                if !pending.replace(true) {
+                    let listeners = listeners.clone();
+                    let pending = pending.clone();
+                    glib::timeout_add_local_once(NOTIFY_DELAY, move || {
+                        pending.set(false);
+                        let current: Vec<Rc<dyn Fn()>> = listeners.borrow().clone();
+                        for listener in current {
+                            listener();
+                        }
+                    });
+                }
             });
         }
 
-        let canvas = Self { root, area, state };
+        let canvas = Self { root, area, state, listeners };
         canvas.attach_input();
         canvas
     }
@@ -622,6 +750,7 @@ impl Canvas {
             let this = self.clone();
             click.connect_pressed(move |gesture, n_press, x, y| {
                 let ctrl = gesture.current_event_state().contains(gdk::ModifierType::CONTROL_MASK);
+                this.note_modifiers(gesture.current_event_state());
                 this.on_click(n_press, x, y, ctrl);
             });
         }
@@ -637,17 +766,31 @@ impl Canvas {
         let drag = gtk::GestureDrag::new();
         {
             let this = self.clone();
-            drag.connect_drag_begin(move |_, x, y| this.on_drag_begin(x, y));
+            drag.connect_drag_begin(move |gesture, x, y| {
+                this.note_modifiers(gesture.current_event_state());
+                this.on_drag_begin(x, y);
+            });
         }
         {
             let this = self.clone();
-            drag.connect_drag_update(move |_, ox, oy| this.on_drag_update(ox, oy));
+            drag.connect_drag_update(move |gesture, ox, oy| {
+                this.note_modifiers(gesture.current_event_state());
+                this.on_drag_update(ox, oy);
+            });
         }
         {
             let this = self.clone();
             drag.connect_drag_end(move |_, _, _| this.on_drag_end());
         }
         self.area.add_controller(drag);
+
+        // Hovering a selection shows what a drag there would do.
+        let motion = gtk::EventControllerMotion::new();
+        {
+            let this = self.clone();
+            motion.connect_motion(move |_, x, y| this.on_hover(x, y));
+        }
+        self.area.add_controller(motion);
 
         // Right-click drag: resizes a Latex box instead of moving it. A
         // separate gesture bound to the secondary button, so it never
@@ -712,12 +855,50 @@ impl Canvas {
             st.history = History::default();
             st.edit_baseline = None;
             st.draw_op = None;
+            st.lasso_selected = None;
+            st.lasso_start = None;
+            st.lasso_press = None;
+            st.lasso_op = None;
             st.doc = Some(open.model);
             st.pdf = open.pdf;
             st.zoom = zoom;
             st.cache.clear();
+            st.doc_epoch += 1;
         }
         self.update_layout();
+    }
+
+    /// Runs `f` shortly after the canvas has redrawn - that is, after anything
+    /// about the document, the selection, the zoom or the current page may
+    /// have changed. Calls are debounced (see `NOTIFY_DELAY`); `f` should read
+    /// whatever it shows back from the canvas.
+    pub fn connect_changed(&self, f: impl Fn() + 'static) {
+        self.listeners.borrow_mut().push(Rc::new(f));
+    }
+
+    /// Whether the document on the canvas differs from `other`. Unlike
+    /// `document()`, this neither clones it nor commits an active text edit,
+    /// so it is safe to call from a change listener.
+    pub fn differs_from(&self, other: Option<&Document>) -> bool {
+        match (self.state.borrow().doc.as_ref(), other) {
+            (Some(current), Some(other)) => current != other,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
+
+    /// Identifies the document currently on the canvas: changes whenever
+    /// another one is loaded or switched to.
+    pub fn doc_epoch(&self) -> u64 {
+        self.state.borrow().doc_epoch
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.state.borrow().history.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.state.borrow().history.redo.is_empty()
     }
 
     /// Snapshot of the current document model (for saving).
@@ -820,8 +1001,20 @@ impl Canvas {
             _ => None,
         };
         self.set_place_kind(kind);
-        self.state.borrow_mut().tool = tool;
+        {
+            let mut st = self.state.borrow_mut();
+            st.tool = tool;
+            // A selection belongs to the Select tool; it doesn't linger
+            // while drawing or typing with another one.
+            if tool != Tool::Lasso {
+                st.lasso_selected = None;
+                st.lasso_op = None;
+                st.lasso_start = None;
+                st.lasso_press = None;
+            }
+        }
         self.update_cursor();
+        self.area.queue_draw();
     }
 
     /// Sets the font size for new text boxes and the one currently being edited.
@@ -1051,24 +1244,18 @@ impl Canvas {
         self.area.queue_draw();
     }
 
-    /// Applies the highlight (marker) color to the current selection. The marker is
-    /// selection-only, so with nothing selected this does nothing.
-    pub fn set_highlight(&self, color: Color) {
+    /// Highlights the selected text in `color`, or removes the highlight if
+    /// all of it is highlighted already. Selection-only: with nothing
+    /// selected this does nothing.
+    pub fn toggle_highlight(&self, color: Color) {
         {
             let mut st = self.state.borrow_mut();
-            if let Some(ed) = st.editing.as_mut() {
-                ed.style_selection(|s| s.highlight = Some(color));
-            }
-        }
-        self.area.queue_draw();
-    }
-
-    /// Removes the highlight from the current selection.
-    pub fn clear_highlight(&self) {
-        {
-            let mut st = self.state.borrow_mut();
-            if let Some(ed) = st.editing.as_mut() {
-                ed.style_selection(|s| s.highlight = None);
+            if let Some(ed) = st.editing.as_mut()
+                && let Some((start, end)) = ed.selection()
+            {
+                let all_marked = ed.glyphs[start..end].iter().all(|g| g.style.highlight.is_some());
+                let highlight = (!all_marked).then_some(color);
+                ed.style_selection(|s| s.highlight = highlight);
             }
         }
         self.area.queue_draw();
@@ -1086,6 +1273,60 @@ impl Canvas {
         self.area.queue_draw();
     }
 
+    pub fn select_touching(&self) -> bool {
+        self.state.borrow().select_touching
+    }
+
+    /// Whether a selection drag also takes objects it only touches.
+    pub fn set_select_touching(&self, touching: bool) {
+        self.state.borrow_mut().select_touching = touching;
+        // Nothing on the canvas looks different, but a redraw is how the
+        // controls showing this setting hear about it (`connect_changed`).
+        self.area.queue_draw();
+    }
+
+    pub fn snap_grid(&self) -> SnapGrid {
+        self.state.borrow().snap
+    }
+
+    pub fn set_snap_grid(&self, grid: SnapGrid) {
+        let size = grid.size.clamp(SnapGrid::MIN_SIZE, SnapGrid::MAX_SIZE);
+        self.state.borrow_mut().snap = SnapGrid { size, offset: grid.offset.clamp(0.0, size), ..grid };
+        self.area.queue_draw();
+    }
+
+    pub fn straighten(&self) -> bool {
+        self.state.borrow().straighten
+    }
+
+    /// Whether straight-ish pen and highlighter strokes are straightened.
+    pub fn set_straighten(&self, straighten: bool) {
+        self.state.borrow_mut().straighten = straighten;
+        self.area.queue_draw();
+    }
+
+    pub fn shape_regular(&self) -> bool {
+        self.state.borrow().shape_regular
+    }
+
+    /// Whether rectangles and ellipses are drawn as squares and circles.
+    pub fn set_shape_regular(&self, regular: bool) {
+        self.state.borrow_mut().shape_regular = regular;
+        self.area.queue_draw();
+    }
+
+    fn note_modifiers(&self, modifiers: gdk::ModifierType) {
+        let mut st = self.state.borrow_mut();
+        st.shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
+        st.alt = modifiers.contains(gdk::ModifierType::ALT_MASK);
+    }
+
+    /// The snap grid, if snapping applies right now (enabled, Alt not held).
+    fn active_snap(&self) -> Option<SnapGrid> {
+        let st = self.state.borrow();
+        (st.snap.enabled && !st.alt).then_some(st.snap)
+    }
+
     pub fn current_index(&self) -> usize {
         let st = self.state.borrow();
         let count = st.doc.as_ref().map(|d| d.pages.len()).unwrap_or(0);
@@ -1094,6 +1335,12 @@ impl Canvas {
 
     pub fn page_count(&self) -> usize {
         self.state.borrow().doc.as_ref().map(|d| d.pages.len()).unwrap_or(0)
+    }
+
+    /// Every page's (width, height) in points, in document order.
+    pub fn page_sizes(&self) -> Vec<(f64, f64)> {
+        let st = self.state.borrow();
+        st.doc.as_ref().map(|d| d.pages.iter().map(|p| (p.width, p.height)).collect()).unwrap_or_default()
     }
 
     /// Inserts a blank page before or after the current page.
@@ -1121,6 +1368,58 @@ impl Canvas {
             st.cache.clear();
         }
         self.update_layout();
+    }
+
+    /// Embeds the PDF `bytes` and inserts all of its pages before or after
+    /// the current page (one undo entry). Returns the index of the first
+    /// inserted page.
+    pub fn insert_pdf(&self, name: String, bytes: Vec<u8>, rel: Relative) -> anyhow::Result<usize> {
+        let bytes: std::sync::Arc<[u8]> = bytes.into();
+        self.commit_editing();
+        let current = self.current_index();
+        let first = {
+            let mut st = self.state.borrow_mut();
+            let State { doc, pdf, history, cache, .. } = &mut *st;
+            let doc = doc.get_or_insert_with(Document::new);
+
+            let known = doc.sources().position(|s| s.bytes == bytes);
+            let source = match known {
+                // Already embedded: reuse it (and its renderer).
+                Some(known) => known,
+                None => {
+                    // Renderer first: a PDF that can't be opened must not
+                    // end up embedded in the document.
+                    match pdf.as_mut() {
+                        Some(pdf) => {
+                            pdf.add_source(bytes.clone())?;
+                        }
+                        None => *pdf = Some(PdfDocument::from_bytes(bytes.clone())?),
+                    }
+                    doc.add_source(PdfSource { name, bytes })
+                }
+            };
+            let sizes = pdf.as_ref().map(|p| p.source_page_sizes(source).to_vec()).unwrap_or_default();
+            if sizes.is_empty() {
+                anyhow::bail!("The PDF has no pages.");
+            }
+
+            history.record(doc.pages.clone());
+            let at = match rel {
+                _ if doc.pages.is_empty() => 0,
+                Relative::Before => current,
+                Relative::After => current + 1,
+            };
+            doc.insert_pdf_pages(at, source, &sizes);
+            cache.clear();
+            at
+        };
+        {
+            let mut st = self.state.borrow_mut();
+            st.selected = None;
+            st.lasso_selected = None;
+        }
+        self.update_layout();
+        Ok(first)
     }
 
     /// Removes the current page.
@@ -1382,12 +1681,38 @@ impl Canvas {
             return;
         }
 
+        // Clicking inside the box being edited just moves the caret - with the
+        // Lasso tool too, where a double-click (below) starts an edit.
+        if let Some((page, lx, ly)) = self.page_hit(x, y)
+            && self.click_in_editing(page, lx, ly)
+        {
+            return;
+        }
+
         // Lasso: a plain click either selects just the one annotation under
         // it (replacing the selection), or deselects everything. Ctrl+click
         // instead toggles just that one annotation in/out of the current
-        // selection, leaving the rest alone.
+        // selection, leaving the rest alone. A double-click on a text,
+        // Markdown or LaTeX box opens it for editing.
         if self.state.borrow().tool == Tool::Lasso {
             self.commit_editing();
+            self.state.borrow_mut().selected = None;
+
+            if n_press == 2 && !ctrl {
+                if let Some((page, index)) = self.annotation_hit(x, y) {
+                    {
+                        // The same press already armed a lasso drag (drag_begin
+                        // runs first); it belongs to the edit now.
+                        let mut st = self.state.borrow_mut();
+                        st.lasso_selected = None;
+                        st.lasso_start = None;
+                        st.lasso_press = None;
+                    }
+                    self.start_edit_existing(page, index);
+                    self.area.queue_draw();
+                }
+                return;
+            }
 
             if ctrl {
                 if let Some((page, index)) = self.annotation_hit(x, y)
@@ -1405,7 +1730,9 @@ impl Canvas {
             // drag handlers (which see the same press) decide: either they
             // turn it into a group move, or nothing moves and the selection
             // stays as it was.
-            let in_selection = self.page_hit(x, y).is_some_and(|(page, lx, ly)| self.point_in_lasso_selection(page, lx, ly));
+            let in_selection = self.page_hit(x, y).is_some_and(|(page, lx, ly)| {
+                self.lasso_handle_at(page, lx, ly).is_some() || self.point_in_lasso_selection(page, lx, ly)
+            });
             if in_selection {
                 return;
             }
@@ -1413,13 +1740,6 @@ impl Canvas {
             let selected = hit.and_then(|(page, index)| self.annotation_id(page, index).map(|id| (page, vec![id])));
             self.state.borrow_mut().lasso_selected = selected;
             self.area.queue_draw();
-            return;
-        }
-
-        // Clicking inside the box being edited just moves the caret.
-        if let Some((page, lx, ly)) = self.page_hit(x, y)
-            && self.click_in_editing(page, lx, ly)
-        {
             return;
         }
 
@@ -1514,6 +1834,12 @@ impl Canvas {
             // it too (place the box top half a line up) — the text then sits inside
             // the caret stroke instead of below it.
             let y = (ly - text_line_height(size) / 2.0).max(0.0);
+            // New boxes sit on the grid (their top-left corner does).
+            let page_size = st.doc.as_ref().and_then(|d| d.pages.get(page)).map(|p| (p.width, p.height));
+            let (lx, y) = match (st.snap.enabled && !st.alt, page_size) {
+                (true, Some(page_size)) => st.snap.point((lx, y), page_size),
+                _ => (lx, y),
+            };
             st.editing = Some(TextEdit {
                 page,
                 x: lx,
@@ -1686,6 +2012,11 @@ impl Canvas {
                     return glib::Propagation::Stop;
                 }
             }
+            // Ctrl+V with no text edit open pastes a clipboard image.
+            if state.contains(gdk::ModifierType::CONTROL_MASK) && matches!(keyval, gdk::Key::v | gdk::Key::V) {
+                self.paste_from_clipboard();
+                return glib::Propagation::Stop;
+            }
             return glib::Propagation::Proceed;
         }
 
@@ -1808,14 +2139,14 @@ impl Canvas {
             return;
         }
 
-        if tool == Tool::Lasso {
+        if tool == Tool::Lasso && self.state.borrow().editing.is_none() {
             self.begin_lasso(x, y);
             return;
         }
 
         // A drag inside the box being edited selects text. This applies whenever
         // an edit is active, not just with the Text/Markdown tools - editing can
-        // also start from a Select-mode double-click, which never sets `place_kind`.
+        // also start from a Select/Lasso double-click, which never sets `place_kind`.
         if self.state.borrow().editing.is_some() {
             if let Some((page, lx, ly)) = self.page_hit(x, y) {
                 let pos = {
@@ -1975,11 +2306,11 @@ impl Canvas {
     /// from the plain move-drag means the two gestures never compete for the
     /// same press.
     fn on_resize_drag_begin(&self, x: f64, y: f64) {
-        // Same reachable states as the plain move-drag fallback below: not
-        // while a drawing/erasing/lasso tool owns the gesture, and not while
-        // editing or about to place a new box.
+        // Not while a drawing/erasing tool owns the pointer, and not while
+        // editing or about to place a new box. The Lasso tool is fine: its
+        // own gestures live on the primary button only.
         let tool = self.state.borrow().tool;
-        if matches!(tool, Tool::Pen | Tool::Marker | Tool::Shape | Tool::Eraser | Tool::Lasso) {
+        if matches!(tool, Tool::Pen | Tool::Marker | Tool::Shape | Tool::Eraser) {
             return;
         }
         if self.state.borrow().editing.is_some() || self.state.borrow().place_kind.is_some() {
@@ -2059,8 +2390,10 @@ impl Canvas {
         // starts a group move - not just a press on one specific item's own
         // (possibly thin/small) bounds, which made moving a multi-selection
         // together nearly impossible in practice.
-        if self.point_in_lasso_selection(page, lx, ly) {
-            self.lift_lasso_group(page);
+        if let Some(corner) = self.lasso_handle_at(page, lx, ly) {
+            self.lift_lasso_group(page, Some(corner));
+        } else if self.point_in_lasso_selection(page, lx, ly) {
+            self.lift_lasso_group(page, None);
         } else {
             let mut st = self.state.borrow_mut();
             st.lasso_selected = None;
@@ -2079,21 +2412,37 @@ impl Canvas {
     /// way to tell "might become a group drag" from "picked something else").
     fn point_in_lasso_selection(&self, page: usize, lx: f64, ly: f64) -> bool {
         let st = self.state.borrow();
-        st.lasso_selected.as_ref().is_some_and(|(sel_page, ids)| {
-            if *sel_page != page {
-                return false;
+        let Some((bx, by, bw, bh)) = lasso_selection_bounds(&st, page) else {
+            return false;
+        };
+        let slack = SELECTION_SLACK / st.zoom;
+        lx >= bx - slack && lx <= bx + bw + slack && ly >= by - slack && ly <= by + bh + slack
+    }
+
+    /// Which corner handle (see `frame_corners`) of the selection frame on
+    /// `page` a page-local point grabs, if any.
+    fn lasso_handle_at(&self, page: usize, lx: f64, ly: f64) -> Option<usize> {
+        let st = self.state.borrow();
+        let bounds = lasso_selection_bounds(&st, page)?;
+        let reach = HANDLE_REACH / st.zoom;
+        frame_corners(bounds).iter().position(|&(hx, hy)| (lx - hx).abs() <= reach && (ly - hy).abs() <= reach)
+    }
+
+    /// Shows what a drag starting under the pointer would do to the
+    /// selection: resize it (on a corner handle) or move it.
+    fn on_hover(&self, x: f64, y: f64) {
+        {
+            let st = self.state.borrow();
+            if st.tool != Tool::Lasso || st.lasso_op.is_some() || st.editing.is_some() {
+                return;
             }
-            let Some(kinds) = st.doc.as_ref().and_then(|d| d.pages.get(page)).map(|p| {
-                p.annotations.iter().filter(|a| ids.contains(&a.id)).map(|a| a.kind.clone()).collect::<Vec<_>>()
-            }) else {
-                return false;
-            };
-            if kinds.is_empty() {
-                return false;
-            }
-            let (bx, by, bw, bh) = union_bounds(&kinds);
-            lx >= bx && lx <= bx + bw && ly >= by && ly <= by + bh
-        })
+        }
+        let cursor = self.page_hit(x, y).and_then(|(page, lx, ly)| match self.lasso_handle_at(page, lx, ly) {
+            Some(0 | 3) => Some("nwse-resize"),
+            Some(_) => Some("nesw-resize"),
+            None => self.point_in_lasso_selection(page, lx, ly).then_some("move"),
+        });
+        self.area.set_cursor_from_name(cursor);
     }
 
     /// Adds `id` to the Lasso selection, or removes it if already selected
@@ -2119,8 +2468,10 @@ impl Canvas {
     }
 
     /// Lifts every currently lasso-selected annotation on `page` out of the
-    /// model into a `LassoOp::Move`, so the group can be dragged as one unit.
-    fn lift_lasso_group(&self, page: usize) {
+    /// model into a `LassoOp::Move` (or, with `scale_corner`, a
+    /// `LassoOp::Scale` from that corner handle), so the group can be dragged
+    /// or resized as one unit.
+    fn lift_lasso_group(&self, page: usize, scale_corner: Option<usize>) {
         let mut st = self.state.borrow_mut();
         let Some((sel_page, ids)) = st.lasso_selected.clone() else {
             return;
@@ -2151,7 +2502,14 @@ impl Canvas {
             st.history.record(snapshot);
         }
         st.cache.remove(&page);
-        st.lasso_op = Some(LassoOp::Move { page, orig, lifted });
+        st.lasso_op = Some(match scale_corner {
+            Some(corner) => {
+                let bounds = union_bounds(&orig);
+                let uniform = orig.iter().any(|kind| !matches!(kind, AnnotationKind::Stroke(_) | AnnotationKind::Shape(_)));
+                LassoOp::Scale { page, orig, lifted, bounds, corner, uniform }
+            }
+            None => LassoOp::Move { page, orig, lifted },
+        });
     }
 
     fn update_lasso(&self, offset_x: f64, offset_y: f64) {
@@ -2172,8 +2530,21 @@ impl Canvas {
         let zoom = self.state.borrow().zoom;
 
         let mut st = self.state.borrow_mut();
+        let keep_proportions = st.shift;
         let State { doc, lasso_op, .. } = &mut *st;
         match lasso_op {
+            Some(LassoOp::Scale { page, orig, lifted, bounds, corner, uniform }) => {
+                let (pw, ph) =
+                    doc.as_ref().and_then(|d| d.pages.get(*page)).map(|p| (p.width, p.height)).unwrap_or(A4);
+                let corners = frame_corners(*bounds);
+                let handle = corners[*corner];
+                let anchor = corners[3 - *corner];
+                let pointer = (handle.0 + offset_x / zoom, handle.1 + offset_y / zoom);
+                let (sx, sy) = scale_factors(handle, anchor, pointer, *uniform || keep_proportions, (pw, ph));
+                for (annotation, orig_kind) in lifted.iter_mut().zip(orig.iter()) {
+                    annotation.kind = scale_annotation(orig_kind, anchor, sx, sy);
+                }
+            }
             Some(LassoOp::Rect { page, current, .. }) => {
                 if let Some((hit_page, lx, ly)) = current_hit
                     && hit_page == *page
@@ -2211,7 +2582,7 @@ impl Canvas {
             st.lasso_op.take()
         };
         match op {
-            Some(LassoOp::Move { page, lifted, .. }) => {
+            Some(LassoOp::Move { page, lifted, .. } | LassoOp::Scale { page, lifted, .. }) => {
                 let mut st = self.state.borrow_mut();
                 let ids: Vec<Uuid> = lifted.iter().map(|a| a.id).collect();
                 if let Some(p) = st.doc.as_mut().and_then(|d| d.pages.get_mut(page)) {
@@ -2227,6 +2598,7 @@ impl Canvas {
                 let (x1, y1) = current;
                 let rect = (x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs());
                 let mut st = self.state.borrow_mut();
+                let touching = st.select_touching;
                 let ids: Vec<Uuid> = st
                     .doc
                     .as_ref()
@@ -2234,7 +2606,10 @@ impl Canvas {
                     .map(|p| {
                         p.annotations
                             .iter()
-                            .filter(|a| rects_intersect(annotation_bounds(&a.kind), rect))
+                            .filter(|a| {
+                                let bounds = annotation_bounds(&a.kind);
+                                if touching { rects_intersect(bounds, rect) } else { rect_contains(rect, bounds) }
+                            })
                             .map(|a| a.id)
                             .collect()
                     })
@@ -2245,6 +2620,7 @@ impl Canvas {
             }
             Some(LassoOp::Freeform { page, points }) => {
                 let mut st = self.state.borrow_mut();
+                let touching = st.select_touching;
                 let ids: Vec<Uuid> = st
                     .doc
                     .as_ref()
@@ -2252,10 +2628,7 @@ impl Canvas {
                     .map(|p| {
                         p.annotations
                             .iter()
-                            .filter(|a| {
-                                let (x, y, w, h) = annotation_bounds(&a.kind);
-                                point_in_polygon((x + w / 2.0, y + h / 2.0), &points)
-                            })
+                            .filter(|a| polygon_selects(&points, annotation_bounds(&a.kind), touching))
                             .map(|a| a.id)
                             .collect()
                     })
@@ -2283,6 +2656,112 @@ impl Canvas {
             st.cache.remove(&page);
         }
         self.area.queue_draw();
+    }
+
+    /// The current selection as (page, ids): the Lasso group if there is one,
+    /// else the single box selected in plain Select mode.
+    fn selection(&self) -> Option<(usize, Vec<Uuid>)> {
+        let st = self.state.borrow();
+        match (&st.lasso_selected, st.selected) {
+            (Some((page, ids)), _) => Some((*page, ids.clone())),
+            (None, Some((page, id))) => Some((page, vec![id])),
+            (None, None) => None,
+        }
+    }
+
+    /// How many annotations are selected right now.
+    pub fn selection_count(&self) -> usize {
+        self.selection().map_or(0, |(_, ids)| ids.len())
+    }
+
+    /// Deletes whatever is selected (one undo entry).
+    pub fn delete_selection(&self) {
+        if self.state.borrow().lasso_selected.is_some() {
+            self.delete_lasso_selected();
+        } else {
+            self.delete_selected();
+        }
+    }
+
+    /// Recolors and/or re-widths the selection (one undo entry): strokes and
+    /// shapes take both, text boxes the color. Markdown, LaTeX and image
+    /// boxes have neither and are left alone.
+    pub fn restyle_selection(&self, color: Option<Color>, width: Option<f64>) {
+        let Some((page, ids)) = self.selection() else {
+            return;
+        };
+        let restyled: Vec<(Uuid, AnnotationKind)> = {
+            let st = self.state.borrow();
+            st.doc
+                .as_ref()
+                .and_then(|d| d.pages.get(page))
+                .map(|p| {
+                    p.annotations
+                        .iter()
+                        .filter(|a| ids.contains(&a.id))
+                        .filter_map(|a| {
+                            let kind = restyle_kind(&a.kind, color, width);
+                            (kind != a.kind).then_some((a.id, kind))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        if restyled.is_empty() {
+            return;
+        }
+        self.record_change();
+        {
+            let mut st = self.state.borrow_mut();
+            if let Some(p) = st.doc.as_mut().and_then(|d| d.pages.get_mut(page)) {
+                for (id, kind) in restyled {
+                    if let Some(annotation) = p.annotations.iter_mut().find(|a| a.id == id) {
+                        annotation.kind = kind;
+                    }
+                }
+            }
+            st.cache.remove(&page);
+        }
+        self.area.queue_draw();
+    }
+
+    /// Scrolls so that page `index` sits at the top of the viewport.
+    pub fn scroll_to_page(&self, index: usize) {
+        let top = {
+            let st = self.state.borrow();
+            let Some(doc) = st.doc.as_ref() else {
+                return;
+            };
+            let z = st.zoom;
+            doc.pages.iter().take(index).map(|p| p.height * z + PAGE_GAP).sum::<f64>()
+        };
+        // Half a gap of backdrop stays visible above the page.
+        self.root.vadjustment().set_value(top + PAGE_GAP / 2.0);
+    }
+
+    /// Copy of page `index` as it is right now (for change detection).
+    pub fn page_snapshot(&self, index: usize) -> Option<Page> {
+        self.state.borrow().doc.as_ref()?.pages.get(index).cloned()
+    }
+
+    /// Whether page `index` still equals `page`.
+    pub fn page_matches(&self, index: usize, page: &Page) -> bool {
+        self.state.borrow().doc.as_ref().and_then(|d| d.pages.get(index)) == Some(page)
+    }
+
+    /// Renders page `index` (background plus annotations) `width` pixels wide,
+    /// outside the canvas's own raster cache. PDF pages go through the
+    /// sandboxed render worker like on the canvas itself.
+    pub fn render_page_thumbnail(&self, index: usize, width: i32) -> Option<cairo::ImageSurface> {
+        let st = self.state.borrow();
+        let page = st.doc.as_ref()?.pages.get(index)?;
+        if width <= 0 || page.width <= 0.0 {
+            return None;
+        }
+        let zoom = width as f64 / page.width;
+        let height = (page.height * zoom).ceil() as i32;
+        let mut scratch = HashMap::new();
+        page_surface(st.pdf.as_ref(), &mut scratch, index, page, zoom, width, height)
     }
 
     /// Which shape a new Lasso-tool drag builds (rectangle marquee or freeform).
@@ -2322,7 +2801,13 @@ impl Canvas {
             if let Some(page) = st.doc.as_mut().and_then(|d| d.pages.get_mut(page_index)) {
                 page.annotations.push(ds.annotation);
             }
-            st.selected = Some((page_index, id));
+            // The Lasso tool tracks its selection as a group, even of one.
+            if st.tool == Tool::Lasso {
+                st.selected = None;
+                st.lasso_selected = Some((page_index, vec![id]));
+            } else {
+                st.selected = Some((page_index, id));
+            }
             st.cache.remove(&page_index);
             drop(st);
             self.area.queue_draw();
@@ -2370,16 +2855,26 @@ impl Canvas {
                     };
                     let mut model = Box::new(PenModel::new((lx, ly)));
                     let points = model.feed(ModelerInputEventType::Down, (lx, ly), 0.0);
-                    Draw::Stroke { page, points, color, width, model }
+                    Draw::Stroke { page, points, color, width, model, marker: tool == Tool::Marker }
                 }
-                Tool::Shape => Draw::Shape {
-                    page,
-                    shape: st.shape_kind,
-                    start: (lx, ly),
-                    end: (lx, ly),
-                    color: st.shape_color,
-                    width: st.shape_width,
-                },
+                Tool::Shape => {
+                    // A shape starts on the grid; where it ends is free, so
+                    // its size is whatever was dragged.
+                    let page_size = st.doc.as_ref().and_then(|d| d.pages.get(page)).map(|p| (p.width, p.height));
+                    let start = match (st.snap.enabled && !st.alt, page_size) {
+                        (true, Some(page_size)) => st.snap.point((lx, ly), page_size),
+                        _ => (lx, ly),
+                    };
+                    Draw::Shape {
+                        page,
+                        shape: st.shape_kind,
+                        origin: (lx, ly),
+                        start,
+                        end: start,
+                        color: st.shape_color,
+                        width: st.shape_width,
+                    }
+                }
                 _ => Draw::Erase {
                     baseline: st.doc.as_ref().map(|d| d.pages.clone()).unwrap_or_default(),
                     changed: false,
@@ -2426,10 +2921,18 @@ impl Canvas {
                 }
             }
             Act::Shape(page) => {
-                if let Some((lx, ly)) = self.clamped_local(page, wx, wy)
-                    && let Some(Draw::Shape { end, .. }) = self.state.borrow_mut().draw_op.as_mut()
+                if let Some(pointer) = self.clamped_local(page, wx, wy)
+                    && let Some(page_size) = self.page_size(page)
                 {
-                    *end = (lx, ly);
+                    let mut st = self.state.borrow_mut();
+                    let rule = ShapeRule {
+                        equal_sides: st.shape_regular || st.shift,
+                        angle_steps: st.shift,
+                        axis_lock: (st.snap.enabled && !st.alt).then(|| st.snap.size.clamp(6.0, 12.0)),
+                    };
+                    if let Some(Draw::Shape { shape, origin, start, end, .. }) = st.draw_op.as_mut() {
+                        *end = constrain_shape_end(*shape, *origin, *start, pointer, rule, page_size);
+                    }
                 }
             }
             Act::Erase => {
@@ -2474,7 +2977,7 @@ impl Canvas {
             return;
         };
         match op {
-            Draw::Stroke { page, mut points, color, width, mut model } => {
+            Draw::Stroke { page, mut points, color, width, mut model, marker } => {
                 let raw = model.started.elapsed().as_secs_f64();
                 let time = model.cap_time(raw).max(model.last_time + 1e-4);
                 let pos = model.last_pos;
@@ -2482,10 +2985,24 @@ impl Canvas {
                 if points.is_empty() {
                     return;
                 }
+                // A stroke meant as a straight line (an underline, a margin
+                // rule) becomes one. Pen lines also move onto the grid;
+                // highlighter lines stay where they were drawn, since they
+                // are there to cover something that already has a position.
+                let (straighten, grid) = {
+                    let st = self.state.borrow();
+                    (st.straighten && !st.alt, (st.snap.enabled && !st.alt && !marker).then_some(st.snap))
+                };
+                if straighten
+                    && let Some(page_size) = self.page_size(page)
+                    && let Some(line) = straighten_stroke(&points, grid, page_size)
+                {
+                    points = line;
+                }
                 self.record_change();
                 self.push_annotation(page, AnnotationKind::Stroke(StrokeAnnotation { points, color, width }));
             }
-            Draw::Shape { page, shape, start, end, color, width } => {
+            Draw::Shape { page, shape, start, end, color, width, .. } => {
                 // Ignore accidental zero-size shapes.
                 if (start.0 - end.0).abs() < 1.0 && (start.1 - end.1).abs() < 1.0 {
                     return;
@@ -2528,7 +3045,7 @@ impl Canvas {
     pub fn insert_image_bytes(&self, bytes: Vec<u8>) -> anyhow::Result<()> {
         let bytes: std::sync::Arc<[u8]> = bytes.into();
         let pixbuf = cached_pixbuf(&bytes)
-            .ok_or_else(|| anyhow::anyhow!("Das Bild konnte nicht dekodiert werden."))?;
+            .ok_or_else(|| anyhow::anyhow!("The image could not be decoded."))?;
 
         let (page, pw, ph) = {
             let st = self.state.borrow();
@@ -2538,14 +3055,14 @@ impl Canvas {
                 .as_ref()
                 .and_then(|d| d.pages.get(current))
                 .map(|p| (p.width, p.height))
-                .ok_or_else(|| anyhow::anyhow!("Kein Dokument geöffnet."))?;
+                .ok_or_else(|| anyhow::anyhow!("No document is open."))?;
             (current, pw, ph)
         };
 
         // CSS pixel -> PDF point (96 dpi -> 72 pt/inch).
         let (mut w, mut h) = (pixbuf.width() as f64 * 0.75, pixbuf.height() as f64 * 0.75);
         if w <= 0.0 || h <= 0.0 {
-            anyhow::bail!("Das Bild ist leer.");
+            anyhow::bail!("The image is empty.");
         }
         let scale = (IMAGE_INSERT_MAX_FRACTION * pw / w)
             .min(IMAGE_INSERT_MAX_FRACTION * ph / h)
@@ -2553,17 +3070,15 @@ impl Canvas {
         w *= scale;
         h *= scale;
 
+        // Centered, then onto the grid (still fully on the page).
+        let (mut x, mut y) = ((pw - w) / 2.0, (ph - h) / 2.0);
+        if let Some(grid) = self.active_snap() {
+            x = grid.coord(x, (pw - w).max(0.0));
+            y = grid.coord(y, (ph - h).max(0.0));
+        }
+
         self.record_change();
-        self.push_annotation(
-            page,
-            AnnotationKind::Image(ImageAnnotation {
-                x: (pw - w) / 2.0,
-                y: (ph - h) / 2.0,
-                width: w,
-                height: h,
-                bytes,
-            }),
-        );
+        self.push_annotation(page, AnnotationKind::Image(ImageAnnotation { x, y, width: w, height: h, bytes }));
         {
             let mut st = self.state.borrow_mut();
             let id = st
@@ -2573,7 +3088,13 @@ impl Canvas {
                 .and_then(|p| p.annotations.last())
                 .map(|a| a.id);
             if let Some(id) = id {
-                st.selected = Some((page, id));
+                // The Lasso tool tracks its selection as a group, even of one.
+                if st.tool == Tool::Lasso {
+                    st.selected = None;
+                    st.lasso_selected = Some((page, vec![id]));
+                } else {
+                    st.selected = Some((page, id));
+                }
             }
         }
         self.area.queue_draw();
@@ -2591,7 +3112,7 @@ impl Canvas {
             Tool::Text => text_cursor((text_line_height(text_size) * z).round() as i32),
             Tool::Eraser => circle_cursor((eraser_width * z).round() as i32),
             Tool::Pen | Tool::Marker | Tool::Shape => plus_cursor(),
-            Tool::Select | Tool::Lasso | Tool::Markdown | Tool::Latex | Tool::Pages => None,
+            Tool::Select | Tool::Lasso | Tool::Markdown | Tool::Latex => None,
         };
         self.area.set_cursor(cursor.as_ref());
     }
@@ -2605,6 +3126,232 @@ impl Canvas {
         self.area.set_content_height(h as i32);
         self.area.queue_draw();
         self.recompute_current();
+    }
+}
+
+/// The frame around the Lasso selection on `page`, if there is one there.
+fn lasso_selection_bounds(st: &State, page: usize) -> Option<(f64, f64, f64, f64)> {
+    let (sel_page, ids) = st.lasso_selected.as_ref()?;
+    if *sel_page != page {
+        return None;
+    }
+    let annotations = &st.doc.as_ref()?.pages.get(page)?.annotations;
+    union_rects(annotations.iter().filter(|a| ids.contains(&a.id)).map(|a| annotation_bounds(&a.kind)))
+}
+
+/// The corners of an (x, y, w, h) frame: top-left, top-right, bottom-left,
+/// bottom-right - so corner `i`'s opposite is corner `3 - i`.
+fn frame_corners((x, y, w, h): (f64, f64, f64, f64)) -> [(f64, f64); 4] {
+    [(x, y), (x + w, y), (x, y + h), (x + w, y + h)]
+}
+
+/// Horizontal and vertical scale for a resize that drags `handle` to
+/// `pointer` while `anchor` (the opposite corner) stays put. The result
+/// never flips the frame, never shrinks it below `MIN_SCALE`, and keeps it
+/// on a `page`-sized page. `uniform` scales both axes by the same factor.
+fn scale_factors(
+    handle: (f64, f64),
+    anchor: (f64, f64),
+    pointer: (f64, f64),
+    uniform: bool,
+    page: (f64, f64),
+) -> (f64, f64) {
+    // One axis: the wanted factor, and the largest one that stays on the
+    // page. A frame with no extent along the axis (a straight line) can't be
+    // scaled along it at all.
+    let axis = |handle: f64, anchor: f64, pointer: f64, max: f64| -> Option<(f64, f64)> {
+        let span = handle - anchor;
+        if span.abs() < 1e-6 {
+            return None;
+        }
+        let room = if span > 0.0 { max - anchor } else { anchor };
+        Some((((pointer - anchor) / span).max(MIN_SCALE), (room / span.abs()).max(MIN_SCALE)))
+    };
+    let x = axis(handle.0, anchor.0, pointer.0, page.0);
+    let y = axis(handle.1, anchor.1, pointer.1, page.1);
+    if uniform {
+        let wanted = match (x, y) {
+            (Some((sx, _)), Some((sy, _))) => sx.max(sy),
+            (Some((s, _)), None) | (None, Some((s, _))) => s,
+            (None, None) => 1.0,
+        };
+        let limit = x.map_or(f64::MAX, |(_, limit)| limit).min(y.map_or(f64::MAX, |(_, limit)| limit));
+        let s = wanted.min(limit);
+        (s, s)
+    } else {
+        (x.map_or(1.0, |(s, limit)| s.min(limit)), y.map_or(1.0, |(s, limit)| s.min(limit)))
+    }
+}
+
+/// Returns a copy of `kind` scaled by `(sx, sy)` away from the fixed point
+/// `anchor`. Strokes and shapes stretch freely (their line width stays);
+/// text, formulas and images take `sx` for both axes - callers scale those
+/// uniformly (see `LassoOp::Scale::uniform`).
+fn scale_annotation(kind: &AnnotationKind, anchor: (f64, f64), sx: f64, sy: f64) -> AnnotationKind {
+    let (ax, ay) = anchor;
+    let map = |x: f64, y: f64| (ax + (x - ax) * sx, ay + (y - ay) * sy);
+    match kind {
+        AnnotationKind::Text(t) => {
+            let mut t = t.clone();
+            (t.x, t.y) = map(t.x, t.y);
+            t.size = (t.size * sx).clamp(TEXT_MIN_SIZE, TEXT_MAX_SIZE);
+            AnnotationKind::Text(t)
+        }
+        AnnotationKind::Stroke(s) => {
+            let mut s = s.clone();
+            for p in &mut s.points {
+                *p = map(p.0, p.1);
+            }
+            AnnotationKind::Stroke(s)
+        }
+        AnnotationKind::Shape(s) => {
+            let mut s = s.clone();
+            (s.x0, s.y0) = map(s.x0, s.y0);
+            (s.x1, s.y1) = map(s.x1, s.y1);
+            AnnotationKind::Shape(s)
+        }
+        AnnotationKind::Markdown(m) => {
+            let mut m = m.clone();
+            (m.x, m.y) = map(m.x, m.y);
+            m.size = (m.size * sx).clamp(TEXT_MIN_SIZE, TEXT_MAX_SIZE);
+            AnnotationKind::Markdown(m)
+        }
+        AnnotationKind::Latex(l) => {
+            let mut l = l.clone();
+            (l.x, l.y) = map(l.x, l.y);
+            l.size = (l.size * sx).clamp(LATEX_MIN_SIZE, LATEX_MAX_SIZE);
+            AnnotationKind::Latex(l)
+        }
+        AnnotationKind::Image(img) => {
+            let mut img = img.clone();
+            (img.x, img.y) = map(img.x, img.y);
+            let s = sx.max(IMAGE_MIN_SIDE / img.width.min(img.height).max(1e-6));
+            img.width *= s;
+            img.height *= s;
+            AnnotationKind::Image(img)
+        }
+    }
+}
+
+/// How the pointer's position is bent into a shape's end point.
+#[derive(Clone, Copy, Default)]
+struct ShapeRule {
+    /// Rectangles become squares, ellipses circles.
+    equal_sides: bool,
+    /// Lines turn in 45° steps.
+    angle_steps: bool,
+    /// Lines that end within this many points of horizontal/vertical (and
+    /// are flat enough to be meant that way) become exactly that. Only the
+    /// direction changes - never how long the line is.
+    axis_lock: Option<f64>,
+}
+
+/// Where a shape that starts at `start` and is dragged to `pointer` ends
+/// under `rule`, kept on a `page`-sized page. `origin` is where the drag
+/// really began (`start` may have moved onto the grid since): whether a line
+/// was meant to be horizontal or vertical is read off the stroke of the
+/// hand, origin to pointer, not off the corrected start.
+fn constrain_shape_end(
+    shape: ShapeKind,
+    origin: (f64, f64),
+    start: (f64, f64),
+    pointer: (f64, f64),
+    rule: ShapeRule,
+    page: (f64, f64),
+) -> (f64, f64) {
+    let (dx, dy) = (pointer.0 - start.0, pointer.1 - start.1);
+    // Space left on the page from `start` in the direction of `d`.
+    let room = |start: f64, d: f64, max: f64| if d >= 0.0 { max - start } else { start };
+    match shape {
+        ShapeKind::Line => {
+            if rule.angle_steps {
+                let step = std::f64::consts::FRAC_PI_4;
+                let angle = (dy.atan2(dx) / step).round() * step;
+                let (ux, uy) = (angle.cos(), angle.sin());
+                // Shorten rather than bend a line that would leave the page.
+                let mut len = dx.hypot(dy);
+                if ux.abs() > 1e-9 {
+                    len = len.min(room(start.0, ux, page.0) / ux.abs());
+                }
+                if uy.abs() > 1e-9 {
+                    len = len.min(room(start.1, uy, page.1) / uy.abs());
+                }
+                return (start.0 + len * ux, start.1 + len * uy);
+            }
+            // "Flat enough": under about 14 degrees, so a short line drawn
+            // at a slant on purpose is left alone.
+            let (hx, hy) = ((pointer.0 - origin.0).abs(), (pointer.1 - origin.1).abs());
+            match rule.axis_lock {
+                Some(tolerance) if hy <= tolerance && hx >= 4.0 * hy => (pointer.0, start.1),
+                Some(tolerance) if hx <= tolerance && hy >= 4.0 * hx => (start.0, pointer.1),
+                _ => pointer,
+            }
+        }
+        ShapeKind::Rectangle | ShapeKind::Ellipse => {
+            if !rule.equal_sides {
+                return pointer;
+            }
+            let side = dx.abs().max(dy.abs()).min(room(start.0, dx, page.0)).min(room(start.1, dy, page.1)).max(0.0);
+            (start.0 + side.copysign(dx), start.1 + side.copysign(dy))
+        }
+    }
+}
+
+/// How far a stroke of the given length may stray from a straight line and
+/// still be taken as one: a hand-drawn line drifts more the longer it gets.
+fn straight_tolerance(length: f64) -> f64 {
+    (length * 0.04).clamp(4.0, 10.0)
+}
+
+/// If `points` trace a (nearly) horizontal or vertical line, that line as
+/// two points - exactly straight, as long as it was drawn, in the direction
+/// it was drawn. With `grid`, it also moves onto the nearest grid line (the
+/// coordinate across the line snaps; its length does not change).
+fn straighten_stroke(points: &[(f64, f64)], grid: Option<SnapGrid>, page: (f64, f64)) -> Option<Vec<(f64, f64)>> {
+    let (first, last) = (*points.first()?, *points.last()?);
+    let (x, y, w, h) = bounds_of_points(points);
+    let n = points.len() as f64;
+    if w >= STRAIGHT_MIN_LENGTH && h <= straight_tolerance(w) {
+        let mean = points.iter().map(|p| p.1).sum::<f64>() / n;
+        let line_y = grid.map_or(mean, |g| g.coord(mean, page.1));
+        let (from, to) = if first.0 <= last.0 { (x, x + w) } else { (x + w, x) };
+        Some(vec![(from, line_y), (to, line_y)])
+    } else if h >= STRAIGHT_MIN_LENGTH && w <= straight_tolerance(h) {
+        let mean = points.iter().map(|p| p.0).sum::<f64>() / n;
+        let line_x = grid.map_or(mean, |g| g.coord(mean, page.0));
+        let (from, to) = if first.1 <= last.1 { (y, y + h) } else { (y + h, y) };
+        Some(vec![(line_x, from), (line_x, to)])
+    } else {
+        None
+    }
+}
+
+/// `kind` with a new color and/or stroke width where the kind has one. Each
+/// stroke and shape keeps its own opacity, so recoloring a highlighter stroke
+/// leaves it translucent.
+fn restyle_kind(kind: &AnnotationKind, color: Option<Color>, width: Option<f64>) -> AnnotationKind {
+    let tint = |old: Color| color.map_or(old, |new| Color { a: old.a, ..new });
+    match kind {
+        AnnotationKind::Stroke(s) => AnnotationKind::Stroke(StrokeAnnotation {
+            color: tint(s.color),
+            width: width.unwrap_or(s.width),
+            ..s.clone()
+        }),
+        AnnotationKind::Shape(s) => AnnotationKind::Shape(ShapeAnnotation {
+            color: tint(s.color),
+            width: width.unwrap_or(s.width),
+            ..s.clone()
+        }),
+        AnnotationKind::Text(t) => {
+            let mut t = t.clone();
+            if let Some(color) = color {
+                for run in &mut t.runs {
+                    run.style.color = color;
+                }
+            }
+            AnnotationKind::Text(t)
+        }
+        other => other.clone(),
     }
 }
 
@@ -2775,7 +3522,6 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) {
         cache,
         place_kind,
         editing,
-        current,
         dragging,
         selected,
         draw_op,
@@ -2787,7 +3533,6 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) {
         return;
     };
     let z = *zoom;
-    let current = *current;
     let overlay = Overlay {
         place_kind: *place_kind,
         editing: editing.as_ref(),
@@ -2815,14 +3560,8 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) {
             let _ = ctx.paint();
 
             ctx.rectangle(x, y, pw, ph);
-            if i == current {
-                let (r, g, b, a) = BOX_ACTIVE;
-                ctx.set_source_rgba(r, g, b, a);
-                ctx.set_line_width(1.5);
-            } else {
-                ctx.set_source_rgba(0.0, 0.0, 0.0, 0.35);
-                ctx.set_line_width(1.0);
-            }
+            ctx.set_source_rgba(0.0, 0.0, 0.0, 0.35);
+            ctx.set_line_width(1.0);
             let _ = ctx.stroke();
 
             let _ = ctx.save();
@@ -2907,18 +3646,21 @@ fn page_surface(
     {
         let c = cairo::Context::new(&surface).ok()?;
         match &page.kind {
-            PageKind::Pdf { page_index } => {
+            PageKind::Pdf { page_index, source } => {
                 // poppler draws no page background, so lay down white first
                 // (also the fallback if the sandboxed worker fails to render
                 // for any reason - e.g. a malformed page).
                 c.set_source_rgb(1.0, 1.0, 1.0);
                 let _ = c.paint();
                 if let Some(pdf) = pdf
-                    && let Ok(rendered) = pdf.render_page_argb(*page_index, pw, ph, zoom)
+                    && let Ok(rendered) = pdf.render_page_argb(*source, *page_index, pw, ph, zoom)
                 {
                     let _ = c.set_source_surface(&rendered, 0.0, 0.0);
                     let _ = c.paint();
                 }
+                // The worker's raster is already at pixel size; everything
+                // drawn after it (the annotations) is in page points.
+                c.scale(zoom, zoom);
             }
             PageKind::Blank { color, pattern, pattern_spacing } => {
                 let Color { r, g, b, a } = *color;
@@ -2941,20 +3683,21 @@ fn page_surface(
 /// page becomes one PDF page at its own size (in PDF points, so no zoom/
 /// scale is applied - unlike `page_surface`, which rasterizes for on-screen
 /// display). Any `PageKind::Pdf` page is rendered straight from `doc`'s own
-/// embedded PDF bytes via a local poppler handle.
+/// embedded PDF bytes via local poppler handles (one per embedded PDF).
 ///
 /// Must only ever run inside the already-sandboxed export worker (see
 /// `engine::pdf_worker::run_export_worker`) - unlike the rest of the app,
 /// this parses untrusted PDF bytes directly, with none of the IPC-based
 /// isolation `engine::pdf::PdfDocument` gives the main process.
 pub(crate) fn render_document_to_pdf_local(doc: &Document, path: &std::path::Path) -> anyhow::Result<()> {
-    let poppler_doc = match &doc.source {
-        Some(src) => {
+    let poppler_docs = doc
+        .sources()
+        .map(|src| {
             let bytes = gtk::glib::Bytes::from_owned(src.bytes.clone());
-            Some(poppler::Document::from_bytes(&bytes, None).map_err(|e| anyhow::anyhow!("could not open embedded PDF: {e}"))?)
-        }
-        None => None,
-    };
+            poppler::Document::from_bytes(&bytes, None)
+                .map_err(|e| anyhow::anyhow!("could not open embedded PDF {}: {e}", src.name))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
 
     let first = doc.pages.first().ok_or_else(|| anyhow::anyhow!("document has no pages"))?;
     let surface = cairo::PdfSurface::new(first.width, first.height, path)?;
@@ -2965,11 +3708,11 @@ pub(crate) fn render_document_to_pdf_local(doc: &Document, path: &std::path::Pat
         }
         let c = cairo::Context::new(&surface)?;
         match &page.kind {
-            PageKind::Pdf { page_index } => {
+            PageKind::Pdf { page_index, source } => {
                 // poppler draws no page background, so lay down white first.
                 c.set_source_rgb(1.0, 1.0, 1.0);
                 c.paint()?;
-                if let Some(poppler_page) = poppler_doc.as_ref().and_then(|d| d.page(*page_index as i32)) {
+                if let Some(poppler_page) = poppler_docs.get(*source).and_then(|d| d.page(*page_index as i32)) {
                     poppler_page.render(&c);
                 }
             }
@@ -3926,10 +4669,13 @@ fn clamp_translate(bx: f64, by: f64, bw: f64, bh: f64, dx: f64, dy: f64, pw: f64
 /// Combined bounding box (x, y, w, h) of several annotation kinds, e.g. for
 /// clamping a Lasso group-move so the whole group stays on the page.
 fn union_bounds(kinds: &[AnnotationKind]) -> (f64, f64, f64, f64) {
-    let mut iter = kinds.iter().map(annotation_bounds);
-    let Some((x0, y0, w0, h0)) = iter.next() else {
-        return (0.0, 0.0, 0.0, 0.0);
-    };
+    union_rects(kinds.iter().map(annotation_bounds)).unwrap_or((0.0, 0.0, 0.0, 0.0))
+}
+
+/// The smallest (x, y, w, h) rectangle around all of `rects`; `None` for none.
+fn union_rects(rects: impl IntoIterator<Item = (f64, f64, f64, f64)>) -> Option<(f64, f64, f64, f64)> {
+    let mut iter = rects.into_iter();
+    let (x0, y0, w0, h0) = iter.next()?;
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (x0, y0, x0 + w0, y0 + h0);
     for (x, y, w, h) in iter {
         min_x = min_x.min(x);
@@ -3937,7 +4683,29 @@ fn union_bounds(kinds: &[AnnotationKind]) -> (f64, f64, f64, f64) {
         max_x = max_x.max(x + w);
         max_y = max_y.max(y + h);
     }
-    (min_x, min_y, max_x - min_x, max_y - min_y)
+    Some((min_x, min_y, max_x - min_x, max_y - min_y))
+}
+
+/// Whether (x, y, w, h) rectangle `outer` holds all of `inner`.
+fn rect_contains(outer: (f64, f64, f64, f64), inner: (f64, f64, f64, f64)) -> bool {
+    let (ox, oy, ow, oh) = outer;
+    let (ix, iy, iw, ih) = inner;
+    ix >= ox && iy >= oy && ix + iw <= ox + ow && iy + ih <= oy + oh
+}
+
+/// Whether a freeform lasso traced along `path` selects an object with the
+/// given bounds: with `touching`, as soon as the two overlap anywhere (as
+/// far as corners, center and path points can tell); otherwise only when
+/// the whole frame lies inside the path.
+fn polygon_selects(path: &[(f64, f64)], bounds: (f64, f64, f64, f64), touching: bool) -> bool {
+    let (x, y, w, h) = bounds;
+    let corners = frame_corners(bounds);
+    if !touching {
+        return corners.iter().all(|&corner| point_in_polygon(corner, path));
+    }
+    corners.iter().any(|&corner| point_in_polygon(corner, path))
+        || point_in_polygon((x + w / 2.0, y + h / 2.0), path)
+        || path.iter().any(|&(px, py)| px >= x && px <= x + w && py >= y && py <= y + h)
 }
 
 /// Whether two (x, y, w, h) rectangles overlap.
@@ -4231,16 +4999,18 @@ fn draw_overlay(c: &cairo::Context, page: &Page, index: usize, zoom: f64, overla
         stroke_box(c, x, y, w, h, zoom, BOX_ACTIVE);
     }
 
-    // Selection handles for every Lasso-selected annotation.
+    // The Lasso selection: one frame with resize handles around the lot,
+    // plus a faint box per object when there are several.
     if let Some((sel_page, ids)) = overlay.lasso_selected
         && *sel_page == index
     {
-        for id in ids {
-            if let Some(annotation) = page.annotations.iter().find(|a| a.id == *id) {
-                let (x, y, w, h) = annotation_bounds(&annotation.kind);
-                stroke_selection_handles(c, x, y, w, h, zoom);
-            }
-        }
+        let boxes: Vec<(f64, f64, f64, f64)> = page
+            .annotations
+            .iter()
+            .filter(|a| ids.contains(&a.id))
+            .map(|a| annotation_bounds(&a.kind))
+            .collect();
+        stroke_selection_group(c, &boxes, zoom);
     }
 
     // The in-progress Lasso gesture: a rect/freeform marquee, or the group being dragged.
@@ -4262,12 +5032,14 @@ fn draw_overlay(c: &cairo::Context, page: &Page, index: usize, zoom: f64, overla
                 c.close_path();
                 let _ = c.stroke();
             }
-            LassoOp::Move { page: op_page, lifted, .. } if *op_page == index => {
+            LassoOp::Move { page: op_page, lifted, .. } | LassoOp::Scale { page: op_page, lifted, .. }
+                if *op_page == index =>
+            {
                 for annotation in lifted {
                     draw_annotation(c, &annotation.kind);
-                    let (x, y, w, h) = annotation_bounds(&annotation.kind);
-                    stroke_selection_handles(c, x, y, w, h, zoom);
                 }
+                let boxes: Vec<(f64, f64, f64, f64)> = lifted.iter().map(|a| annotation_bounds(&a.kind)).collect();
+                stroke_selection_group(c, &boxes, zoom);
             }
             _ => {}
         }
@@ -4276,7 +5048,7 @@ fn draw_overlay(c: &cairo::Context, page: &Page, index: usize, zoom: f64, overla
     // Live preview of the in-progress pen stroke or shape.
     if let Some(draw) = overlay.drawing {
         match draw {
-            Draw::Stroke { page, points, color, width, model } if *page == index => {
+            Draw::Stroke { page, points, color, width, model, .. } if *page == index => {
                 if model.prediction.is_empty() {
                     draw_stroke(c, points, *color, *width);
                 } else {
@@ -4285,7 +5057,7 @@ fn draw_overlay(c: &cairo::Context, page: &Page, index: usize, zoom: f64, overla
                     draw_stroke(c, &with_tail, *color, *width);
                 }
             }
-            Draw::Shape { page, shape, start, end, color, width } if *page == index => {
+            Draw::Shape { page, shape, start, end, color, width, .. } if *page == index => {
                 draw_shape(
                     c,
                     &ShapeAnnotation {
@@ -4326,6 +5098,35 @@ fn stroke_selection_handles(c: &cairo::Context, x: f64, y: f64, w: f64, h: f64, 
         c.rectangle(hx - half, hy - half, 2.0 * half, 2.0 * half);
     }
     let _ = c.fill();
+}
+
+/// The frame of a multi-object selection: a faint box per object when there
+/// are several, and around all of them one frame with a resize handle on
+/// each corner.
+fn stroke_selection_group(c: &cairo::Context, boxes: &[(f64, f64, f64, f64)], zoom: f64) {
+    let Some(frame) = union_rects(boxes.iter().copied()) else {
+        return;
+    };
+    let (r, g, b, _) = BOX_ACTIVE;
+    if boxes.len() > 1 {
+        for &(x, y, w, h) in boxes {
+            stroke_box(c, x, y, w, h, zoom, (r, g, b, 0.45));
+        }
+    }
+    let (x, y, w, h) = frame;
+    c.set_source_rgba(r, g, b, 1.0);
+    c.set_line_width(1.5 / zoom);
+    c.rectangle(x, y, w, h);
+    let _ = c.stroke();
+
+    let half = HANDLE_HALF / zoom;
+    for (hx, hy) in frame_corners(frame) {
+        c.rectangle(hx - half, hy - half, 2.0 * half, 2.0 * half);
+        c.set_source_rgb(1.0, 1.0, 1.0);
+        let _ = c.fill_preserve();
+        c.set_source_rgba(r, g, b, 1.0);
+        let _ = c.stroke();
+    }
 }
 
 fn draw_caret(c: &cairo::Context, ed: &TextEdit, l: &TextLayout, zoom: f64) {
@@ -4605,8 +5406,213 @@ mod tests {
         assert!(non_white > 0, "text should render as dark pixels on the white page");
     }
 
+    /// Annotations baked into a zoomed page raster must scale with the page -
+    /// on PDF pages too, not just blank ones: a shape at (100, 100)..(140, 140)
+    /// pt at zoom 2 belongs at pixels (200, 200)..(280, 280).
+    #[test]
+    fn pdf_page_annotations_scale_with_zoom() {
+        let page = Page {
+            kind: PageKind::Pdf { page_index: 0, source: 0 },
+            width: 200.0,
+            height: 200.0,
+            annotations: vec![Annotation {
+                id: Uuid::new_v4(),
+                kind: AnnotationKind::Shape(ShapeAnnotation {
+                    shape: ShapeKind::Line,
+                    x0: 100.0,
+                    y0: 120.0,
+                    x1: 140.0,
+                    y1: 120.0,
+                    color: Color::BLACK,
+                    width: 6.0,
+                }),
+            }],
+        };
+        let mut cache = HashMap::new();
+        let mut surface = page_surface(None, &mut cache, 0, &page, 2.0, 400, 400).unwrap();
+        drop(cache);
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let dark = |x: usize, y: usize| data[y * stride + x * 4] < 0x80;
+        assert!(dark(240, 240), "line should be drawn at the zoomed position");
+        assert!(!dark(120, 120), "line must not be drawn at the unzoomed position");
+    }
+
     /// A tiny valid PNG (solid dark square), generated via cairo so the test
     /// needs no fixture file.
+    #[test]
+    fn snap_grid_rounds_to_the_nearest_line_and_stays_on_the_page() {
+        let grid = SnapGrid { enabled: true, size: 10.0, offset: 0.0 };
+        assert_eq!(grid.coord(14.9, 100.0), 10.0);
+        assert_eq!(grid.coord(15.1, 100.0), 20.0);
+        // The line past the page edge is out of reach: one line back.
+        assert_eq!(grid.coord(97.0, 95.0), 90.0);
+        assert_eq!(grid.point((3.0, 26.0), (100.0, 100.0)), (0.0, 30.0));
+
+        // The offset shifts every line.
+        let shifted = SnapGrid { enabled: true, size: 10.0, offset: 4.0 };
+        assert_eq!(shifted.coord(11.0, 100.0), 14.0);
+        assert_eq!(shifted.coord(1.0, 100.0), 4.0);
+    }
+
+    #[test]
+    fn rect_contains_needs_the_whole_inner_rect() {
+        let outer = (0.0, 0.0, 10.0, 10.0);
+        assert!(rect_contains(outer, (2.0, 2.0, 3.0, 3.0)));
+        assert!(rect_contains(outer, outer));
+        assert!(!rect_contains(outer, (8.0, 2.0, 3.0, 3.0)), "sticks out on the right");
+    }
+
+    #[test]
+    fn polygon_selects_touching_versus_enclosed() {
+        let square = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        let inside = (2.0, 2.0, 3.0, 3.0);
+        let straddling = (8.0, 2.0, 6.0, 3.0);
+        let outside = (20.0, 20.0, 3.0, 3.0);
+        assert!(polygon_selects(&square, inside, false));
+        assert!(polygon_selects(&square, inside, true));
+        assert!(!polygon_selects(&square, straddling, false));
+        assert!(polygon_selects(&square, straddling, true));
+        assert!(!polygon_selects(&square, outside, true));
+        // An object bigger than the lasso drawn inside it is still touched.
+        assert!(polygon_selects(&square, (-5.0, -5.0, 30.0, 30.0), true));
+    }
+
+    #[test]
+    fn scale_factors_follow_the_dragged_corner() {
+        let page = (1000.0, 1000.0);
+        // Frame (100,100)-(200,150), dragging the bottom-right corner.
+        let (handle, anchor) = ((200.0, 150.0), (100.0, 100.0));
+        assert_eq!(scale_factors(handle, anchor, (300.0, 125.0), false, page), (2.0, 0.5));
+        // Uniform: one factor, the larger of the two.
+        assert_eq!(scale_factors(handle, anchor, (300.0, 125.0), true, page), (2.0, 2.0));
+        // Dragging past the anchor doesn't flip the frame.
+        assert_eq!(scale_factors(handle, anchor, (0.0, 0.0), false, page), (MIN_SCALE, MIN_SCALE));
+        // The top-left handle works against the bottom-right anchor.
+        assert_eq!(scale_factors(anchor, handle, (0.0, 100.0), false, page), (2.0, 1.0));
+        // A frame with no height (a straight line) only scales along its length.
+        assert_eq!(scale_factors((200.0, 100.0), (100.0, 100.0), (250.0, 140.0), false, page), (1.5, 1.0));
+        assert_eq!(scale_factors((200.0, 100.0), (100.0, 100.0), (250.0, 140.0), true, page), (1.5, 1.5));
+    }
+
+    #[test]
+    fn scale_factors_keep_the_frame_on_the_page() {
+        // Room for 3x to the right, 2x downwards.
+        let (handle, anchor) = ((200.0, 150.0), (100.0, 100.0));
+        let page = (400.0, 200.0);
+        assert_eq!(scale_factors(handle, anchor, (900.0, 900.0), false, page), (3.0, 2.0));
+        assert_eq!(scale_factors(handle, anchor, (900.0, 900.0), true, page), (2.0, 2.0));
+    }
+
+    #[test]
+    fn scale_annotation_scales_geometry_about_the_anchor() {
+        let stroke = AnnotationKind::Stroke(StrokeAnnotation {
+            points: vec![(10.0, 10.0), (20.0, 30.0)],
+            color: Color::BLACK,
+            width: 3.0,
+        });
+        let AnnotationKind::Stroke(scaled) = scale_annotation(&stroke, (10.0, 10.0), 2.0, 0.5) else {
+            panic!("kind changed");
+        };
+        assert_eq!(scaled.points, vec![(10.0, 10.0), (30.0, 20.0)]);
+        assert_eq!(scaled.width, 3.0, "line width is not part of the geometry");
+
+        let text = AnnotationKind::Text(TextAnnotation { x: 20.0, y: 20.0, size: 12.0, runs: vec![] });
+        let AnnotationKind::Text(scaled) = scale_annotation(&text, (10.0, 10.0), 2.0, 2.0) else {
+            panic!("kind changed");
+        };
+        assert_eq!((scaled.x, scaled.y, scaled.size), (30.0, 30.0, 24.0));
+
+        let image = AnnotationKind::Image(ImageAnnotation {
+            x: 10.0,
+            y: 10.0,
+            width: 40.0,
+            height: 20.0,
+            bytes: tiny_png().into(),
+        });
+        let AnnotationKind::Image(scaled) = scale_annotation(&image, (10.0, 10.0), 1.5, 1.5) else {
+            panic!("kind changed");
+        };
+        assert_eq!((scaled.width, scaled.height), (60.0, 30.0));
+    }
+
+    #[test]
+    fn equal_sides_turn_a_drag_into_a_square_that_fits_the_page() {
+        let rule = ShapeRule { equal_sides: true, ..Default::default() };
+        let page = (100.0, 100.0);
+        assert_eq!(constrain_shape_end(ShapeKind::Ellipse, (10.0, 10.0), (10.0, 10.0), (50.0, 30.0), rule, page), (50.0, 50.0));
+        // Dragging up and to the left works the same way.
+        assert_eq!(constrain_shape_end(ShapeKind::Rectangle, (60.0, 60.0), (60.0, 60.0), (50.0, 30.0), rule, page), (30.0, 30.0));
+        // Only 20 points of room below the start: the side stops there.
+        assert_eq!(constrain_shape_end(ShapeKind::Ellipse, (10.0, 80.0), (10.0, 80.0), (70.0, 95.0), rule, page), (30.0, 100.0));
+        // Without the rule the pointer is taken as is.
+        assert_eq!(
+            constrain_shape_end(ShapeKind::Ellipse, (10.0, 10.0), (10.0, 10.0), (50.0, 30.0), ShapeRule::default(), page),
+            (50.0, 30.0)
+        );
+    }
+
+    #[test]
+    fn axis_lock_straightens_a_line_without_changing_its_length() {
+        let rule = ShapeRule { axis_lock: Some(5.0), ..Default::default() };
+        let page = (500.0, 500.0);
+        // Nearly horizontal: same end x (the length), start's y.
+        assert_eq!(constrain_shape_end(ShapeKind::Line, (10.0, 20.0), (10.0, 20.0), (137.0, 23.0), rule, page), (137.0, 20.0));
+        // Nearly vertical.
+        assert_eq!(constrain_shape_end(ShapeKind::Line, (10.0, 20.0), (10.0, 20.0), (8.0, 300.0), rule, page), (10.0, 300.0));
+        // A real diagonal is left alone, and so are a short slanted line
+        // and a rectangle.
+        assert_eq!(constrain_shape_end(ShapeKind::Line, (10.0, 20.0), (10.0, 20.0), (137.0, 90.0), rule, page), (137.0, 90.0));
+        assert_eq!(constrain_shape_end(ShapeKind::Line, (10.0, 20.0), (10.0, 20.0), (22.0, 24.0), rule, page), (22.0, 24.0));
+        assert_eq!(constrain_shape_end(ShapeKind::Rectangle, (10.0, 20.0), (10.0, 20.0), (137.0, 23.0), rule, page), (137.0, 23.0));
+
+        // The start snapped 4 points up onto the grid; the hand still drew
+        // a level line, so it is level - on the grid line.
+        assert_eq!(constrain_shape_end(ShapeKind::Line, (10.0, 24.0), (10.0, 20.0), (260.0, 26.0), rule, page), (260.0, 20.0));
+    }
+
+    #[test]
+    fn angle_steps_turn_a_line_in_45_degree_steps() {
+        let rule = ShapeRule { angle_steps: true, ..Default::default() };
+        let (x, y) = constrain_shape_end(ShapeKind::Line, (100.0, 100.0), (100.0, 100.0), (160.0, 150.0), rule, (500.0, 500.0));
+        assert!((x - 100.0 - (y - 100.0)).abs() < 1e-9, "45 degrees: dx == dy, got ({x}, {y})");
+        let len = (x - 100.0).hypot(y - 100.0);
+        assert!((len - 60.0_f64.hypot(50.0)).abs() < 1e-9, "length is kept");
+    }
+
+    #[test]
+    fn straighten_stroke_flattens_a_wobbly_underline_onto_the_grid() {
+        let wobbly: Vec<(f64, f64)> = (0..=40).map(|i| (50.0 + i as f64 * 5.0, 203.0 + (i % 3) as f64)).collect();
+        let grid = SnapGrid { enabled: true, size: 10.0, offset: 0.0 };
+        let page = (595.0, 842.0);
+
+        // On the grid: same extent in x (the length), y on the nearest line.
+        assert_eq!(straighten_stroke(&wobbly, Some(grid), page), Some(vec![(50.0, 200.0), (250.0, 200.0)]));
+        // Without a grid it is straightened where it was drawn.
+        let free = straighten_stroke(&wobbly, None, page).unwrap();
+        assert_eq!((free[0].0, free[1].0), (50.0, 250.0));
+        assert!(free[0].1 > 203.0 && free[0].1 < 205.0 && free[0].1 == free[1].1);
+
+        // Drawn right to left, it still runs right to left.
+        let reversed: Vec<(f64, f64)> = wobbly.iter().rev().copied().collect();
+        assert_eq!(straighten_stroke(&reversed, Some(grid), page), Some(vec![(250.0, 200.0), (50.0, 200.0)]));
+    }
+
+    #[test]
+    fn straighten_stroke_leaves_handwriting_alone() {
+        let page = (595.0, 842.0);
+        // Too short (the bar of a "t").
+        let bar: Vec<(f64, f64)> = (0..=4).map(|i| (50.0 + i as f64 * 3.0, 100.0)).collect();
+        assert_eq!(straighten_stroke(&bar, None, page), None);
+        // Long, but a real diagonal.
+        let diagonal: Vec<(f64, f64)> = (0..=20).map(|i| (50.0 + i as f64 * 5.0, 100.0 + i as f64 * 2.0)).collect();
+        assert_eq!(straighten_stroke(&diagonal, None, page), None);
+        // A loop.
+        let wave: Vec<(f64, f64)> = (0..=40).map(|i| (50.0 + i as f64 * 5.0, 100.0 + ((i as f64) * 0.5).sin() * 20.0)).collect();
+        assert_eq!(straighten_stroke(&wave, None, page), None);
+    }
+
     fn tiny_png() -> Vec<u8> {
         let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 8, 8).unwrap();
         {
@@ -4643,7 +5649,7 @@ mod tests {
         assert!(non_white > 0, "the embedded image should render as dark pixels");
 
         // The encoded bytes survive a save/load cycle verbatim.
-        let doc = Document { source: None, pages: vec![page] };
+        let doc = Document { source: None, extra_sources: Vec::new(), pages: vec![page] };
         let path = std::env::temp_dir().join(format!("inkpdf-image-test-{}.inkpdf", Uuid::new_v4()));
         crate::engine::storage::save(&doc, &path).unwrap();
         let loaded = crate::engine::storage::load(&path).unwrap();
@@ -4783,7 +5789,7 @@ mod tests {
         let (w, h) = pdf.page_size(0);
         assert!((w - A4.0).abs() < 0.5 && (h - A4.1).abs() < 0.5, "page size should match the document page");
 
-        let mut surface = pdf.render_page_argb(0, w.ceil() as i32, h.ceil() as i32, 1.0).expect("render should succeed");
+        let mut surface = pdf.render_page_argb(0, 0, w.ceil() as i32, h.ceil() as i32, 1.0).expect("render should succeed");
         surface.flush();
         let data = surface.data().unwrap();
         let non_white = data.iter().filter(|&&b| b != 0xFF).count();

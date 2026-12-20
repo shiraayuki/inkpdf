@@ -1,0 +1,884 @@
+//! The floating tool rail on the canvas's left edge and the options card that
+//! opens beside the active tool.
+//!
+//! The rail always has exactly one tool active. Picking a tool only switches
+//! to it; picking the active tool again opens its options card, and once more
+//! folds it away - so switching tools never puts a panel over the document.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use adw::prelude::*;
+use gtk::{cairo, gdk, gio};
+
+use crate::engine::document::{Color, ShapeKind};
+use crate::ui::canvas::{Canvas, LassoShape, Tool};
+use crate::ui::style;
+use crate::ui::widgets::{
+    caption, check, color_of, hint, icon_button, mono, outline_button, rgba_of, same_rgb, segmented, separator,
+};
+use crate::ui::window::insert_image_dialog;
+
+const RAIL_LEFT: i32 = 12;
+const RAIL_TOP: i32 = 16;
+/// Left edge of the options card: past the rail (58 px wide) plus a gap.
+const CARD_LEFT: i32 = RAIL_LEFT + 58 + 8;
+const CARD_WIDTH: i32 = 264;
+/// Vertical distance from one rail button to the next (44 px + 4 px gap).
+const RAIL_PITCH: i32 = 48;
+/// Keeps the card off the canvas's bottom edge when it has to slide up.
+const CARD_BOTTOM_GAP: i32 = 12;
+
+const fn rgb(hex: u32, a: f64) -> Color {
+    Color {
+        r: ((hex >> 16) & 0xFF) as f64 / 255.0,
+        g: ((hex >> 8) & 0xFF) as f64 / 255.0,
+        b: (hex & 0xFF) as f64 / 255.0,
+        a,
+    }
+}
+
+/// Opacity of the highlighter presets (and of the tool's default color).
+const MARKER_ALPHA: f64 = 0.35;
+
+/// Pen, shape and text colors. The first is true black, so untouched defaults
+/// export as black rather than as a tinted near-black.
+const INK_COLORS: [(&str, Color); 5] = [
+    ("Black", rgb(0x000000, 1.0)),
+    ("Blue", rgb(0x1F4FD8, 1.0)),
+    ("Red", rgb(0xCF3D22, 1.0)),
+    ("Green", rgb(0x1E7B4A, 1.0)),
+    ("Violet", rgb(0x7A3FD1, 1.0)),
+];
+
+const MARKER_COLORS: [(&str, Color); 5] = [
+    ("Yellow", rgb(0xFFD933, MARKER_ALPHA)),
+    ("Green", rgb(0x7BE08A, MARKER_ALPHA)),
+    ("Pink", rgb(0xFF8FB8, MARKER_ALPHA)),
+    ("Sky", rgb(0x7CC4FF, MARKER_ALPHA)),
+    ("Orange", rgb(0xFFAE57, MARKER_ALPHA)),
+];
+
+/// Background painted behind selected text by the Text tool's highlight button.
+const TEXT_HIGHLIGHT: Color = rgb(0xFFE633, 0.4);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Slot {
+    Select,
+    Pen,
+    Marker,
+    Eraser,
+    Shape,
+    Text,
+    Image,
+}
+
+/// Rail order, with each tool's icon, name and options-stack page.
+const SLOTS: [(Slot, &str, &str, &str); 7] = [
+    (Slot::Select, "inkpdf-select-symbolic", "Select", "select"),
+    (Slot::Pen, "inkpdf-pen-symbolic", "Pen", "pen"),
+    (Slot::Marker, "inkpdf-marker-symbolic", "Highlighter", "marker"),
+    (Slot::Eraser, "inkpdf-eraser-symbolic", "Eraser", "eraser"),
+    (Slot::Shape, "inkpdf-shapes-symbolic", "Shapes", "shape"),
+    (Slot::Text, "inkpdf-text-symbolic", "Text", "text"),
+    (Slot::Image, "inkpdf-image-symbolic", "Image", "image"),
+];
+
+/// The three kinds of box the Text tool places.
+const TEXT_MODES: [(&str, Tool); 3] =
+    [("Text", Tool::Text), ("Markdown", Tool::Markdown), ("LaTeX", Tool::Latex)];
+
+/// Callbacks that bring a card page in line with the canvas.
+type Refreshers = Rc<RefCell<Vec<Rc<dyn Fn()>>>>;
+/// Reads one tool's current color off the canvas.
+type ColorOf = Box<dyn Fn(&Canvas) -> Color>;
+/// Face markup, tooltip and action of one text-style button.
+type StyleButton = (&'static str, &'static str, fn(&Canvas));
+
+pub struct ToolUi {
+    /// Brings the rail and card in line with the canvas (selection count,
+    /// undo/redo availability, color dots). Wire it to `Canvas::connect_changed`.
+    pub refresh: Rc<dyn Fn()>,
+}
+
+/// Builds the rail and the options card and adds both to `overlay`, which must
+/// be the overlay whose main child is the canvas.
+pub fn build(canvas: &Canvas, overlay: &gtk::Overlay) -> ToolUi {
+    let active = Rc::new(Cell::new(0usize));
+    let open = Rc::new(Cell::new(false));
+    let text_mode = Rc::new(Cell::new(0usize));
+    let refreshers: Refreshers = Rc::new(RefCell::new(Vec::new()));
+
+    // --- options card: a header (tool name, fold-away button) over one page per tool
+    let title = gtk::Label::new(None);
+    title.set_xalign(0.0);
+    title.set_hexpand(true);
+    title.add_css_class("rl-title");
+    let hide = icon_button("window-close-symbolic", "Hide options");
+    hide.add_css_class("rl-small");
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    header.append(&title);
+    header.append(&hide);
+
+    let pages = gtk::Stack::new();
+    pages.set_vhomogeneous(false);
+    pages.set_hhomogeneous(true);
+
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    card.add_css_class("rl-float");
+    card.add_css_class("rl-card");
+    card.set_size_request(CARD_WIDTH, -1);
+    card.append(&header);
+    card.append(&pages);
+    card.set_visible(false);
+
+    // --- rail
+    let rail = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    rail.add_css_class("rl-float");
+    rail.add_css_class("rl-rail");
+    rail.set_halign(gtk::Align::Start);
+    rail.set_valign(gtk::Align::Start);
+    rail.set_margin_start(RAIL_LEFT);
+    rail.set_margin_top(RAIL_TOP);
+
+    let mut buttons: Vec<gtk::Button> = Vec::new();
+    let mut dots: Vec<gtk::DrawingArea> = Vec::new();
+    for (slot, icon, name, _) in SLOTS {
+        let (button, dot) = rail_button(canvas, slot, icon, name);
+        rail.append(&button);
+        buttons.push(button);
+        dots.extend(dot);
+    }
+    let buttons = Rc::new(buttons);
+    let dots = Rc::new(dots);
+    let redraw_dots: Rc<dyn Fn()> = {
+        let dots = dots.clone();
+        Rc::new(move || dots.iter().for_each(|dot| dot.queue_draw()))
+    };
+
+    // Applies `active`/`open`/`text_mode` to the widgets and the canvas.
+    let apply: Rc<dyn Fn()> = {
+        let canvas = canvas.clone();
+        let active = active.clone();
+        let open = open.clone();
+        let text_mode = text_mode.clone();
+        let buttons = buttons.clone();
+        let pages = pages.clone();
+        let title = title.clone();
+        let card = card.clone();
+        let current_tool: Cell<Option<Tool>> = Cell::new(None);
+        Rc::new(move || {
+            let index = active.get();
+            let (slot, _, name, page) = SLOTS[index];
+            for (i, button) in buttons.iter().enumerate() {
+                if i == index {
+                    button.add_css_class("on");
+                } else {
+                    button.remove_css_class("on");
+                }
+            }
+            // Select and Image both leave the canvas in its select-and-move
+            // mode; an image is placed by the card's button, not by a click.
+            let tool = match slot {
+                Slot::Select | Slot::Image => Tool::Lasso,
+                Slot::Pen => Tool::Pen,
+                Slot::Marker => Tool::Marker,
+                Slot::Eraser => Tool::Eraser,
+                Slot::Shape => Tool::Shape,
+                Slot::Text => TEXT_MODES[text_mode.get()].1,
+            };
+            // Only on an actual change: setting a tool commits an open text edit.
+            if current_tool.replace(Some(tool)) != Some(tool) {
+                canvas.set_tool(tool);
+            }
+            title.set_text(name);
+            pages.set_visible_child_name(page);
+            card.set_visible(open.get());
+            card.queue_resize();
+        })
+    };
+
+    for (i, button) in buttons.iter().enumerate() {
+        let active = active.clone();
+        let open = open.clone();
+        let apply = apply.clone();
+        button.connect_clicked(move |_| {
+            if active.get() == i {
+                open.set(!open.get());
+            } else {
+                active.set(i);
+                // Switching tools leaves the options folded away. The Image
+                // tool is the exception: it does nothing on the canvas, its
+                // card (choose a file) is the whole tool.
+                open.set(SLOTS[i].0 == Slot::Image);
+            }
+            apply();
+        });
+    }
+    {
+        let open = open.clone();
+        let apply = apply.clone();
+        hide.connect_clicked(move |_| {
+            open.set(false);
+            apply();
+        });
+    }
+
+    pages.add_named(&select_page(canvas, &refreshers), Some("select"));
+    pages.add_named(&pen_page(canvas, &redraw_dots), Some("pen"));
+    pages.add_named(&marker_page(canvas, &redraw_dots), Some("marker"));
+    pages.add_named(&eraser_page(canvas), Some("eraser"));
+    pages.add_named(&shape_page(canvas, &redraw_dots, &refreshers), Some("shape"));
+    pages.add_named(&text_page(canvas, &text_mode, &apply, &redraw_dots), Some("text"));
+    pages.add_named(&image_page(canvas), Some("image"));
+
+    // --- undo / redo under the tools
+    let line = separator(gtk::Orientation::Horizontal);
+    line.set_margin_top(4);
+    line.set_margin_bottom(4);
+    line.set_margin_start(6);
+    line.set_margin_end(6);
+    rail.append(&line);
+    let undo = icon_button("inkpdf-undo-symbolic", "Undo (Ctrl+Z)");
+    let redo = icon_button("inkpdf-redo-symbolic", "Redo (Ctrl+Y)");
+    {
+        let canvas = canvas.clone();
+        undo.connect_clicked(move |_| canvas.undo());
+    }
+    {
+        let canvas = canvas.clone();
+        redo.connect_clicked(move |_| canvas.redo());
+    }
+    rail.append(&undo);
+    rail.append(&redo);
+
+    overlay.add_overlay(&rail);
+    overlay.add_overlay(&card);
+
+    // The card sits beside the active tool's button, sliding up only as far as
+    // needed to stay inside the canvas.
+    {
+        let card = card.clone();
+        let active = active.clone();
+        overlay.connect_get_child_position(move |overlay, widget| {
+            if widget != card.upcast_ref::<gtk::Widget>() {
+                return None;
+            }
+            let (min_width, _, _, _) = card.measure(gtk::Orientation::Horizontal, -1);
+            let width = CARD_WIDTH.max(min_width);
+            let (_, height, _, _) = card.measure(gtk::Orientation::Vertical, width);
+            let beside_button = RAIL_TOP + 6 + active.get() as i32 * RAIL_PITCH;
+            let lowest = overlay.height() - height - CARD_BOTTOM_GAP;
+            let y = beside_button.min(lowest).max(8);
+            Some(gdk::Rectangle::new(CARD_LEFT, y, width, height))
+        });
+    }
+
+    apply();
+
+    let refresh: Rc<dyn Fn()> = {
+        let canvas = canvas.clone();
+        let refreshers = refreshers.clone();
+        Rc::new(move || {
+            undo.set_sensitive(canvas.can_undo());
+            redo.set_sensitive(canvas.can_redo());
+            redraw_dots();
+            let current: Vec<Rc<dyn Fn()>> = refreshers.borrow().clone();
+            for refresher in current {
+                refresher();
+            }
+        })
+    };
+    refresh();
+    ToolUi { refresh }
+}
+
+/// One tool button of the rail; tools with a color of their own also get a
+/// small dot showing it.
+fn rail_button(canvas: &Canvas, slot: Slot, icon: &str, name: &str) -> (gtk::Button, Option<gtk::DrawingArea>) {
+    let button = gtk::Button::builder().tooltip_text(name).focus_on_click(false).build();
+    button.add_css_class("rl-btn");
+    button.update_property(&[gtk::accessible::Property::Label(name)]);
+
+    let image = gtk::Image::from_icon_name(icon);
+    image.set_pixel_size(20);
+
+    let color: Option<ColorOf> = match slot {
+        Slot::Pen => Some(Box::new(Canvas::pen_color)),
+        Slot::Marker => Some(Box::new(Canvas::marker_color)),
+        Slot::Shape => Some(Box::new(Canvas::shape_color)),
+        Slot::Text => Some(Box::new(Canvas::text_color)),
+        Slot::Select | Slot::Eraser | Slot::Image => None,
+    };
+    let Some(color) = color else {
+        button.set_child(Some(&image));
+        return (button, None);
+    };
+
+    let dot = gtk::DrawingArea::builder()
+        .content_width(11)
+        .content_height(11)
+        .halign(gtk::Align::End)
+        .valign(gtk::Align::End)
+        .margin_end(4)
+        .margin_bottom(4)
+        .can_target(false)
+        .build();
+    {
+        let canvas = canvas.clone();
+        dot.set_draw_func(move |_, c, w, h| {
+            let Color { r, g, b, .. } = color(&canvas);
+            let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+            let (rr, rg, rb) = style::chrome_rgb();
+            c.set_source_rgb(rr, rg, rb);
+            c.arc(cx, cy, 5.5, 0.0, std::f64::consts::TAU);
+            let _ = c.fill();
+            c.set_source_rgb(r, g, b);
+            c.arc(cx, cy, 4.0, 0.0, std::f64::consts::TAU);
+            let _ = c.fill();
+            // Hairline so a dot in the chrome's own color (black ink in the
+            // dark theme) still reads.
+            let (ir, ig, ib) = style::ink_rgb();
+            c.set_source_rgba(ir, ig, ib, 0.3);
+            c.set_line_width(1.0);
+            c.arc(cx, cy, 4.5, 0.0, std::f64::consts::TAU);
+            let _ = c.stroke();
+        });
+    }
+    let stack = gtk::Overlay::new();
+    stack.set_child(Some(&image));
+    stack.add_overlay(&dot);
+    button.set_child(Some(&stack));
+    (button, Some(dot))
+}
+
+fn page_box() -> gtk::Box {
+    gtk::Box::new(gtk::Orientation::Vertical, 12)
+}
+
+/// "Color" caption over five preset swatches and a custom-color button.
+/// `current` is the color to mark as picked (`None`: mark nothing - the row
+/// then works as a set of one-shot actions). `pick` receives every choice.
+fn color_row(
+    palette: &'static [(&'static str, Color); 5],
+    current: impl Fn() -> Option<Color> + 'static,
+    pick: impl Fn(Color) + 'static,
+) -> gtk::Box {
+    let current: Rc<dyn Fn() -> Option<Color>> = Rc::new(current);
+    let pick: Rc<dyn Fn(Color)> = Rc::new(pick);
+    let areas: Rc<RefCell<Vec<gtk::DrawingArea>>> = Rc::new(RefCell::new(Vec::new()));
+    let redraw = {
+        let areas = areas.clone();
+        move || areas.borrow().iter().for_each(|area| area.queue_draw())
+    };
+
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    row.set_homogeneous(true);
+
+    let swatch_area = || gtk::DrawingArea::builder().content_width(32).content_height(32).can_target(false).build();
+    let disc = |c: &cairo::Context, w: i32, h: i32, color: Color, picked: bool| {
+        let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+        c.set_source_rgb(color.r, color.g, color.b);
+        c.arc(cx, cy, 11.0, 0.0, std::f64::consts::TAU);
+        let _ = c.fill();
+        // Hairline so a swatch in the card's own color still reads.
+        let (r, g, b) = style::ink_rgb();
+        c.set_source_rgba(r, g, b, 0.22);
+        c.set_line_width(1.0);
+        c.arc(cx, cy, 11.0, 0.0, std::f64::consts::TAU);
+        let _ = c.stroke();
+        if picked {
+            c.set_source_rgb(r, g, b);
+            c.set_line_width(2.0);
+            c.arc(cx, cy, 14.0, 0.0, std::f64::consts::TAU);
+            let _ = c.stroke();
+        }
+    };
+
+    for (name, color) in palette.iter().copied() {
+        let area = swatch_area();
+        {
+            let current = current.clone();
+            area.set_draw_func(move |_, c, w, h| {
+                let picked = current().is_some_and(|cur| same_rgb(cur, color));
+                disc(c, w, h, color, picked);
+            });
+        }
+        let button = gtk::Button::builder().tooltip_text(name).focus_on_click(false).child(&area).build();
+        button.add_css_class("rl-btn");
+        button.add_css_class("rl-swatch");
+        button.update_property(&[gtk::accessible::Property::Label(name)]);
+        {
+            let pick = pick.clone();
+            let redraw = redraw.clone();
+            button.connect_clicked(move |_| {
+                pick(color);
+                redraw();
+            });
+        }
+        row.append(&button);
+        areas.borrow_mut().push(area);
+    }
+
+    // Custom color: shows the color itself once one outside the presets is in
+    // use, a plus sign until then.
+    let area = swatch_area();
+    {
+        let current = current.clone();
+        area.set_draw_func(move |area, c, w, h| {
+            let custom = current().filter(|cur| !palette.iter().any(|(_, preset)| same_rgb(*cur, *preset)));
+            match custom {
+                Some(color) => disc(c, w, h, color, true),
+                None => {
+                    let fg = area.color();
+                    c.set_source_rgba(fg.red() as f64, fg.green() as f64, fg.blue() as f64, 0.7);
+                    c.set_line_width(1.75);
+                    c.set_line_cap(cairo::LineCap::Round);
+                    let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+                    c.move_to(cx - 6.0, cy);
+                    c.line_to(cx + 6.0, cy);
+                    c.move_to(cx, cy - 6.0);
+                    c.line_to(cx, cy + 6.0);
+                    let _ = c.stroke();
+                }
+            }
+        });
+    }
+    let custom = gtk::Button::builder().tooltip_text("Custom color").focus_on_click(false).child(&area).build();
+    custom.add_css_class("rl-btn");
+    custom.add_css_class("rl-swatch");
+    custom.update_property(&[gtk::accessible::Property::Label("Custom color")]);
+    {
+        let current = current.clone();
+        let pick = pick.clone();
+        let redraw = redraw.clone();
+        custom.connect_clicked(move |button| {
+            let dialog = gtk::ColorDialog::builder().title("Custom color").modal(true).build();
+            let parent = button.root().and_downcast::<gtk::Window>();
+            let initial = current().map(rgba_of);
+            let pick = pick.clone();
+            let redraw = redraw.clone();
+            dialog.choose_rgba(parent.as_ref(), initial.as_ref(), gio::Cancellable::NONE, move |result| {
+                if let Ok(rgba) = result {
+                    pick(color_of(&rgba));
+                    redraw();
+                }
+            });
+        });
+    }
+    row.append(&custom);
+    areas.borrow_mut().push(area);
+
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    column.append(&caption("Color"));
+    column.append(&row);
+    column
+}
+
+/// A captioned slider with its value shown at the right. Values snap to
+/// `step`; `on_change` runs for every new value.
+fn slider(
+    label: &str,
+    (min, max, step): (f64, f64, f64),
+    value: f64,
+    on_change: impl Fn(f64) + 'static,
+) -> gtk::Box {
+    let decimals = if step < 1.0 { 1 } else { 0 };
+    let show = move |v: f64| format!("{v:.decimals$} pt");
+
+    let readout = mono(&show(value));
+    let head = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let name = caption(label);
+    name.set_hexpand(true);
+    head.append(&name);
+    head.append(&readout);
+
+    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, min, max, step);
+    scale.set_draw_value(false);
+    scale.set_focus_on_click(false);
+    scale.set_value(value.clamp(min, max));
+    scale.update_property(&[gtk::accessible::Property::Label(label)]);
+    let last = Cell::new(value);
+    scale.connect_value_changed(move |scale| {
+        let v = ((scale.value() / step).round() * step).clamp(min, max);
+        if (v - last.replace(v)).abs() < f64::EPSILON {
+            return;
+        }
+        readout.set_text(&show(v));
+        on_change(v);
+    });
+
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    column.append(&head);
+    column.append(&scale);
+    column
+}
+
+/// A sample stroke on paper in the tool's current color and width.
+fn stroke_preview(look: impl Fn() -> (Color, f64) + 'static) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::builder().content_height(44).hexpand(true).build();
+    area.set_draw_func(move |_, c, w, h| {
+        let (w, h) = (w as f64, h as f64);
+        let radius = 10.0;
+        c.new_sub_path();
+        c.arc(w - radius, radius, radius, -std::f64::consts::FRAC_PI_2, 0.0);
+        c.arc(w - radius, h - radius, radius, 0.0, std::f64::consts::FRAC_PI_2);
+        c.arc(radius, h - radius, radius, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+        c.arc(radius, radius, radius, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
+        c.close_path();
+        let (r, g, b) = style::paper_rgb();
+        c.set_source_rgb(r, g, b);
+        let _ = c.fill_preserve();
+        c.clip();
+
+        let (color, width) = look();
+        let sx = w / 236.0;
+        c.set_source_rgba(color.r, color.g, color.b, color.a);
+        c.set_line_width(width);
+        c.set_line_cap(cairo::LineCap::Round);
+        c.move_to(22.0 * sx, 28.0);
+        c.curve_to(70.0 * sx, 4.0, 120.0 * sx, 44.0, 214.0 * sx, 16.0);
+        let _ = c.stroke();
+    });
+    area
+}
+
+/// Select: how a drag builds a selection, plus actions on what is selected.
+fn select_page(canvas: &Canvas, refreshers: &Refreshers) -> gtk::Box {
+    let page = page_box();
+
+    let initial = if canvas.lasso_shape() == LassoShape::Freeform { 1 } else { 0 };
+    let (modes, _) = {
+        let canvas = canvas.clone();
+        segmented(&["Rectangle", "Freeform"], initial, move |i| {
+            canvas.set_lasso_shape(if i == 1 { LassoShape::Freeform } else { LassoShape::Rect });
+        })
+    };
+    page.append(&modes);
+
+    let touching = {
+        let canvas = canvas.clone();
+        check("Include objects only touched", canvas.select_touching(), move |on| canvas.set_select_touching(on))
+    };
+    touching.set_tooltip_text(Some("Off: only objects that are completely inside the frame are selected"));
+    page.append(&touching);
+
+    let restyle = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    {
+        let canvas = canvas.clone();
+        restyle.append(&color_row(&INK_COLORS, || None, move |color| {
+            canvas.restyle_selection(Some(color), None);
+        }));
+    }
+    {
+        let canvas = canvas.clone();
+        restyle.append(&slider("Width", (1.0, 20.0, 1.0), 3.0, move |width| {
+            canvas.restyle_selection(None, Some(width));
+        }));
+    }
+    page.append(&restyle);
+
+    page.append(&separator(gtk::Orientation::Horizontal));
+    let count = gtk::Label::new(None);
+    count.set_xalign(0.0);
+    count.set_hexpand(true);
+    count.add_css_class("rl-hint");
+    let delete = outline_button("Delete");
+    {
+        let canvas = canvas.clone();
+        delete.connect_clicked(move |_| canvas.delete_selection());
+    }
+    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    footer.append(&count);
+    footer.append(&delete);
+    page.append(&footer);
+
+    let canvas = canvas.clone();
+    refreshers.borrow_mut().push(Rc::new(move || {
+        let n = canvas.selection_count();
+        count.set_text(&match n {
+            0 => "Nothing selected".to_string(),
+            1 => "1 object selected".to_string(),
+            n => format!("{n} objects selected"),
+        });
+        restyle.set_sensitive(n > 0);
+        delete.set_sensitive(n > 0);
+        // The same setting also lives in the sidebar's Settings tab.
+        if touching.is_active() != canvas.select_touching() {
+            touching.set_active(canvas.select_touching());
+        }
+    }));
+    page
+}
+
+fn pen_page(canvas: &Canvas, redraw_dots: &Rc<dyn Fn()>) -> gtk::Box {
+    let page = page_box();
+    let preview = {
+        let canvas = canvas.clone();
+        stroke_preview(move || (canvas.pen_color(), canvas.pen_width()))
+    };
+    {
+        let get = canvas.clone();
+        let set = canvas.clone();
+        let preview = preview.clone();
+        let redraw_dots = redraw_dots.clone();
+        page.append(&color_row(&INK_COLORS, move || Some(get.pen_color()), move |color| {
+            set.set_pen_color(color);
+            preview.queue_draw();
+            redraw_dots();
+        }));
+    }
+    {
+        let canvas = canvas.clone();
+        let redraw = preview.clone();
+        let width = slider("Width", (0.5, 20.0, 0.5), canvas.pen_width(), move |width| {
+            canvas.set_pen_width(width);
+            redraw.queue_draw();
+        });
+        width.append(&preview);
+        page.append(&width);
+    }
+    page
+}
+
+fn marker_page(canvas: &Canvas, redraw_dots: &Rc<dyn Fn()>) -> gtk::Box {
+    let page = page_box();
+    let preview = {
+        let canvas = canvas.clone();
+        stroke_preview(move || (canvas.marker_color(), canvas.marker_width()))
+    };
+    {
+        let get = canvas.clone();
+        let set = canvas.clone();
+        let preview = preview.clone();
+        let redraw_dots = redraw_dots.clone();
+        page.append(&color_row(&MARKER_COLORS, move || Some(get.marker_color()), move |color| {
+            set.set_marker_color(color);
+            preview.queue_draw();
+            redraw_dots();
+        }));
+    }
+    {
+        let canvas = canvas.clone();
+        let redraw = preview.clone();
+        let width = slider("Width", (2.0, 40.0, 1.0), canvas.marker_width(), move |width| {
+            canvas.set_marker_width(width);
+            redraw.queue_draw();
+        });
+        width.append(&preview);
+        page.append(&width);
+    }
+    page
+}
+
+fn eraser_page(canvas: &Canvas) -> gtk::Box {
+    let page = page_box();
+    let canvas = canvas.clone();
+    page.append(&slider("Size", (1.0, 40.0, 0.5), canvas.eraser_width(), move |size| {
+        canvas.set_eraser_width(size);
+    }));
+    page
+}
+
+fn shape_page(canvas: &Canvas, redraw_dots: &Rc<dyn Fn()>, refreshers: &Refreshers) -> gtk::Box {
+    let page = page_box();
+
+    let kinds = [ShapeKind::Rectangle, ShapeKind::Ellipse, ShapeKind::Line];
+    let initial = kinds.iter().position(|kind| *kind == canvas.shape_kind()).unwrap_or(0);
+    let (modes, _) = {
+        let canvas = canvas.clone();
+        segmented(&["Rectangle", "Ellipse", "Line"], initial, move |i| canvas.set_shape_kind(kinds[i]))
+    };
+    page.append(&modes);
+
+    let regular = {
+        let canvas = canvas.clone();
+        check("Perfect circles and squares", canvas.shape_regular(), move |on| canvas.set_shape_regular(on))
+    };
+    regular.set_tooltip_text(Some("Ellipses become circles, rectangles squares. Holding Shift does the same."));
+    page.append(&regular);
+    {
+        // The same setting also lives in the sidebar's Settings tab.
+        let canvas = canvas.clone();
+        refreshers.borrow_mut().push(Rc::new(move || {
+            if regular.is_active() != canvas.shape_regular() {
+                regular.set_active(canvas.shape_regular());
+            }
+        }));
+    }
+
+    let preview = {
+        let canvas = canvas.clone();
+        stroke_preview(move || (canvas.shape_color(), canvas.shape_width()))
+    };
+    {
+        let get = canvas.clone();
+        let set = canvas.clone();
+        let preview = preview.clone();
+        let redraw_dots = redraw_dots.clone();
+        page.append(&color_row(&INK_COLORS, move || Some(get.shape_color()), move |color| {
+            set.set_shape_color(color);
+            preview.queue_draw();
+            redraw_dots();
+        }));
+    }
+    {
+        let canvas = canvas.clone();
+        let redraw = preview.clone();
+        let width = slider("Width", (1.0, 20.0, 1.0), canvas.shape_width(), move |width| {
+            canvas.set_shape_width(width);
+            redraw.queue_draw();
+        });
+        width.append(&preview);
+        page.append(&width);
+    }
+    page
+}
+
+/// Text: one tool for plain text, Markdown and LaTeX boxes. All three share
+/// the size; color, font and inline styles exist for plain text only (the
+/// other two render from their source).
+fn text_page(
+    canvas: &Canvas,
+    text_mode: &Rc<Cell<usize>>,
+    apply: &Rc<dyn Fn()>,
+    redraw_dots: &Rc<dyn Fn()>,
+) -> gtk::Box {
+    let page = page_box();
+
+    let color = {
+        let get = canvas.clone();
+        let set = canvas.clone();
+        let redraw_dots = redraw_dots.clone();
+        color_row(&INK_COLORS, move || Some(get.text_color()), move |color| {
+            set.set_text_color(color);
+            redraw_dots();
+        })
+    };
+
+    let size = {
+        let canvas = canvas.clone();
+        slider("Size", (8.0, 72.0, 1.0), canvas.text_size(), move |size| canvas.set_text_size(size))
+    };
+
+    // Font family: shows the current family, opens the system picker. Only the
+    // family is taken from it - size and style have their own controls here.
+    let font_name = gtk::Label::new(Some(&canvas.text_font()));
+    font_name.set_xalign(0.0);
+    font_name.set_hexpand(true);
+    font_name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let font_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    font_row.append(&font_name);
+    font_row.append(&gtk::Image::from_icon_name("pan-down-symbolic"));
+    let font = gtk::Button::builder().tooltip_text("Font").focus_on_click(false).child(&font_row).build();
+    font.add_css_class("rl-btn");
+    font.add_css_class("rl-outline");
+    {
+        let canvas = canvas.clone();
+        font.connect_clicked(move |button| {
+            let dialog = gtk::FontDialog::builder().title("Font").modal(true).build();
+            let parent = button.root().and_downcast::<gtk::Window>();
+            let canvas = canvas.clone();
+            let font_name = font_name.clone();
+            let initial: Option<&gtk::pango::FontFamily> = None;
+            dialog.choose_family(parent.as_ref(), initial, gio::Cancellable::NONE, move |result| {
+                if let Ok(family) = result {
+                    let name = family.name().to_string();
+                    font_name.set_text(&name);
+                    canvas.set_text_font(name);
+                }
+            });
+        });
+    }
+
+    // Momentary buttons, not toggles: they act on the selected text (or on
+    // what is typed next) and have no state of their own to show.
+    let styles = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    styles.set_homogeneous(true);
+    let marked: [StyleButton; 4] = [
+        ("<b>B</b>", "Bold", Canvas::toggle_bold),
+        ("<i>I</i>", "Italic", Canvas::toggle_italic),
+        ("<u>U</u>", "Underline", Canvas::toggle_underline),
+        ("<s>S</s>", "Strikethrough", Canvas::toggle_strikethrough),
+    ];
+    for (markup, tip, action) in marked {
+        let button = markup_button(&format!("<span size=\"large\">{markup}</span>"), tip);
+        let canvas = canvas.clone();
+        button.connect_clicked(move |_| action(&canvas));
+        styles.append(&button);
+    }
+    let highlight = markup_button(
+        "<span background=\"#FFD933\" foreground=\"#16181D\" weight=\"600\"> A </span>",
+        "Highlight selected text",
+    );
+    {
+        let canvas = canvas.clone();
+        highlight.connect_clicked(move |_| canvas.toggle_highlight(TEXT_HIGHLIGHT));
+    }
+    styles.append(&highlight);
+
+    let plain = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    plain.append(&font);
+    plain.append(&styles);
+
+    let hint = hint("");
+    hint.set_max_width_chars(30);
+
+    let show_mode: Rc<dyn Fn(usize)> = {
+        let color = color.clone();
+        let plain = plain.clone();
+        let hint = hint.clone();
+        Rc::new(move |mode: usize| {
+            color.set_visible(mode == 0);
+            plain.set_visible(mode == 0);
+            hint.set_visible(mode != 0);
+            hint.set_text(match mode {
+                1 => "Shift+Enter renders the box. Inline math goes between $…$.",
+                2 => "Shift+Enter renders the formula. To resize it, select it and drag a corner.",
+                _ => "",
+            });
+        })
+    };
+    show_mode(text_mode.get());
+
+    let labels: Vec<&str> = TEXT_MODES.iter().map(|(label, _)| *label).collect();
+    let (modes, _) = {
+        let text_mode = text_mode.clone();
+        let apply = apply.clone();
+        segmented(&labels, text_mode.get(), move |i| {
+            text_mode.set(i);
+            show_mode(i);
+            apply();
+        })
+    };
+
+    page.append(&modes);
+    page.append(&color);
+    page.append(&size);
+    page.append(&plain);
+    page.append(&hint);
+    page
+}
+
+/// A 44 px button whose face is Pango markup (a styled letter).
+fn markup_button(markup: &str, tip: &str) -> gtk::Button {
+    let face = gtk::Label::new(None);
+    face.set_markup(markup);
+    let button = gtk::Button::builder().tooltip_text(tip).focus_on_click(false).child(&face).build();
+    button.add_css_class("rl-btn");
+    button.update_property(&[gtk::accessible::Property::Label(tip)]);
+    button
+}
+
+fn image_page(canvas: &Canvas) -> gtk::Box {
+    let page = page_box();
+    page.set_spacing(8);
+    let choose = outline_button("Choose image…");
+    {
+        let canvas = canvas.clone();
+        choose.connect_clicked(move |button| insert_image_dialog(button, &canvas));
+    }
+    page.append(&choose);
+    page.append(&hint("or paste one with Ctrl+V"));
+    page
+}

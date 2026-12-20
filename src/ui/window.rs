@@ -10,22 +10,22 @@ use uuid::Uuid;
 
 use crate::engine::OpenDocument;
 use crate::engine::autosave::{self, AutosaveMeta};
-use crate::engine::document::{
-    A4, Color, DEFAULT_PATTERN_SPACING, Document, FILE_EXTENSION, PagePattern, ShapeKind,
-};
+use crate::engine::document::{A4, Color, Document, FILE_EXTENSION, PagePattern};
 use crate::engine::pdf::PdfDocument;
 use crate::engine::storage;
-use crate::ui::canvas::{Canvas, LassoShape, Relative, Tool, draw_page_pattern};
+use crate::ui::canvas::{Canvas, Relative, SnapGrid};
 use crate::ui::settings::{self, AppSettings};
+use crate::ui::widgets::{icon_button, mono, outline_button, separator, text_button};
+use crate::ui::{sidebar, style, tools};
 
 const DEFAULT_WIDTH: i32 = 1200;
 const DEFAULT_HEIGHT: i32 = 800;
-/// Side of the square color swatch in the details panel.
-const SWATCH: i32 = 30;
-/// Points added/removed per click on the page width/height steppers.
-const PAGE_SIZE_STEP: f64 = 10.0;
-/// Fixed width of the embedded file browser sidebar.
-const FILE_BROWSER_WIDTH: f64 = 260.0;
+/// Fixed width of the sidebar (files / pages / settings).
+const SIDEBAR_WIDTH: f64 = 320.0;
+/// Longest crash-recovery autosave interval that can be set, in minutes.
+const AUTOSAVE_MAX_MINUTES: u32 = 60;
+/// Label of a document that has no file yet.
+const UNTITLED: &str = "Untitled";
 
 /// One open document. Only the active tab's document/pdf actually live in the
 /// `Canvas` at any time; `switch_to_tab` moves them in and out of here.
@@ -47,23 +47,17 @@ struct Tab {
 }
 
 impl Tab {
-    fn blank() -> Self {
+    /// A new document of one blank A4 page with the given ruling.
+    fn blank(pattern: PagePattern, spacing: f64) -> Self {
         let mut model = Document::new();
-        model.insert_blank_page(
-            0,
-            A4.0,
-            A4.1,
-            Color::WHITE,
-            PagePattern::Plain,
-            DEFAULT_PATTERN_SPACING,
-        );
+        model.insert_blank_page(0, A4.0, A4.1, Color::WHITE, pattern, spacing);
         Tab {
             saved_snapshot: Some(model.clone()),
             model,
             pdf: None,
             save_path: None,
             zoom: 1.0,
-            label: "Unbenannt".to_string(),
+            label: UNTITLED.to_string(),
             autosave_id: Uuid::new_v4(),
             autosaved_snapshot: None,
         }
@@ -75,17 +69,31 @@ fn autosave_dir() -> PathBuf {
     glib::user_data_dir().join("inkpdf").join("autosave")
 }
 
+/// Something the window can be asked to do later.
+type Action = Rc<dyn Fn()>;
+
 #[derive(Clone)]
 pub struct WindowUi {
     window: adw::ApplicationWindow,
     canvas: Canvas,
-    title: adw::WindowTitle,
+    /// The tab strip in the top bar; filled by `rebuild_tab_bar`.
     tab_bar: gtk::Box,
+    /// The active tab's unsaved-changes dot (recreated with the strip), kept
+    /// so it can follow the document without rebuilding every tab.
+    active_dot: Rc<RefCell<Option<gtk::Box>>>,
     tabs: Rc<RefCell<Vec<Tab>>>,
     active_tab: Rc<Cell<usize>>,
     /// Set while a background autosave write is still running; a tick that
     /// finds it set skips this round instead of piling up threads.
     autosave_busy: Arc<AtomicBool>,
+    /// Minutes between crash-recovery autosaves (0 = off) and the timer that
+    /// is currently armed for it.
+    autosave_minutes: Rc<Cell<u32>>,
+    autosave_timer: Rc<RefCell<Option<glib::SourceId>>>,
+    /// Folders pinned in the file browser.
+    places: Rc<RefCell<Vec<PathBuf>>>,
+    /// Opens the sidebar on its Settings tab; set once the sidebar exists.
+    settings_opener: Rc<RefCell<Option<Action>>>,
 }
 
 impl WindowUi {
@@ -112,6 +120,35 @@ impl WindowUi {
                 self.show_title(Some(path));
             }
             Err(err) => show_error(&self.window, &format!("{err:#}")),
+        }
+    }
+
+    pub(crate) fn canvas(&self) -> Canvas {
+        self.canvas.clone()
+    }
+
+    /// The active tab's label: its file name, or "Untitled".
+    fn active_label(&self) -> String {
+        self.tabs.borrow()[self.active_tab.get()].label.clone()
+    }
+
+    /// Whether tab `idx` has unsaved changes. Unlike `is_dirty`, this never
+    /// commits an open text edit, so it is safe to call at any time.
+    fn tab_has_changes(&self, idx: usize) -> bool {
+        let tabs = self.tabs.borrow();
+        let tab = &tabs[idx];
+        if idx == self.active_tab.get() {
+            self.canvas.differs_from(tab.saved_snapshot.as_ref())
+        } else {
+            tab.saved_snapshot.as_ref() != Some(&tab.model)
+        }
+    }
+
+    /// Brings the active tab's unsaved-changes dot in line with the document.
+    fn refresh_dirty(&self) {
+        let dirty = self.tab_has_changes(self.active_tab.get());
+        if let Some(dot) = self.active_dot.borrow().as_ref() {
+            dot.set_visible(dirty);
         }
     }
 
@@ -155,21 +192,21 @@ impl WindowUi {
         })
     }
 
-    /// Sets the header title to the file name and the subtitle to its full path
-    /// (or "Unbenannt" for a document with no file yet); keeps the active tab's
-    /// label and the tab bar in sync.
+    /// Names the active tab (and the window) after the file, or "Untitled"
+    /// for a document with no file yet, and rebuilds the tab strip.
     fn show_title(&self, path: Option<&Path>) {
         let label = match path {
             Some(p) => file_label(p),
-            None => "Unbenannt".to_string(),
+            None => UNTITLED.to_string(),
         };
-        self.title.set_title(&label);
-        self.title.set_subtitle(
-            path.map(|p| p.display().to_string())
-                .unwrap_or_default()
-                .as_str(),
-        );
         self.with_active_tab(|t| t.label = label);
+        self.sync_title();
+    }
+
+    /// Brings the window title and the tab strip in line with the tabs, e.g.
+    /// after another tab became the active one.
+    fn sync_title(&self) {
+        self.window.set_title(Some(&format!("{} - inkpdf", self.active_label())));
         self.rebuild_tab_bar();
     }
 
@@ -190,6 +227,7 @@ impl WindowUi {
                 match storage::save(&model, &path) {
                     Ok(()) => {
                         self.with_active_tab(|t| t.saved_snapshot = Some(model));
+                        self.refresh_dirty();
                         and_then(self);
                     }
                     Err(err) => show_error(&self.window, &format!("{err:#}")),
@@ -199,15 +237,141 @@ impl WindowUi {
         }
     }
 
-    fn insert_page(&self, rel: Relative) {
-        self.canvas.insert_blank_page(rel);
+    /// Minutes between crash-recovery autosaves; 0 means they are off.
+    pub(crate) fn autosave_minutes(&self) -> u32 {
+        self.autosave_minutes.get()
     }
 
-    /// Snapshot of the current tool defaults, for persisting across restarts.
-    fn current_settings(&self, dark_mode: bool, autosave_minutes: u32) -> AppSettings {
+    /// Changes the autosave interval and re-arms the timer for it.
+    pub(crate) fn set_autosave_minutes(&self, minutes: u32) {
+        self.autosave_minutes.set(minutes.min(AUTOSAVE_MAX_MINUTES));
+        self.arm_autosave();
+    }
+
+    /// (Re)starts the periodic timer that snapshots unsaved tabs.
+    fn arm_autosave(&self) {
+        if let Some(old) = self.autosave_timer.borrow_mut().take() {
+            old.remove();
+        }
+        let minutes = self.autosave_minutes.get();
+        if minutes > 0 {
+            let ui = self.clone();
+            *self.autosave_timer.borrow_mut() = Some(glib::timeout_add_seconds_local(minutes * 60, move || {
+                ui.autosave_all();
+                glib::ControlFlow::Continue
+            }));
+        }
+    }
+
+    /// The folders pinned in the file browser, in the order they were pinned.
+    pub(crate) fn places(&self) -> Vec<PathBuf> {
+        self.places.borrow().clone()
+    }
+
+    /// Pins `folder` in the file browser or takes it out again. Written to
+    /// disk right away: a pinned folder should survive even a crash.
+    pub(crate) fn set_place(&self, folder: &Path, pinned: bool) {
+        {
+            let mut places = self.places.borrow_mut();
+            places.retain(|p| p != folder);
+            if pinned {
+                places.push(folder.to_path_buf());
+            }
+        }
+        self.persist_settings();
+    }
+
+    /// Opens the sidebar on its Settings tab.
+    fn show_settings(&self) {
+        let opener = self.settings_opener.borrow().clone();
+        if let Some(open) = opener {
+            open();
+        }
+    }
+
+    /// Inserts all pages of the PDF at `path` into the current document,
+    /// above or below the page in view, and scrolls to the first of them.
+    pub(crate) fn insert_pdf(&self, path: &Path, rel: Relative) {
+        let inserted = std::fs::read(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| self.canvas.insert_pdf(file_label(path), bytes, rel));
+        match inserted {
+            Ok(first) => {
+                // The scroll range only grows with the next layout pass, so
+                // jumping right now could stop short of the new pages.
+                let canvas = self.canvas.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(60), move || {
+                    canvas.scroll_to_page(first);
+                });
+            }
+            Err(err) => show_error(&self.window, &format!("Could not insert {}: {err:#}", path.display())),
+        }
+    }
+
+    /// Gives tab `idx` a name of the user's choosing. Only the tab is
+    /// renamed (and with it the file name suggested when saving) - a file
+    /// already on disk keeps its name.
+    fn rename_tab(&self, idx: usize, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        match self.tabs.borrow_mut().get_mut(idx) {
+            Some(tab) => tab.label = name.to_string(),
+            None => return,
+        }
+        self.sync_title();
+    }
+
+    /// Pops up a text field under tab `idx`'s chip to rename it: Enter
+    /// applies, Escape or a click elsewhere leaves the name as it was.
+    fn rename_tab_popover(&self, anchor: &gtk::Box, idx: usize) {
+        let Some(label) = self.tabs.borrow().get(idx).map(|t| t.label.clone()) else {
+            return;
+        };
+        let entry = gtk::Entry::builder().text(label.as_str()).width_chars(26).build();
+        entry.add_css_class("rl-entry");
+        entry.update_property(&[gtk::accessible::Property::Label("Tab name")]);
+        let popover = gtk::Popover::builder().child(&entry).autohide(true).has_arrow(false).build();
+        popover.add_css_class("rl-menu");
+        popover.set_parent(anchor);
+        popover.connect_closed(|p| p.unparent());
+        {
+            let ui = self.clone();
+            let popover = popover.clone();
+            entry.connect_activate(move |entry| {
+                let name = entry.text().to_string();
+                popover.popdown();
+                // Renaming rebuilds the tab strip, this popover's anchor
+                // included - so only once the popover is gone.
+                let ui = ui.clone();
+                glib::idle_add_local_once(move || ui.rename_tab(idx, &name));
+            });
+        }
+        popover.popup();
+        entry.grab_focus();
+    }
+
+    /// Writes the current settings to disk.
+    fn persist_settings(&self) {
+        if let Err(err) = settings::save(&self.current_settings()) {
+            eprintln!("failed to save settings: {err:#}");
+        }
+    }
+
+    /// Snapshot of everything that is kept across restarts.
+    fn current_settings(&self) -> AppSettings {
+        let grid = self.canvas.snap_grid();
         AppSettings {
-            dark_mode,
-            autosave_minutes,
+            dark_mode: adw::StyleManager::default().is_dark(),
+            autosave_minutes: self.autosave_minutes.get(),
+            select_touching: self.canvas.select_touching(),
+            snap_enabled: grid.enabled,
+            snap_size: grid.size,
+            snap_offset: grid.offset,
+            straighten_lines: self.canvas.straighten(),
+            shape_regular: self.canvas.shape_regular(),
+            places: self.places.borrow().clone(),
             pen_color: self.canvas.pen_color(),
             pen_width: self.canvas.pen_width(),
             marker_color: self.canvas.marker_color(),
@@ -229,10 +393,12 @@ impl WindowUi {
     fn new_tab(&self) {
         let idx = {
             let mut tabs = self.tabs.borrow_mut();
-            tabs.push(Tab::blank());
+            tabs.push(Tab::blank(self.canvas.blank_pattern(), self.canvas.pattern_spacing()));
             tabs.len() - 1
         };
         self.switch_to_tab(idx);
+        // A new document starts at its top, wherever the last one was scrolled to.
+        self.canvas.root.vadjustment().set_value(0.0);
     }
 
     /// Opens `path` as chosen from the embedded file browser - no replace/new-tab
@@ -298,20 +464,17 @@ impl WindowUi {
             tabs[old_idx].zoom = zoom;
         }
 
-        let (model, pdf, zoom, path) = {
+        let (model, pdf, zoom) = {
             let mut tabs = self.tabs.borrow_mut();
             let tab = &mut tabs[new_idx];
-            (
-                tab.model.clone(),
-                tab.pdf.take(),
-                tab.zoom,
-                tab.save_path.clone(),
-            )
+            (tab.model.clone(), tab.pdf.take(), tab.zoom)
         };
         self.active_tab.set(new_idx);
         self.canvas
             .set_open_document_with_zoom(OpenDocument { model, pdf }, zoom);
-        self.show_title(path.as_deref());
+        // The tab keeps its label: an opened PDF has no save path, but is
+        // still named after its file.
+        self.sync_title();
     }
 
     /// Closes a tab, asking for confirmation first if it has unsaved changes.
@@ -337,9 +500,9 @@ impl WindowUi {
         }
 
         let dialog = gtk::AlertDialog::builder()
-            .message("Ungespeicherte Änderungen")
-            .detail("Dieser Tab hat ungespeicherte Änderungen. Trotzdem schließen?")
-            .buttons(["Abbrechen", "Schließen"])
+            .message("Unsaved changes")
+            .detail("This tab has unsaved changes. Close it anyway?")
+            .buttons(["Cancel", "Close"])
             .cancel_button(0)
             .default_button(0)
             .modal(true)
@@ -368,19 +531,14 @@ impl WindowUi {
         if active == idx {
             let new_active = idx.min(count - 1);
             self.active_tab.set(new_active);
-            let (model, pdf, zoom, path) = {
+            let (model, pdf, zoom) = {
                 let mut tabs = self.tabs.borrow_mut();
                 let tab = &mut tabs[new_active];
-                (
-                    tab.model.clone(),
-                    tab.pdf.take(),
-                    tab.zoom,
-                    tab.save_path.clone(),
-                )
+                (tab.model.clone(), tab.pdf.take(), tab.zoom)
             };
             self.canvas
                 .set_open_document_with_zoom(OpenDocument { model, pdf }, zoom);
-            self.show_title(path.as_deref());
+            self.sync_title();
         } else {
             if active > idx {
                 self.active_tab.set(active - 1);
@@ -389,46 +547,96 @@ impl WindowUi {
         }
     }
 
-    /// Rebuilds the tab strip under the header from the current tab list.
+    /// Rebuilds the tab strip in the top bar from the current tab list: one
+    /// text tab per document (underlined when active, with a dot while it has
+    /// unsaved changes and a close button that shows on hover), then the
+    /// new-tab button. Right-clicking a tab offers to rename or close it.
     fn rebuild_tab_bar(&self) {
         while let Some(child) = self.tab_bar.first_child() {
             self.tab_bar.remove(&child);
         }
-        let tabs = self.tabs.borrow();
-        // A single tab needs no bar at all.
-        self.tab_bar.set_visible(tabs.len() > 1);
-        if tabs.len() <= 1 {
-            return;
-        }
+        *self.active_dot.borrow_mut() = None;
+
+        let count = self.tabs.borrow().len();
         let active = self.active_tab.get();
+        for i in 0..count {
+            let (label, path) = {
+                let tabs = self.tabs.borrow();
+                (tabs[i].label.clone(), tabs[i].save_path.clone())
+            };
 
-        for (i, tab) in tabs.iter().enumerate() {
-            let chip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            chip.add_css_class("inkpdf-tab");
+            let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            dot.add_css_class("rl-dot");
+            dot.set_valign(gtk::Align::Center);
+            dot.set_visible(self.tab_has_changes(i));
+            dot.set_tooltip_text(Some("Unsaved changes"));
 
-            let label = gtk::Button::builder()
-                .label(tab.label.as_str())
-                .css_classes(["flat"])
-                .build();
-            label.add_css_class("inkpdf-tab-label");
-            if i == active {
-                label.add_css_class("active");
-            }
+            let name = gtk::Label::new(Some(&label));
+            name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            name.set_max_width_chars(28);
+            let face = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            face.append(&dot);
+            face.append(&name);
+
+            let tip = path.map(|p| p.display().to_string()).unwrap_or_else(|| label.clone());
+            let select = gtk::Button::builder().child(&face).tooltip_text(&tip).focus_on_click(false).build();
+            select.add_css_class("rl-btn");
+            select.add_css_class("rl-tab-label");
             {
                 let ui = self.clone();
-                label.connect_clicked(move |_| ui.switch_to_tab(i));
+                select.connect_clicked(move |_| ui.switch_to_tab(i));
             }
-            chip.append(&label);
 
-            let close = flat_icon_button("window-close-symbolic", "Tab schließen");
-            {
+            let chip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            chip.add_css_class("rl-tab");
+            chip.append(&select);
+            if i == active {
+                chip.add_css_class("on");
+                *self.active_dot.borrow_mut() = Some(dot);
+            }
+            // The last remaining tab can't be closed, so it has no button.
+            if count > 1 {
+                let close = icon_button("window-close-symbolic", "Close tab");
+                close.add_css_class("rl-tab-close");
+                close.set_valign(gtk::Align::Center);
                 let ui = self.clone();
                 close.connect_clicked(move |_| ui.close_tab(i));
+                chip.append(&close);
             }
-            chip.append(&close);
-
+            {
+                let ui = self.clone();
+                let anchor = chip.downgrade();
+                add_secondary_click(&chip, move || {
+                    let Some(anchor) = anchor.upgrade() else {
+                        return;
+                    };
+                    let rename = {
+                        let ui = ui.clone();
+                        let anchor = anchor.clone();
+                        move || ui.rename_tab_popover(&anchor, i)
+                    };
+                    let close = {
+                        let ui = ui.clone();
+                        move || ui.close_tab(i)
+                    };
+                    let closable = ui.tabs.borrow().len() > 1;
+                    show_menu(
+                        &anchor,
+                        vec![("Rename…", true, Box::new(rename)), ("Close tab", closable, Box::new(close))],
+                    );
+                });
+            }
             self.tab_bar.append(&chip);
         }
+
+        let new_tab = icon_button("list-add-symbolic", "New tab");
+        new_tab.add_css_class("rl-quiet");
+        new_tab.set_valign(gtk::Align::Center);
+        {
+            let ui = self.clone();
+            new_tab.connect_clicked(move |_| ui.new_tab());
+        }
+        self.tab_bar.append(&new_tab);
     }
 
     /// One autosave tick: snapshots every tab with unsaved changes to the
@@ -504,7 +712,7 @@ impl WindowUi {
             Err(err) => {
                 show_error(
                     &self.window,
-                    &format!("Wiederherstellung von {} fehlgeschlagen: {err:#}", rec.file.display()),
+                    &format!("Could not restore {}: {err:#}", rec.file.display()),
                 );
                 return;
             }
@@ -521,241 +729,125 @@ impl WindowUi {
             t.autosaved_snapshot = Some(model.clone());
         });
         self.show_title(rec.meta.original_path.as_deref());
+        // A document that never had a file is known by its tab's name alone.
+        if rec.meta.original_path.is_none() && !rec.meta.label.trim().is_empty() {
+            self.with_active_tab(|t| t.label = rec.meta.label.clone());
+            self.sync_title();
+        }
     }
 }
 
-pub fn build(app: &adw::Application) -> WindowUi {
-    let title = adw::WindowTitle::new("inkpdf", "");
+/// Builds and presents the main window. `browse`: start with the sidebar
+/// open on the file browser (a start without a file to open).
+pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
+    style::install();
 
-    let header = adw::HeaderBar::new();
-    header.set_title_widget(Some(&title));
-    // Borderless header: no bottom shadow/divider, blends into the canvas area.
-    header.add_css_class("flat");
-
-    // File-browser toggle: packed first so it sits at the very left of the
-    // header, ahead of open/save/new-tab. It's only wired up further down
-    // (see near `register_shortcuts`) once `split_view`/`ui` exist - the
-    // widget itself doesn't need them yet.
-    let browser_toggle = gtk::ToggleButton::builder()
-        .icon_name("sidebar-show-symbolic")
-        .tooltip_text("Dateien")
-        .css_classes(["flat"])
-        .build();
-    header.pack_start(&browser_toggle);
-
-    let open_button = gtk::Button::builder()
-        .icon_name("document-open-symbolic")
-        .tooltip_text("Open")
-        .css_classes(["flat"])
-        .build();
-    let save_button = gtk::Button::builder()
-        .icon_name("document-save-symbolic")
-        .tooltip_text("Save as inkpdf")
-        .css_classes(["flat"])
-        .build();
-    let new_tab_button = gtk::Button::builder()
-        .icon_name("tab-new-symbolic")
-        .tooltip_text("Neuer Tab")
-        .css_classes(["flat"])
-        .build();
-    let export_pdf_button = gtk::Button::builder()
-        .icon_name("document-export-symbolic")
-        .tooltip_text("Als PDF exportieren")
-        .css_classes(["flat"])
-        .build();
-    header.pack_start(&open_button);
-    header.pack_start(&save_button);
-    header.pack_start(&export_pdf_button);
-    header.pack_start(&new_tab_button);
-
-    // Dark/light toggle (default dark = not active).
-    let theme_button = gtk::ToggleButton::builder()
-        .icon_name("weather-clear-night-symbolic")
-        .tooltip_text("Hell/Dunkel umschalten")
-        .css_classes(["flat"])
-        .build();
-    theme_button.connect_toggled(|btn| {
-        let manager = adw::StyleManager::default();
-        if btn.is_active() {
-            manager.set_color_scheme(adw::ColorScheme::ForceLight);
-            btn.set_icon_name("weather-clear-symbolic");
-        } else {
-            manager.set_color_scheme(adw::ColorScheme::ForceDark);
-            btn.set_icon_name("weather-clear-night-symbolic");
-        }
-    });
+    // Persisted tool defaults and the theme go onto the canvas before any
+    // control is built, so every control starts out showing the real value.
+    let saved = settings::load();
+    set_dark(saved.dark_mode);
 
     let canvas = Canvas::new();
+    canvas.set_pen_color(saved.pen_color);
+    canvas.set_pen_width(saved.pen_width);
+    canvas.set_marker_color(saved.marker_color);
+    canvas.set_marker_width(saved.marker_width);
+    canvas.set_shape_kind(saved.shape_kind);
+    canvas.set_shape_color(saved.shape_color);
+    canvas.set_shape_width(saved.shape_width);
+    canvas.set_eraser_width(saved.eraser_width);
+    canvas.set_text_size(saved.text_size);
+    canvas.set_text_color(saved.text_color);
+    canvas.set_text_font(saved.text_font);
+    canvas.set_blank_pattern(saved.blank_pattern);
+    canvas.set_pattern_spacing(saved.blank_pattern_spacing);
+    canvas.set_select_touching(saved.select_touching);
+    canvas.set_snap_grid(SnapGrid { enabled: saved.snap_enabled, size: saved.snap_size, offset: saved.snap_offset });
+    canvas.set_straighten(saved.straighten_lines);
+    canvas.set_shape_regular(saved.shape_regular);
 
-    // Settings menu (behind the gear): zoom, page size, and the theme toggle.
-    let (zoom_row, zoom_label, zoom_minus, zoom_plus) = value_stepper();
-    let (width_row, width_label, width_minus, width_plus) = value_stepper();
-    let (height_row, height_label, height_minus, height_plus) = value_stepper();
-    let reset_button = gtk::Button::builder()
-        .label("Auf PDF-Größe zurücksetzen")
-        .css_classes(["flat"])
-        .build();
-
-    // Page-size controls act on blank pages only; grouped so they can be disabled
-    // together on a rendered PDF page.
-    let size_section = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    size_section.append(&caption("Breite"));
-    size_section.append(&width_row);
-    size_section.append(&caption("Höhe"));
-    size_section.append(&height_row);
-    size_section.append(&reset_button);
-
-    let settings_menu = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    settings_menu.set_margin_top(10);
-    settings_menu.set_margin_bottom(10);
-    settings_menu.set_margin_start(10);
-    settings_menu.set_margin_end(10);
-    settings_menu.append(&caption("Zoom"));
-    settings_menu.append(&zoom_row);
-    settings_menu.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    settings_menu.append(&size_section);
-    settings_menu.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    settings_menu.append(&theme_button);
-    let settings_popover = gtk::Popover::builder().child(&settings_menu).build();
-    let settings_button = gtk::MenuButton::builder()
-        .icon_name("inkpdf-settings-symbolic")
-        .tooltip_text("Settings")
-        .css_classes(["flat"])
-        .popover(&settings_popover)
-        .build();
-    header.pack_end(&settings_button);
-
-    // Keeps the labels in sync with the current zoom/page and disables page-size
-    // controls on non-blank pages. Called when the popover opens and after each step.
-    let refresh_settings: Rc<dyn Fn()> = {
-        let canvas = canvas.clone();
-        let zoom_label = zoom_label.clone();
-        let width_label = width_label.clone();
-        let height_label = height_label.clone();
-        let size_section = size_section.clone();
-        Rc::new(move || {
-            zoom_label.set_text(&format!("{} %", (canvas.zoom() * 100.0).round() as i32));
-            if let Some((w, h)) = canvas.current_page_size() {
-                width_label.set_text(&format!("{} pt", w.round() as i32));
-                height_label.set_text(&format!("{} pt", h.round() as i32));
-            }
-            size_section.set_sensitive(canvas.current_page_is_blank());
-        })
-    };
-
-    let step_zoom = |zoom_in: bool| {
-        let canvas = canvas.clone();
-        let refresh = refresh_settings.clone();
-        move |_: &gtk::Button| {
-            if zoom_in {
-                canvas.zoom_in();
-            } else {
-                canvas.zoom_out();
-            }
-            refresh();
-        }
-    };
-    zoom_minus.connect_clicked(step_zoom(false));
-    zoom_plus.connect_clicked(step_zoom(true));
-
-    let step_size = |dw: f64, dh: f64| {
-        let canvas = canvas.clone();
-        let refresh = refresh_settings.clone();
-        move |_: &gtk::Button| {
-            if let Some((w, h)) = canvas.current_page_size() {
-                canvas.resize_current_page(w + dw, h + dh);
-                refresh();
-            }
-        }
-    };
-    width_minus.connect_clicked(step_size(-PAGE_SIZE_STEP, 0.0));
-    width_plus.connect_clicked(step_size(PAGE_SIZE_STEP, 0.0));
-    height_minus.connect_clicked(step_size(0.0, -PAGE_SIZE_STEP));
-    height_plus.connect_clicked(step_size(0.0, PAGE_SIZE_STEP));
-    {
-        let canvas = canvas.clone();
-        let refresh = refresh_settings.clone();
-        reset_button.connect_clicked(move |_| {
-            canvas.reset_current_page_size();
-            refresh();
-        });
-    }
-    {
-        let refresh = refresh_settings.clone();
-        settings_popover.connect_show(move |_| refresh());
-    }
-
-    load_css();
-
-    // Floating bottom dock overlaid on the canvas: one horizontal pill holding
-    // the tools and, while a tool is active, its options inline to the right —
-    // the pill grows sideways instead of stacking panels over the document.
+    // --- the canvas with its floating controls: tool rail and options card on
+    // the left, page/zoom chip in the bottom right corner
     let overlay = gtk::Overlay::new();
     overlay.set_child(Some(&canvas.root));
     overlay.set_hexpand(true);
+    overlay.set_vexpand(true);
+    let tool_ui = tools::build(&canvas, &overlay);
+    let status = build_status_chip(&canvas);
+    overlay.add_overlay(&status.widget);
 
-    let (details, add_page_button, remove_page_button) = build_details_panel(&canvas);
+    // --- top bar: sidebar toggle, tabs, menu. Wrapped in a WindowHandle so the
+    // window can be dragged by any empty part of it.
+    let sidebar_toggle = gtk::ToggleButton::builder()
+        .icon_name("sidebar-show-symbolic")
+        .tooltip_text("Sidebar: files, pages, settings")
+        .focus_on_click(false)
+        .valign(gtk::Align::Center)
+        .build();
+    sidebar_toggle.add_css_class("rl-btn");
+    sidebar_toggle.add_css_class("rl-quiet");
+    sidebar_toggle.update_property(&[gtk::accessible::Property::Label("Sidebar")]);
 
-    let dock = build_tool_strip(&canvas, &details);
-
-    // The scroller caps the dock at the window width: on a narrow window the
-    // pill becomes horizontally scrollable (External = no visible bar) instead
-    // of being clipped at both ends.
-    let dock_scroller = gtk::ScrolledWindow::builder()
+    // The tabs fill the bar's height, so the active tab's underline sits
+    // right on the bar's bottom edge.
+    let tab_bar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    // External = scrollable without a visible bar: with many tabs the strip
+    // scrolls instead of pushing the menu out of the window.
+    let tab_scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::External)
         .vscrollbar_policy(gtk::PolicyType::Never)
-        .propagate_natural_width(true)
-        .propagate_natural_height(true)
-        .child(&dock)
+        .hexpand(true)
+        .child(&tab_bar)
         .build();
-    dock_scroller.set_halign(gtk::Align::Center);
-    dock_scroller.set_valign(gtk::Align::End);
-    dock_scroller.set_margin_bottom(12);
-    dock_scroller.set_margin_start(12);
-    dock_scroller.set_margin_end(12);
-    overlay.add_overlay(&dock_scroller);
 
-    // While the pointer drags on the canvas (drawing, moving, lassoing), the
-    // dock fades to a ghost so it never sits in the way of the pen; it comes
-    // back the moment the drag ends. Observe-only (capture phase, state never
-    // claimed), so the canvas's own gestures are unaffected.
-    {
-        let observer = gtk::GestureDrag::new();
-        observer.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let dock_fade = dock.clone();
-        observer.connect_drag_update(move |_, dx, dy| {
-            if dx * dx + dy * dy > 25.0 {
-                dock_fade.add_css_class("inkpdf-dock-ghost");
-            }
-        });
-        let dock_fade = dock.clone();
-        observer.connect_drag_end(move |_, _, _| {
-            dock_fade.remove_css_class("inkpdf-dock-ghost");
-        });
-        canvas.root.add_controller(observer);
-    }
+    let menu = build_main_menu();
 
-    let tab_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    tab_bar.add_css_class("inkpdf-tab-bar");
-    // Centered pill chips at their natural width, not a full-width bar.
-    tab_bar.set_halign(gtk::Align::Center);
+    let topbar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    topbar.add_css_class("rl-topbar");
+    topbar.append(&gtk::WindowControls::new(gtk::PackType::Start));
+    topbar.append(&sidebar_toggle);
+    topbar.append(&tab_scroller);
+    topbar.append(&menu);
+    topbar.append(&gtk::WindowControls::new(gtk::PackType::End));
+    let handle = gtk::WindowHandle::new();
+    handle.set_child(Some(&topbar));
 
-    // The file browser sidebar is attached here once `ui` exists below (it
-    // needs `ui` to open files); split_view is its permanent parent. Using
-    // AdwOverlaySplitView (not a manual Box+Revealer) lets libadwaita own the
-    // sidebar's width/animation/collapsing instead of hand-rolled layout math.
+    // --- crash-recovery bar, revealed below the top bar only when leftover
+    // autosaves were found (see the end of this function)
+    let recover_text = gtk::Label::new(None);
+    recover_text.set_xalign(0.0);
+    recover_text.set_hexpand(true);
+    recover_text.set_wrap(true);
+    let discard = outline_button("Discard");
+    let restore = text_button("Restore");
+    restore.add_css_class("rl-accent");
+    let recover_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    recover_row.add_css_class("rl-recover");
+    recover_row.append(&recover_text);
+    recover_row.append(&discard);
+    recover_row.append(&restore);
+    let recover = gtk::Revealer::builder()
+        .child(&recover_row)
+        .transition_type(gtk::RevealerTransitionType::SlideDown)
+        .reveal_child(false)
+        .build();
+
+    // The sidebar is attached once `ui` exists below (the file browser needs
+    // it to open files). AdwOverlaySplitView owns the sidebar's width,
+    // animation and collapsing instead of hand-rolled layout math.
     let split_view = adw::OverlaySplitView::builder()
         .content(&overlay)
         .sidebar_position(gtk::PackType::Start)
         .show_sidebar(false)
-        .min_sidebar_width(FILE_BROWSER_WIDTH)
-        .max_sidebar_width(FILE_BROWSER_WIDTH)
+        .min_sidebar_width(SIDEBAR_WIDTH)
+        .max_sidebar_width(SIDEBAR_WIDTH)
+        .vexpand(true)
         .build();
 
-    let content = adw::ToolbarView::new();
-    content.add_top_bar(&header);
-    content.add_top_bar(&tab_bar);
-    content.set_content(Some(&split_view));
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    content.append(&handle);
+    content.append(&recover);
+    content.append(&split_view);
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
@@ -767,11 +859,15 @@ pub fn build(app: &adw::Application) -> WindowUi {
     let ui = WindowUi {
         window: window.clone(),
         canvas: canvas.clone(),
-        title,
         tab_bar,
-        tabs: Rc::new(RefCell::new(vec![Tab::blank()])),
+        active_dot: Rc::new(RefCell::new(None)),
+        tabs: Rc::new(RefCell::new(vec![Tab::blank(saved.blank_pattern, saved.blank_pattern_spacing)])),
         active_tab: Rc::new(Cell::new(0)),
         autosave_busy: Arc::new(AtomicBool::new(false)),
+        autosave_minutes: Rc::new(Cell::new(saved.autosave_minutes.min(AUTOSAVE_MAX_MINUTES))),
+        autosave_timer: Rc::new(RefCell::new(None)),
+        places: Rc::new(RefCell::new(saved.places.clone())),
+        settings_opener: Rc::new(RefCell::new(None)),
     };
 
     // Start on the first (blank) tab.
@@ -783,69 +879,59 @@ pub fn build(app: &adw::Application) -> WindowUi {
     canvas.set_open_document_with_zoom(OpenDocument { model, pdf }, zoom);
     ui.show_title(None);
 
-    // Restore persisted tool defaults (pen/shape/eraser/text, blank-page
-    // pattern, theme) from the last session, if any.
-    let saved_settings = settings::load();
-    theme_button.set_active(!saved_settings.dark_mode);
-    canvas.set_pen_color(saved_settings.pen_color);
-    canvas.set_pen_width(saved_settings.pen_width);
-    canvas.set_marker_color(saved_settings.marker_color);
-    canvas.set_marker_width(saved_settings.marker_width);
-    canvas.set_shape_kind(saved_settings.shape_kind);
-    canvas.set_shape_color(saved_settings.shape_color);
-    canvas.set_shape_width(saved_settings.shape_width);
-    canvas.set_eraser_width(saved_settings.eraser_width);
-    canvas.set_text_size(saved_settings.text_size);
-    canvas.set_text_color(saved_settings.text_color);
-    canvas.set_text_font(saved_settings.text_font);
-    canvas.set_blank_pattern(saved_settings.blank_pattern);
-    canvas.set_pattern_spacing(saved_settings.blank_pattern_spacing);
-
-    // Crash-recovery autosave: a periodic timer snapshots unsaved tabs; the
-    // interval is adjustable in the settings popover (0 = off) and re-arms
-    // the timer on every change.
-    let autosave_minutes = Rc::new(Cell::new(saved_settings.autosave_minutes));
-    let arm_autosave: Rc<dyn Fn(u32)> = {
-        let ui = ui.clone();
-        let source: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-        Rc::new(move |minutes: u32| {
-            if let Some(old) = source.borrow_mut().take() {
-                old.remove();
-            }
-            if minutes > 0 {
-                let ui = ui.clone();
-                *source.borrow_mut() =
-                    Some(glib::timeout_add_seconds_local(minutes * 60, move || {
-                        ui.autosave_all();
-                        glib::ControlFlow::Continue
-                    }));
-            }
-        })
-    };
-    arm_autosave(saved_settings.autosave_minutes);
+    // Sidebar: Files (the embedded browser - picking a file opens it straight
+    // into a tab), Pages and Settings.
+    let sidebar = sidebar::build(&ui);
+    split_view.set_sidebar(Some(&sidebar.widget));
+    split_view
+        .bind_property("show-sidebar", &sidebar_toggle, "active")
+        .bidirectional()
+        .sync_create()
+        .build();
+    split_view.set_show_sidebar(browse);
     {
-        let (row, label, minus, plus) = value_stepper();
-        let show = |label: &gtk::Label, minutes: u32| {
-            label.set_text(&if minutes == 0 { "Aus".to_string() } else { format!("{minutes} min") });
-        };
-        show(&label, autosave_minutes.get());
-        let step_autosave = |delta: i64| {
-            let minutes = autosave_minutes.clone();
-            let label = label.clone();
-            let arm = arm_autosave.clone();
-            move |_: &gtk::Button| {
-                let v = (minutes.get() as i64 + delta).clamp(0, 60) as u32;
-                minutes.set(v);
-                show(&label, v);
-                arm(v);
-            }
-        };
-        minus.connect_clicked(step_autosave(-1));
-        plus.connect_clicked(step_autosave(1));
-        settings_menu.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        settings_menu.append(&caption("Autosave (0 = aus)"));
-        settings_menu.append(&row);
+        let split_view = split_view.clone();
+        let show_settings = sidebar.show_settings.clone();
+        *ui.settings_opener.borrow_mut() = Some(Rc::new(move || {
+            show_settings();
+            split_view.set_show_sidebar(true);
+        }));
     }
+    {
+        // The page indicator opens the sidebar on Pages; pressed again while
+        // Pages is showing, it closes the sidebar.
+        let split_view = split_view.clone();
+        let show_pages = sidebar.show_pages.clone();
+        let showing_pages = sidebar.showing_pages.clone();
+        let refresh = sidebar.refresh.clone();
+        status.pages.connect_clicked(move |_| {
+            if split_view.shows_sidebar() && showing_pages() {
+                split_view.set_show_sidebar(false);
+            } else {
+                show_pages();
+                split_view.set_show_sidebar(true);
+                refresh();
+            }
+        });
+    }
+
+    // Everything that mirrors canvas state follows it from here.
+    {
+        let ui = ui.clone();
+        let refresh_tools = tool_ui.refresh.clone();
+        let refresh_status = status.refresh.clone();
+        let refresh_sidebar = sidebar.refresh.clone();
+        canvas.connect_changed(move || {
+            refresh_tools();
+            refresh_status();
+            refresh_sidebar();
+            ui.refresh_dirty();
+        });
+    }
+
+    // Crash-recovery autosave: a periodic timer snapshots unsaved tabs. The
+    // interval is set in the sidebar's Settings tab (0 = off).
+    ui.arm_autosave();
 
     // Asks first if any tab has unsaved changes, then persists the current
     // tool defaults when the window actually closes. `confirmed` tracks
@@ -853,15 +939,13 @@ pub fn build(app: &adw::Application) -> WindowUi {
     // request (see below) so it doesn't ask twice.
     {
         let ui = ui.clone();
-        let theme_button = theme_button.clone();
-        let autosave_minutes = autosave_minutes.clone();
         let confirmed = Rc::new(Cell::new(false));
         window.connect_close_request(move |window| {
             if !confirmed.get() && ui.any_tab_dirty() {
                 let dialog = gtk::AlertDialog::builder()
-                    .message("Ungespeicherte Änderungen")
-                    .detail("Es gibt ungespeicherte Änderungen in einem oder mehreren Tabs. Trotzdem schließen?")
-                    .buttons(["Abbrechen", "Schließen"])
+                    .message("Unsaved changes")
+                    .detail("One or more tabs have unsaved changes. Close anyway?")
+                    .buttons(["Cancel", "Close"])
                     .cancel_button(0)
                     .default_button(0)
                     .modal(true)
@@ -877,10 +961,7 @@ pub fn build(app: &adw::Application) -> WindowUi {
                 return glib::Propagation::Stop;
             }
 
-            let current = ui.current_settings(!theme_button.is_active(), autosave_minutes.get());
-            if let Err(err) = settings::save(&current) {
-                eprintln!("failed to save settings: {err:#}");
-            }
+            ui.persist_settings();
             // Deliberate close (any unsaved changes were confirmed away above):
             // leftover autosaves would only trigger a bogus recovery prompt.
             ui.remove_all_autosaves();
@@ -888,141 +969,207 @@ pub fn build(app: &adw::Application) -> WindowUi {
         });
     }
 
-    // Embedded file browser: slides in from the left; picking a file there
-    // opens it straight into a new tab (see FileBrowser::new / open_path_in_new_tab).
-    let file_browser = crate::ui::file_browser::FileBrowser::new(&ui);
-    split_view.set_sidebar(Some(&file_browser.widget));
-    {
-        let split_view = split_view.clone();
-        browser_toggle.connect_toggled(move |btn| split_view.set_show_sidebar(btn.is_active()));
-    }
-
-    register_shortcuts(app, &window, &ui);
-
-    {
-        let ui = ui.clone();
-        open_button.connect_clicked(move |_| open_entry(&ui));
-    }
-    {
-        let ui = ui.clone();
-        save_button.connect_clicked(move |_| ui.save());
-    }
-    {
-        let ui = ui.clone();
-        export_pdf_button.connect_clicked(move |_| export_pdf_dialog(&ui));
-    }
-    {
-        let ui = ui.clone();
-        new_tab_button.connect_clicked(move |_| ui.new_tab());
-    }
-    {
-        let ui = ui.clone();
-        add_page_button.connect_clicked(move |_| ui.insert_page(Relative::After));
-    }
-    {
-        let ui = ui.clone();
-        remove_page_button.connect_clicked(move |_| ui.canvas.delete_current_page());
-    }
-
-    // Right-click menus for choosing before/after the current page.
-    {
-        let ui = ui.clone();
-        let anchor = add_page_button.clone();
-        add_secondary_click(&add_page_button, move || {
-            let before = ui.clone();
-            let after = ui.clone();
-            show_menu(
-                &anchor,
-                vec![
-                    (
-                        "Insert before current page",
-                        true,
-                        Box::new(move || before.insert_page(Relative::Before)),
-                    ),
-                    (
-                        "Insert after current page",
-                        true,
-                        Box::new(move || after.insert_page(Relative::After)),
-                    ),
-                ],
-            );
-        });
-    }
-    {
-        let ui = ui.clone();
-        let anchor = remove_page_button.clone();
-        add_secondary_click(&remove_page_button, move || {
-            let count = ui.canvas.page_count();
-            let current = ui.canvas.current_index();
-            let before_ok = count > 0 && current > 0;
-            let after_ok = count > 0 && current + 1 < count;
-            let before = ui.clone();
-            let after = ui.clone();
-            show_menu(
-                &anchor,
-                vec![
-                    (
-                        "Delete page before current",
-                        before_ok,
-                        Box::new(move || before.canvas.delete_page(Relative::Before)),
-                    ),
-                    (
-                        "Delete page after current",
-                        after_ok,
-                        Box::new(move || after.canvas.delete_page(Relative::After)),
-                    ),
-                ],
-            );
-        });
-    }
+    register_actions(app, &window, &ui);
 
     window.present();
 
     // Crash recovery: leftover autosaves mean the last session never reached
-    // its clean-close cleanup. Escape/dismiss keeps the files for next start;
-    // only an explicit "Verwerfen" deletes them.
-    let recovered = autosave::scan(&autosave_dir());
+    // its clean-close cleanup. Ignoring the bar keeps the files for the next
+    // start; only an explicit "Discard" deletes them.
+    let recovered = Rc::new(autosave::scan(&autosave_dir()));
     if !recovered.is_empty() {
-        let dialog = gtk::AlertDialog::builder()
-            .message("Ungespeicherte Änderungen gefunden")
-            .detail(format!(
-                "inkpdf wurde offenbar beendet, ohne dass {} Dokument(e) gespeichert wurden. Wiederherstellen?",
-                recovered.len()
-            ))
-            .buttons(["Verwerfen", "Wiederherstellen"])
-            .cancel_button(-1)
-            .default_button(1)
-            .modal(true)
-            .build();
-        let ui_for_recovery = ui.clone();
-        dialog.choose(
-            Some(&window),
-            gio::Cancellable::NONE,
-            move |response| match response {
-                Ok(1) => {
-                    for rec in &recovered {
-                        ui_for_recovery.recover_autosave(rec);
-                    }
+        recover_text.set_text(&match recovered.len() {
+            1 => "inkpdf closed last time with unsaved changes in 1 document.".to_string(),
+            n => format!("inkpdf closed last time with unsaved changes in {n} documents."),
+        });
+        recover.set_reveal_child(true);
+        {
+            let ui = ui.clone();
+            let recovered = recovered.clone();
+            let recover = recover.clone();
+            restore.connect_clicked(move |_| {
+                for rec in recovered.iter() {
+                    ui.recover_autosave(rec);
                 }
-                Ok(0) => {
-                    let dir = autosave_dir();
-                    for rec in &recovered {
-                        autosave::remove(&dir, rec.id);
-                    }
+                recover.set_reveal_child(false);
+            });
+        }
+        {
+            let recover = recover.clone();
+            discard.connect_clicked(move |_| {
+                let dir = autosave_dir();
+                for rec in recovered.iter() {
+                    autosave::remove(&dir, rec.id);
                 }
-                _ => {}
-            },
-        );
+                recover.set_reveal_child(false);
+            });
+        }
     }
 
     ui
 }
 
+pub(crate) fn set_dark(dark: bool) {
+    adw::StyleManager::default().set_color_scheme(if dark {
+        adw::ColorScheme::ForceDark
+    } else {
+        adw::ColorScheme::ForceLight
+    });
+}
+
+/// The "…" menu at the right end of the top bar: the file actions, then the
+/// way to the settings.
+fn build_main_menu() -> gtk::MenuButton {
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    list.set_size_request(276, -1);
+    let popover = gtk::Popover::builder().child(&list).has_arrow(false).build();
+    popover.add_css_class("rl-menu");
+
+    // The actions themselves are registered on the window (`register_actions`),
+    // which is also where their keyboard shortcuts come from.
+    let item = |label: &str, shortcut: &str, action: &str| {
+        let name = gtk::Label::new(Some(label));
+        name.set_xalign(0.0);
+        name.set_hexpand(true);
+        let keys = mono(shortcut);
+        keys.add_css_class("rl-hint");
+        let face = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        face.append(&name);
+        face.append(&keys);
+        let item = gtk::Button::builder().child(&face).action_name(action).focus_on_click(false).build();
+        item.add_css_class("rl-btn");
+        item.add_css_class("rl-item");
+        let popover = popover.clone();
+        item.connect_clicked(move |_| popover.popdown());
+        item
+    };
+    let line = || {
+        let line = separator(gtk::Orientation::Horizontal);
+        line.set_margin_top(6);
+        line.set_margin_bottom(6);
+        line.set_margin_start(10);
+        line.set_margin_end(10);
+        line
+    };
+
+    list.append(&item("Open…", "Ctrl+O", "win.open"));
+    list.append(&item("Save", "Ctrl+S", "win.save"));
+    list.append(&item("Save as…", "Ctrl+Shift+S", "win.save-as"));
+    list.append(&item("Export as PDF…", "", "win.export-pdf"));
+    list.append(&line());
+    list.append(&item("Insert PDF into this document…", "", "win.insert-pdf"));
+    list.append(&line());
+    list.append(&item("Settings", "Ctrl+,", "win.settings"));
+
+    let button = gtk::MenuButton::builder()
+        .icon_name("inkpdf-more-symbolic")
+        .tooltip_text("Menu")
+        .popover(&popover)
+        .valign(gtk::Align::Center)
+        .build();
+    button.add_css_class("rl-menubutton");
+    button
+}
+
+/// The chip in the canvas's bottom right corner: which page is in view (a
+/// button that opens the Pages sidebar) and the zoom controls.
+struct StatusChip {
+    widget: gtk::Box,
+    pages: gtk::Button,
+    refresh: Rc<dyn Fn()>,
+}
+
+fn build_status_chip(canvas: &Canvas) -> StatusChip {
+    let page_label = mono("");
+    let icon = gtk::Image::from_icon_name("inkpdf-pagestack-symbolic");
+    icon.set_pixel_size(18);
+    let face = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    face.append(&icon);
+    face.append(&page_label);
+    let pages = gtk::Button::builder().child(&face).tooltip_text("Pages").focus_on_click(false).build();
+    pages.add_css_class("rl-btn");
+    pages.add_css_class("rl-text");
+
+    let divider = separator(gtk::Orientation::Vertical);
+    divider.set_margin_top(11);
+    divider.set_margin_bottom(11);
+    divider.set_margin_start(4);
+    divider.set_margin_end(4);
+
+    let zoom_out = icon_button("list-remove-symbolic", "Zoom out (Ctrl+-)");
+    let zoom_in = icon_button("list-add-symbolic", "Zoom in (Ctrl++)");
+    let zoom_label = mono("");
+    zoom_label.set_width_chars(5);
+    let zoom_reset = gtk::Button::builder()
+        .child(&zoom_label)
+        .tooltip_text("Reset zoom to 100%")
+        .focus_on_click(false)
+        .build();
+    zoom_reset.add_css_class("rl-btn");
+
+    let widget = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    widget.add_css_class("rl-float");
+    widget.add_css_class("rl-chip");
+    widget.set_halign(gtk::Align::End);
+    widget.set_valign(gtk::Align::End);
+    widget.set_margin_end(12);
+    widget.set_margin_bottom(12);
+    widget.append(&pages);
+    widget.append(&divider);
+    widget.append(&zoom_out);
+    widget.append(&zoom_reset);
+    widget.append(&zoom_in);
+
+    let refresh: Rc<dyn Fn()> = {
+        let canvas = canvas.clone();
+        let pages = pages.clone();
+        let zoom_reset = zoom_reset.clone();
+        Rc::new(move || {
+            let count = canvas.page_count();
+            let page = if count == 0 { 0 } else { canvas.current_index() + 1 };
+            page_label.set_text(&format!("{page} / {count}"));
+            pages.update_property(&[gtk::accessible::Property::Label(&format!("Pages, page {page} of {count}"))]);
+            let percent = (canvas.zoom() * 100.0).round() as i32;
+            zoom_label.set_text(&format!("{percent}%"));
+            zoom_reset.update_property(&[gtk::accessible::Property::Label(&format!(
+                "Zoom {percent} percent, reset to 100"
+            ))]);
+        })
+    };
+    {
+        let canvas = canvas.clone();
+        let refresh = refresh.clone();
+        zoom_out.connect_clicked(move |_| {
+            canvas.zoom_out();
+            refresh();
+        });
+    }
+    {
+        let canvas = canvas.clone();
+        let refresh = refresh.clone();
+        zoom_in.connect_clicked(move |_| {
+            canvas.zoom_in();
+            refresh();
+        });
+    }
+    {
+        let canvas = canvas.clone();
+        let refresh = refresh.clone();
+        zoom_reset.connect_clicked(move |_| {
+            canvas.set_zoom(1.0);
+            refresh();
+        });
+    }
+    refresh();
+
+    StatusChip { widget, pages, refresh }
+}
+
 /// Opens an image picker and inserts the chosen file as an image annotation
 /// on the current page (the encoded bytes are embedded verbatim).
-fn insert_image_dialog(anchor: &gtk::Button, canvas: &Canvas) {
+pub(crate) fn insert_image_dialog(anchor: &gtk::Button, canvas: &Canvas) {
     let filter = gtk::FileFilter::new();
-    filter.set_name(Some("Bilder"));
+    filter.set_name(Some("Images"));
     filter.add_mime_type("image/png");
     filter.add_mime_type("image/jpeg");
     filter.add_suffix("png");
@@ -1033,7 +1180,7 @@ fn insert_image_dialog(anchor: &gtk::Button, canvas: &Canvas) {
     filters.append(&filter);
 
     let dialog = gtk::FileDialog::builder()
-        .title("Bild einfügen")
+        .title("Insert image")
         .filters(&filters)
         .modal(true)
         .build();
@@ -1057,19 +1204,26 @@ fn insert_image_dialog(anchor: &gtk::Button, canvas: &Canvas) {
     });
 }
 
-/// Wires Ctrl+O / Ctrl+S / Ctrl+Shift+S to open, save, and save-as.
-fn register_shortcuts(app: &adw::Application, window: &adw::ApplicationWindow, ui: &WindowUi) {
-    let actions: [(&str, &str, Box<dyn Fn(&WindowUi)>); 3] = [
-        ("open", "<Control>o", Box::new(open_entry)),
-        ("save", "<Control>s", Box::new(|ui: &WindowUi| ui.save())),
-        ("save-as", "<Control><Shift>s", Box::new(save_dialog)),
+/// Registers the window's actions - the menu's items activate them by name -
+/// and their keyboard shortcuts, where they have one.
+fn register_actions(app: &adw::Application, window: &adw::ApplicationWindow, ui: &WindowUi) {
+    type Handler = Box<dyn Fn(&WindowUi)>;
+    let actions: [(&str, Option<&str>, Handler); 6] = [
+        ("open", Some("<Control>o"), Box::new(open_entry)),
+        ("save", Some("<Control>s"), Box::new(|ui: &WindowUi| ui.save())),
+        ("save-as", Some("<Control><Shift>s"), Box::new(save_dialog)),
+        ("export-pdf", None, Box::new(export_pdf_dialog)),
+        ("insert-pdf", None, Box::new(insert_pdf_dialog)),
+        ("settings", Some("<Control>comma"), Box::new(|ui: &WindowUi| ui.show_settings())),
     ];
     for (name, accel, handler) in actions {
         let action = gio::SimpleAction::new(name, None);
         let ui = ui.clone();
         action.connect_activate(move |_, _| handler(&ui));
         window.add_action(&action);
-        app.set_accels_for_action(&format!("win.{name}"), &[accel]);
+        if let Some(accel) = accel {
+            app.set_accels_for_action(&format!("win.{name}"), &[accel]);
+        }
     }
 }
 
@@ -1077,9 +1231,9 @@ fn register_shortcuts(app: &adw::Application, window: &adw::ApplicationWindow, u
 /// open the new file in a fresh tab, then proceeds accordingly.
 fn open_entry(ui: &WindowUi) {
     let dialog = gtk::AlertDialog::builder()
-        .message("Neues Dokument öffnen")
-        .detail("Soll das aktuelle Dokument ersetzt oder in einem neuen Tab geöffnet werden?")
-        .buttons(["Abbrechen", "Neuer Tab", "Ersetzen"])
+        .message("Open a document")
+        .detail("Replace the current document, or open the file in a new tab?")
+        .buttons(["Cancel", "New tab", "Replace"])
         .cancel_button(0)
         .default_button(2)
         .modal(true)
@@ -1131,6 +1285,56 @@ fn open_dialog(ui: &WindowUi) {
     });
 }
 
+/// "Insert PDF": picks a PDF file, then asks where its pages should go.
+fn insert_pdf_dialog(ui: &WindowUi) {
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some("PDF"));
+    filter.add_mime_type("application/pdf");
+    filter.add_suffix("pdf");
+
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&filter);
+
+    let dialog = gtk::FileDialog::builder()
+        .title("Insert PDF")
+        .filters(&filters)
+        .modal(true)
+        .build();
+
+    let ui = ui.clone();
+    let parent = ui.window.clone();
+    dialog.open(Some(&parent), gio::Cancellable::NONE, move |result| {
+        let Ok(file) = result else {
+            return;
+        };
+        match file.path() {
+            Some(path) => ask_insert_position(&ui, path),
+            None => show_error(&ui.window, "The file has no local path."),
+        }
+    });
+}
+
+/// Asks whether the pages of the PDF at `path` go above or below the page in
+/// view, then inserts them there.
+fn ask_insert_position(ui: &WindowUi, path: PathBuf) {
+    let dialog = gtk::AlertDialog::builder()
+        .message("Insert PDF")
+        .detail(format!("Where should the pages of “{}” go?", file_label(&path)))
+        .buttons(["Cancel", "Above current page", "Below current page"])
+        .cancel_button(0)
+        .default_button(2)
+        .modal(true)
+        .build();
+
+    let ui = ui.clone();
+    let parent = ui.window.clone();
+    dialog.choose(Some(&parent), gio::Cancellable::NONE, move |response| match response {
+        Ok(1) => ui.insert_pdf(&path, Relative::Before),
+        Ok(2) => ui.insert_pdf(&path, Relative::After),
+        _ => {}
+    });
+}
+
 fn save_dialog(ui: &WindowUi) {
     save_dialog_then(ui, |_| {});
 }
@@ -1142,17 +1346,17 @@ fn save_dialog_then(ui: &WindowUi, and_then: impl Fn(&WindowUi) + 'static) {
     };
 
     // Default the file name to the opened document's name (with the .inkpdf ext).
-    let title = ui.title.title();
+    let title = ui.active_label();
     let stem = Path::new(title.as_str())
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned());
     let initial = match stem {
-        Some(s) if !s.is_empty() && title != "Unbenannt" => format!("{s}.{FILE_EXTENSION}"),
+        Some(s) if !s.is_empty() && title != UNTITLED => format!("{s}.{FILE_EXTENSION}"),
         _ => format!("untitled.{FILE_EXTENSION}"),
     };
 
     let dialog = gtk::FileDialog::builder()
-        .title("Save as inkpdf")
+        .title("Save as")
         .initial_name(initial)
         .modal(true)
         .build();
@@ -1191,17 +1395,17 @@ fn export_pdf_dialog(ui: &WindowUi) {
         return;
     }
 
-    let title = ui.title.title();
+    let title = ui.active_label();
     let stem = Path::new(title.as_str())
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned());
     let initial = match stem {
-        Some(s) if !s.is_empty() && title != "Unbenannt" => format!("{s}.pdf"),
+        Some(s) if !s.is_empty() && title != UNTITLED => format!("{s}.pdf"),
         _ => "untitled.pdf".to_string(),
     };
 
     let dialog = gtk::FileDialog::builder()
-        .title("Als PDF exportieren")
+        .title("Export as PDF")
         .initial_name(initial)
         .modal(true)
         .build();
@@ -1235,9 +1439,9 @@ fn confirm_unsaved_then(ui: &WindowUi, and_then: impl Fn(&WindowUi) + 'static) {
     }
 
     let dialog = gtk::AlertDialog::builder()
-        .message("Ungespeicherte Änderungen")
-        .detail("Das aktuelle Dokument hat ungespeicherte Änderungen. Möchtest du sie speichern, bevor du fortfährst?")
-        .buttons(["Abbrechen", "Verwerfen", "Speichern"])
+        .message("Unsaved changes")
+        .detail("The current document has unsaved changes. Save them before continuing?")
+        .buttons(["Cancel", "Discard", "Save"])
         .cancel_button(0)
         .default_button(2)
         .modal(true)
@@ -1282,755 +1486,6 @@ fn file_label(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// Bottom dock: exclusive tool toggles (all off = move/select mode), the
-/// active tool's options inline behind a separator (the pill grows sideways),
-/// then undo/redo. Selecting a tool switches the options stack to its page.
-fn build_tool_strip(canvas: &Canvas, details: &gtk::Stack) -> gtk::Box {
-    let strip = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    strip.add_css_class("inkpdf-dock");
-
-    // Own leading separator so it appears/disappears together with the options.
-    let options = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    options.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-    options.append(details);
-    options.set_visible(false);
-
-    let tools: [(&str, &str, Tool, &str); 9] = [
-        ("inkpdf-pen-symbolic", "Pen", Tool::Pen, "pen"),
-        ("inkpdf-marker-symbolic", "Marker", Tool::Marker, "marker"),
-        ("inkpdf-shapes-symbolic", "Shapes", Tool::Shape, "shapes"),
-        ("inkpdf-text-symbolic", "Text", Tool::Text, "text"),
-        (
-            "inkpdf-select-symbolic",
-            "Select (drag to lasso strokes/shapes)",
-            Tool::Lasso,
-            "lasso",
-        ),
-        ("inkpdf-eraser-symbolic", "Eraser", Tool::Eraser, "eraser"),
-        (
-            "inkpdf-markdown-symbolic",
-            "Markdown (Shift+Enter renders)",
-            Tool::Markdown,
-            "markdown",
-        ),
-        (
-            "inkpdf-latex-symbolic",
-            "LaTeX (Shift+Enter renders)",
-            Tool::Latex,
-            "latex",
-        ),
-        ("inkpdf-pages-symbolic", "Pages", Tool::Pages, "pages"),
-    ];
-
-    let buttons: Rc<Vec<gtk::ToggleButton>> = Rc::new(
-        tools
-            .iter()
-            .map(|(icon, tip, _, _)| {
-                let button = gtk::ToggleButton::builder()
-                    .icon_name(*icon)
-                    .tooltip_text(*tip)
-                    .build();
-                button.add_css_class("flat");
-                button.add_css_class("circular");
-                strip.append(&button);
-                button
-            })
-            .collect(),
-    );
-
-    for (i, button) in buttons.iter().enumerate() {
-        let canvas = canvas.clone();
-        let all = buttons.clone();
-        let details = details.clone();
-        let options = options.clone();
-        let tool = tools[i].2;
-        let page = tools[i].3.to_string();
-        button.connect_toggled(move |btn| {
-            if btn.is_active() {
-                for other in all.iter() {
-                    if other != btn {
-                        other.set_active(false);
-                    }
-                }
-                canvas.set_tool(tool);
-                details.set_visible_child_name(&page);
-                options.set_visible(true);
-            } else if all.iter().all(|b| !b.is_active()) {
-                canvas.set_tool(Tool::Select);
-                options.set_visible(false);
-            }
-        });
-    }
-
-    strip.append(&options);
-    strip.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-
-    let insert_image = flat_icon_button("inkpdf-image-symbolic", "Bild einfügen (oder Strg+V)");
-    {
-        let canvas = canvas.clone();
-        insert_image.connect_clicked(move |btn| insert_image_dialog(btn, &canvas));
-    }
-    strip.append(&insert_image);
-
-    let undo = flat_icon_button("inkpdf-undo-symbolic", "Rückgängig (Strg+Z)");
-    {
-        let canvas = canvas.clone();
-        undo.connect_clicked(move |_| canvas.undo());
-    }
-    strip.append(&undo);
-    let redo = flat_icon_button("inkpdf-redo-symbolic", "Wiederholen (Strg+Y)");
-    {
-        let canvas = canvas.clone();
-        redo.connect_clicked(move |_| canvas.redo());
-    }
-    strip.append(&redo);
-
-    strip
-}
-
-/// Per-tool options, shown inline inside the dock while a tool is active.
-/// Returns the add/remove-page buttons too, since their click handlers can only
-/// be wired once `WindowUi` exists (see `build()`).
-fn build_details_panel(canvas: &Canvas) -> (gtk::Stack, gtk::Button, gtk::Button) {
-    let stack = gtk::Stack::new();
-    stack.add_css_class("inkpdf-options");
-    // The pill hugs the visible page's natural size instead of the widest page,
-    // animating between widths on tool switch.
-    stack.set_hhomogeneous(false);
-    stack.set_vhomogeneous(false);
-    stack.set_interpolate_size(true);
-    stack.set_transition_type(gtk::StackTransitionType::Crossfade);
-    let (pages_page, add_page_button, remove_page_button) = page_pages(canvas);
-    stack.add_named(&pages_page, Some("pages"));
-    stack.add_named(&page_pen(canvas), Some("pen"));
-    stack.add_named(&page_marker(canvas), Some("marker"));
-    stack.add_named(&page_shapes(canvas), Some("shapes"));
-    stack.add_named(&page_text(canvas), Some("text"));
-    stack.add_named(&page_lasso(canvas), Some("lasso"));
-    stack.add_named(&page_eraser(canvas), Some("eraser"));
-    stack.add_named(&page_markdown(canvas), Some("markdown"));
-    stack.add_named(&page_latex(canvas), Some("latex"));
-    stack.set_visible_child_name("pen");
-    (stack, add_page_button, remove_page_button)
-}
-
-/// One tool's options row inside the pill; children center vertically.
-fn detail_row() -> gtk::Box {
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    row.set_valign(gtk::Align::Center);
-    row
-}
-
-fn flat_icon_button(icon: &str, tip: &str) -> gtk::Button {
-    let button = gtk::Button::builder()
-        .icon_name(icon)
-        .tooltip_text(tip)
-        .build();
-    button.add_css_class("flat");
-    button.add_css_class("circular");
-    button
-}
-
-/// A dim caption label for a settings section.
-fn caption(text: &str) -> gtk::Label {
-    let label = gtk::Label::new(Some(text));
-    label.set_xalign(0.0);
-    label.add_css_class("caption");
-    label.add_css_class("dim-label");
-    label
-}
-
-/// Horizontal stepper for the settings popover: `[-]  value  [+]`. Returns the row,
-/// its centered value label, and the two buttons (wired by the caller).
-fn value_stepper() -> (gtk::Box, gtk::Label, gtk::Button, gtk::Button) {
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let minus = flat_icon_button("list-remove-symbolic", "Kleiner");
-    let plus = flat_icon_button("list-add-symbolic", "Größer");
-    let label = gtk::Label::new(None);
-    label.set_hexpand(true);
-    label.set_width_chars(7);
-    row.append(&minus);
-    row.append(&label);
-    row.append(&plus);
-    (row, label, minus, plus)
-}
-
-fn flat_toggle(icon: &str, tip: &str) -> gtk::ToggleButton {
-    let button = gtk::ToggleButton::builder()
-        .icon_name(icon)
-        .tooltip_text(tip)
-        .build();
-    button.add_css_class("flat");
-    button.add_css_class("circular");
-    button
-}
-
-fn color_button() -> gtk::ColorDialogButton {
-    swatch_button(gdk::RGBA::new(0.0, 0.0, 0.0, 1.0)) // default black everywhere
-}
-
-/// A square color swatch button with the given initial color.
-fn swatch_button(initial: gdk::RGBA) -> gtk::ColorDialogButton {
-    let button = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
-    button.set_rgba(&initial);
-    button.set_size_request(SWATCH, SWATCH);
-    button.set_halign(gtk::Align::Center);
-    button.set_valign(gtk::Align::Center);
-    button
-}
-
-fn color_from_rgba(rgba: &gdk::RGBA) -> Color {
-    Color {
-        r: rgba.red() as f64,
-        g: rgba.green() as f64,
-        b: rgba.blue() as f64,
-        a: rgba.alpha() as f64,
-    }
-}
-
-fn vsep() -> gtk::Separator {
-    gtk::Separator::new(gtk::Orientation::Vertical)
-}
-
-fn fmt_size(value: f64, decimals: usize) -> String {
-    if decimals == 0 {
-        format!("{}", value.round() as i64)
-    } else {
-        format!("{value:.decimals$}")
-    }
-}
-
-/// Uniform inline size control: −, an editable field, + (in a row).
-/// Supports manual entry (float when `decimals > 0`). `on_change` is called with
-/// every new value.
-fn size_stepper(
-    default: f64,
-    min: f64,
-    max: f64,
-    step: f64,
-    decimals: usize,
-    on_change: impl Fn(f64) + 'static,
-) -> gtk::Box {
-    let column = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    column.set_valign(gtk::Align::Center);
-    let value = Rc::new(Cell::new(default));
-    let on_change = Rc::new(on_change);
-
-    let plus = flat_icon_button("list-add-symbolic", "Größer");
-    let minus = flat_icon_button("list-remove-symbolic", "Kleiner");
-    let entry = gtk::Entry::builder()
-        .width_chars(3)
-        .max_width_chars(4)
-        .xalign(0.5)
-        .text(fmt_size(default, decimals))
-        .build();
-
-    // Parses/clamps the typed text, rewrites it, and reports the new value.
-    let commit = {
-        let value = value.clone();
-        let on_change = on_change.clone();
-        move |entry: &gtk::Entry| {
-            let parsed = entry
-                .text()
-                .trim()
-                .replace(',', ".")
-                .parse::<f64>()
-                .unwrap_or(value.get());
-            let v = parsed.clamp(min, max);
-            value.set(v);
-            entry.set_text(&fmt_size(v, decimals));
-            on_change(v);
-        }
-    };
-    {
-        let commit = commit.clone();
-        entry.connect_activate(move |entry| commit(entry));
-    }
-    {
-        let commit = commit.clone();
-        let target = entry.clone();
-        let focus = gtk::EventControllerFocus::new();
-        focus.connect_leave(move |_| commit(&target));
-        entry.add_controller(focus);
-    }
-    let step_by = {
-        let value = value.clone();
-        let entry = entry.clone();
-        let on_change = on_change.clone();
-        move |delta: f64| {
-            let v = (value.get() + delta).clamp(min, max);
-            value.set(v);
-            entry.set_text(&fmt_size(v, decimals));
-            on_change(v);
-        }
-    };
-    {
-        let step_by = step_by.clone();
-        plus.connect_clicked(move |_| step_by(step));
-    }
-    {
-        let step_by = step_by.clone();
-        minus.connect_clicked(move |_| step_by(-step));
-    }
-
-    column.append(&minus);
-    column.append(&entry);
-    column.append(&plus);
-    column
-}
-
-/// Page patterns offered for blank pages, in display order.
-const PAGE_PATTERNS: [(&str, PagePattern); 4] = [
-    ("Leer", PagePattern::Plain),
-    ("Kariert", PagePattern::Grid),
-    ("Gepunktet", PagePattern::Dotted),
-    ("Liniert", PagePattern::Lined),
-];
-
-/// Size (in widget pixels) of a pattern preview thumbnail. Kept at the height
-/// of the other inline dock controls (entries, swatches), so activating the
-/// Pages tool doesn't make the whole dock pill jump in height.
-const PATTERN_THUMB: (i32, i32) = (17, 24);
-
-/// A small live preview of a page pattern (drawn with the same code the canvas
-/// uses), so the picker needs no text label and stays a fixed, narrow width —
-/// unlike a dropdown, whose width would jump around with the selected label.
-fn pattern_thumbnail(pattern: PagePattern) -> gtk::DrawingArea {
-    let (w, h) = PATTERN_THUMB;
-    let area = gtk::DrawingArea::builder()
-        .content_width(w)
-        .content_height(h)
-        .build();
-    area.set_draw_func(move |_, c, w, h| {
-        c.set_source_rgb(1.0, 1.0, 1.0);
-        let _ = c.paint();
-        draw_page_pattern(c, pattern, 6.0, w as f64, h as f64);
-        c.set_source_rgba(0.0, 0.0, 0.0, 0.35);
-        c.set_line_width(1.0);
-        c.rectangle(0.5, 0.5, w as f64 - 1.0, h as f64 - 1.0);
-        let _ = c.stroke();
-    });
-    area
-}
-
-/// "Pages" tool page: insert/delete the current page. Left click acts on the
-/// current page directly; right click opens a before/after choice (wired in
-/// `build()`, once `WindowUi` exists). Also holds the blank-page ruling picker
-/// (pattern + spacing): picking a pattern sets the default for newly inserted
-/// blank pages and, if the current page is itself blank, restyles it too.
-fn page_pages(canvas: &Canvas) -> (gtk::Box, gtk::Button, gtk::Button) {
-    let page = detail_row();
-    let add = flat_icon_button("inkpdf-page-add", "Insert page after current");
-    let remove = flat_icon_button("inkpdf-page-remove", "Delete current page");
-    page.append(&add);
-    page.append(&remove);
-
-    page.append(&vsep());
-    let mut group: Option<gtk::ToggleButton> = None;
-    for (label, pattern) in PAGE_PATTERNS {
-        let toggle = gtk::ToggleButton::builder()
-            .tooltip_text(label)
-            .css_classes(["flat"])
-            .build();
-        toggle.set_child(Some(&pattern_thumbnail(pattern)));
-        if let Some(first) = &group {
-            toggle.set_group(Some(first));
-        } else {
-            group = Some(toggle.clone());
-        }
-        if pattern == canvas.blank_pattern() {
-            toggle.set_active(true);
-        }
-        {
-            let canvas = canvas.clone();
-            toggle.connect_toggled(move |btn| {
-                if btn.is_active() {
-                    canvas.set_blank_pattern(pattern);
-                }
-            });
-        }
-        // Right-click: apply this pattern (with the current spacing) to every
-        // blank page in the document, not just the current one.
-        {
-            let canvas = canvas.clone();
-            let anchor = toggle.clone();
-            add_secondary_click(&toggle, move || {
-                let canvas = canvas.clone();
-                show_menu(
-                    &anchor,
-                    vec![(
-                        "Auf alle Seiten anwenden",
-                        true,
-                        Box::new(move || {
-                            canvas.apply_blank_style_to_all(pattern, canvas.pattern_spacing())
-                        }),
-                    )],
-                );
-            });
-        }
-        page.append(&toggle);
-    }
-
-    {
-        let canvas = canvas.clone();
-        let spacing = canvas.pattern_spacing();
-        page.append(&size_stepper(spacing, 4.0, 60.0, 1.0, 0, move |v| {
-            canvas.set_pattern_spacing(v)
-        }));
-    }
-
-    (page, add, remove)
-}
-
-fn page_pen(canvas: &Canvas) -> gtk::Box {
-    let page = detail_row();
-
-    let color = color_button();
-    {
-        let canvas = canvas.clone();
-        color.connect_rgba_notify(move |btn| canvas.set_pen_color(color_from_rgba(&btn.rgba())));
-    }
-    page.append(&color);
-
-    {
-        let canvas = canvas.clone();
-        page.append(&size_stepper(3.0, 0.5, 20.0, 0.5, 1, move |v| {
-            canvas.set_pen_width(v)
-        }));
-    }
-    page
-}
-
-/// Marker (highlighter) options: color swatch (translucent yellow default) and
-/// stroke width. The swatch's dialog keeps alpha enabled, since translucency is
-/// the whole point of the tool.
-fn page_marker(canvas: &Canvas) -> gtk::Box {
-    let page = detail_row();
-
-    let color = swatch_button(gdk::RGBA::new(1.0, 0.85, 0.2, 0.35));
-    {
-        let canvas = canvas.clone();
-        color.connect_rgba_notify(move |btn| canvas.set_marker_color(color_from_rgba(&btn.rgba())));
-    }
-    page.append(&color);
-
-    {
-        let canvas = canvas.clone();
-        page.append(&size_stepper(12.0, 2.0, 40.0, 1.0, 0, move |v| {
-            canvas.set_marker_width(v)
-        }));
-    }
-    page
-}
-
-fn page_shapes(canvas: &Canvas) -> gtk::Box {
-    let page = detail_row();
-
-    let shapes: [(&str, &str, ShapeKind); 3] = [
-        ("inkpdf-rect-symbolic", "Rechteck", ShapeKind::Rectangle),
-        ("inkpdf-ellipse-symbolic", "Ellipse", ShapeKind::Ellipse),
-        ("inkpdf-line-symbolic", "Linie", ShapeKind::Line),
-    ];
-    let mut group: Option<gtk::ToggleButton> = None;
-    for (icon, tip, kind) in shapes {
-        let toggle = flat_toggle(icon, tip);
-        if let Some(first) = &group {
-            toggle.set_group(Some(first));
-        } else {
-            toggle.set_active(true);
-            group = Some(toggle.clone());
-        }
-        let canvas = canvas.clone();
-        toggle.connect_toggled(move |btn| {
-            if btn.is_active() {
-                canvas.set_shape_kind(kind);
-            }
-        });
-        page.append(&toggle);
-    }
-
-    page.append(&vsep());
-    let color = color_button();
-    {
-        let canvas = canvas.clone();
-        color.connect_rgba_notify(move |btn| canvas.set_shape_color(color_from_rgba(&btn.rgba())));
-    }
-    page.append(&color);
-
-    {
-        let canvas = canvas.clone();
-        page.append(&size_stepper(3.0, 1.0, 20.0, 1.0, 0, move |v| {
-            canvas.set_shape_width(v)
-        }));
-    }
-    page
-}
-
-/// Lasso ("Select") tool page: bulk-edits the current multi-selection. The
-/// shape-kind buttons are plain (momentary), not toggles - like the text
-/// style buttons, they act on the selection and must not stick in :checked.
-/// Lasso ("Select") tool page: pick how a new drag builds a selection -
-/// rectangle marquee (intersects annotation bounds) or freeform lasso (traces
-/// an arbitrary path; anything whose center falls inside gets selected).
-/// Mutually exclusive, like the shape-kind picker on the Shapes tool page.
-fn page_lasso(canvas: &Canvas) -> gtk::Box {
-    let page = detail_row();
-
-    let modes: [(&str, &str, LassoShape); 2] = [
-        ("inkpdf-rect-symbolic", "Rechteck-Auswahl", LassoShape::Rect),
-        (
-            "inkpdf-lasso-symbolic",
-            "Freihand-Lasso",
-            LassoShape::Freeform,
-        ),
-    ];
-    let mut group: Option<gtk::ToggleButton> = None;
-    for (icon, tip, shape) in modes {
-        let toggle = flat_toggle(icon, tip);
-        if let Some(first) = &group {
-            toggle.set_group(Some(first));
-        } else {
-            group = Some(toggle.clone());
-        }
-        if shape == canvas.lasso_shape() {
-            toggle.set_active(true);
-        }
-        let canvas = canvas.clone();
-        toggle.connect_toggled(move |btn| {
-            if btn.is_active() {
-                canvas.set_lasso_shape(shape);
-            }
-        });
-        page.append(&toggle);
-    }
-    page
-}
-
-fn page_text(canvas: &Canvas) -> gtk::Box {
-    let page = detail_row();
-
-    // Font family: a compact icon button opening the system family picker. Only the
-    // family is applied (size/style come from our own controls). A FontDialogButton
-    // would show the full font name and blow up the panel width.
-    let font = flat_icon_button("font-x-generic-symbolic", "Schriftart");
-    {
-        let canvas = canvas.clone();
-        font.connect_clicked(move |btn| {
-            let dialog = gtk::FontDialog::new();
-            let parent = btn.root().and_downcast::<gtk::Window>();
-            let canvas = canvas.clone();
-            let initial: Option<&gtk::pango::FontFamily> = None;
-            dialog.choose_family(
-                parent.as_ref(),
-                initial,
-                gio::Cancellable::NONE,
-                move |res| {
-                    if let Ok(family) = res {
-                        canvas.set_text_font(family.name().to_string());
-                    }
-                },
-            );
-        });
-    }
-    page.append(&font);
-
-    {
-        let canvas = canvas.clone();
-        page.append(&size_stepper(16.0, 8.0, 72.0, 1.0, 0, move |v| {
-            canvas.set_text_size(v)
-        }));
-    }
-
-    let color = color_button();
-    {
-        let canvas = canvas.clone();
-        color.connect_rgba_notify(move |btn| canvas.set_text_color(color_from_rgba(&btn.rgba())));
-    }
-    page.append(&color);
-
-    // Plain (momentary) buttons, not toggles: they act on the selection and must not
-    // stick in a blue :checked state.
-    page.append(&vsep());
-    let styles: [(&str, &str, fn(&Canvas)); 4] = [
-        ("format-text-bold-symbolic", "Fett", Canvas::toggle_bold),
-        (
-            "format-text-italic-symbolic",
-            "Kursiv",
-            Canvas::toggle_italic,
-        ),
-        (
-            "format-text-underline-symbolic",
-            "Unterstrichen",
-            Canvas::toggle_underline,
-        ),
-        (
-            "format-text-strikethrough-symbolic",
-            "Durchgestrichen",
-            Canvas::toggle_strikethrough,
-        ),
-    ];
-    for (icon, tip, action) in styles {
-        let button = flat_icon_button(icon, tip);
-        let canvas = canvas.clone();
-        button.connect_clicked(move |_| action(&canvas));
-        page.append(&button);
-    }
-
-    // Marker (highlighter): the swatch picks the color, the apply button paints it
-    // onto the selection, the clear button removes it.
-    page.append(&vsep());
-    let marker = swatch_button(gdk::RGBA::new(1.0, 0.9, 0.2, 0.4));
-    page.append(&marker);
-    let apply = flat_icon_button("object-select-symbolic", "Markieren");
-    {
-        let canvas = canvas.clone();
-        let marker = marker.clone();
-        apply.connect_clicked(move |_| canvas.set_highlight(color_from_rgba(&marker.rgba())));
-    }
-    page.append(&apply);
-    let clear = flat_icon_button("edit-clear-symbolic", "Marker entfernen");
-    {
-        let canvas = canvas.clone();
-        clear.connect_clicked(move |_| canvas.clear_highlight());
-    }
-    page.append(&clear);
-    page
-}
-
-fn page_eraser(canvas: &Canvas) -> gtk::Box {
-    let page = detail_row();
-    let canvas = canvas.clone();
-    page.append(&size_stepper(10.0, 1.0, 40.0, 0.5, 1, move |v| {
-        canvas.set_eraser_width(v)
-    }));
-    page
-}
-
-/// Markdown tool page: click places a box like Text (raw source shown while
-/// editing); Shift+Enter commits and renders it; clicking it again shows the
-/// source again. Supports a basic Markdown + LaTeX-math subset - see
-/// `layout_and_draw_markdown`/`parse_math` in canvas.rs for exactly what's
-/// covered (headings, bold/italic, lists, code, rules, frac/sqrt/sup/sub and
-/// common Greek letters/operators - not a full CommonMark or TeX engine).
-fn page_markdown(canvas: &Canvas) -> gtk::Box {
-    let page = detail_row();
-    {
-        let canvas = canvas.clone();
-        page.append(&size_stepper(16.0, 8.0, 72.0, 1.0, 0, move |v| {
-            canvas.set_text_size(v)
-        }));
-    }
-    page
-}
-
-/// A box dedicated purely to LaTeX math (no `$...$` wrapper needed - see
-/// `layout_and_draw_latex`/`parse_math` in canvas.rs). The size stepper also
-/// doubles as the "resize if a nested formula got too small" control, since
-/// every nested sup/sub/frac size is a fraction of this base size.
-fn page_latex(canvas: &Canvas) -> gtk::Box {
-    let page = detail_row();
-    {
-        let canvas = canvas.clone();
-        page.append(&size_stepper(16.0, 8.0, 72.0, 1.0, 0, move |v| {
-            canvas.set_text_size(v)
-        }));
-    }
-    page
-}
-
-// Theme-aware floating pills: the background and text follow the light/dark
-// palette (via libadwaita named colors), so the symbolic icons — which paint in
-// the inherited foreground color — recolor automatically with the theme.
-// The named accent colors are overridden app-wide: inkpdf's identity color is
-// its own ink indigo, not the stock GTK blue.
-const PANEL_CSS: &str = "\
-@define-color accent_bg_color #6957e8; \
-@define-color accent_fg_color #ffffff; \
-@define-color accent_color #8a7bff; \
-.inkpdf-dock { \
-  background-color: alpha(@window_bg_color, 0.88); \
-  color: @window_fg_color; \
-  border: 1px solid alpha(@window_fg_color, 0.08); \
-  border-radius: 999px; \
-  padding: 7px 14px; \
-  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.30); \
-  transition: opacity 200ms ease; \
-}\
-.inkpdf-dock-ghost { \
-  opacity: 0.15; \
-}\
-.inkpdf-dock separator { \
-  background-color: alpha(@window_fg_color, 0.15); \
-  margin: 6px 6px; \
-}\
-.inkpdf-dock button:checked { \
-  background-color: @accent_bg_color; \
-  color: @accent_fg_color; \
-}\
-.inkpdf-options entry { \
-  border-radius: 999px; \
-  min-height: 26px; \
-}\
-.inkpdf-tab-bar { \
-  padding: 0 8px 6px 8px; \
-}\
-.inkpdf-tab { \
-  background-color: alpha(@window_fg_color, 0.06); \
-  border-radius: 999px; \
-  padding: 0 2px; \
-}\
-.inkpdf-tab-label { \
-  border-radius: 999px; \
-  padding: 1px 14px; \
-}\
-.inkpdf-tab-label.active { \
-  background-color: alpha(@accent_bg_color, 0.28); \
-  color: @window_fg_color; \
-}\
-.inkpdf-tab button { \
-  border-radius: 999px; \
-}";
-
-/// Installs the panel styling and bundled tool icons once for the default display.
-fn load_css() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        // Default to dark mode; the header toggle can switch to light.
-        adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
-
-        let Some(display) = gdk::Display::default() else {
-            return;
-        };
-
-        let provider = gtk::CssProvider::new();
-        provider.load_from_string(PANEL_CSS);
-        gtk::style_context_add_provider_for_display(
-            &display,
-            &provider,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-
-        // Bundled tool icons (under a hicolor tree, so every theme finds them).
-        // `add_search_path` is a no-op for a path that doesn't exist, so it's
-        // safe to register both candidates unconditionally: the installed
-        // location (relative to the running binary - works for both the
-        // Flatpak's /app prefix and a hypothetical system package) and the
-        // `cargo run`-from-checkout location. These deliberately live under
-        // `share/inkpdf/icons`, not the shared `share/icons` hicolor tree -
-        // Flatpak's export step silently drops icon files there unless
-        // their name matches the app ID, which our per-tool icon names don't.
-        let icon_theme = gtk::IconTheme::for_display(&display);
-        if let Some(installed) = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().and_then(|bin| bin.parent()).map(|prefix| prefix.join("share/inkpdf/icons")))
-        {
-            icon_theme.add_search_path(&installed);
-        }
-        icon_theme.add_search_path(concat!(env!("CARGO_MANIFEST_DIR"), "/data/icons"));
-    });
-}
-
 /// Runs `on_press` when the widget receives a right-click.
 pub(crate) fn add_secondary_click(widget: &impl IsA<gtk::Widget>, on_press: impl Fn() + 'static) {
     let gesture = gtk::GestureClick::builder()
@@ -2042,21 +1497,26 @@ pub(crate) fn add_secondary_click(widget: &impl IsA<gtk::Widget>, on_press: impl
 
 pub(crate) type MenuItem = (&'static str, bool, Box<dyn Fn()>);
 
-/// Pops up a small menu of labelled actions anchored to `anchor`.
+/// Pops up a small menu of labelled actions anchored to `anchor`. Picking
+/// one closes the menu first and runs the action right after - an action may
+/// well remove the very widget the menu hangs on (closing a tab, say).
 pub(crate) fn show_menu(anchor: &impl IsA<gtk::Widget>, items: Vec<MenuItem>) {
     let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let popover = gtk::Popover::builder().autohide(true).build();
+    let popover = gtk::Popover::builder().autohide(true).has_arrow(false).build();
+    popover.add_css_class("rl-menu");
 
     for (label, enabled, callback) in items {
-        let item = gtk::Button::builder()
-            .label(label)
-            .sensitive(enabled)
-            .build();
-        item.add_css_class("flat");
+        let face = gtk::Label::new(Some(label));
+        face.set_xalign(0.0);
+        let item = gtk::Button::builder().child(&face).sensitive(enabled).build();
+        item.add_css_class("rl-btn");
+        item.add_css_class("rl-item");
         let popover = popover.clone();
+        let callback: Rc<dyn Fn()> = Rc::from(callback);
         item.connect_clicked(move |_| {
-            callback();
             popover.popdown();
+            let callback = callback.clone();
+            glib::idle_add_local_once(move || callback());
         });
         list.append(&item);
     }

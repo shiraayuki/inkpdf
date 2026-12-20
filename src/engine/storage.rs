@@ -51,9 +51,10 @@ mod tests {
                 name: "sample.pdf".into(),
                 bytes: vec![0x25, 0x50, 0x44, 0x46, 0x2d, 1, 2, 3, 4, 5].into(),
             }),
+            extra_sources: Vec::new(),
             pages: vec![
                 Page {
-                    kind: PageKind::Pdf { page_index: 0 },
+                    kind: PageKind::Pdf { page_index: 0, source: 0 },
                     width: 595.0,
                     height: 842.0,
                     annotations: vec![Annotation {
