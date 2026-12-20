@@ -129,16 +129,6 @@ pub struct TextAnnotation {
     pub runs: Vec<TextRun>,
 }
 
-impl TextAnnotation {
-    /// The characters with their styles, flattened across runs.
-    pub fn glyphs(&self) -> Vec<(char, TextStyle)> {
-        self.runs
-            .iter()
-            .flat_map(|run| run.text.chars().map(|ch| (ch, run.style.clone())))
-            .collect()
-    }
-}
-
 /// A freehand pen stroke: a polyline in page points.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct StrokeAnnotation {

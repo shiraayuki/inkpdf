@@ -80,7 +80,9 @@ const NOTIFY_DELAY: Duration = Duration::from_millis(80);
 #[derive(Clone)]
 struct Glyph {
     ch: char,
-    style: TextStyle,
+    /// Shared by the glyphs of a run (copied only when one is restyled):
+    /// a style holds its font's name, too much to copy per character.
+    style: Rc<TextStyle>,
 }
 
 /// Whether an edit session's raw glyph buffer will commit as a styled text
@@ -132,6 +134,11 @@ impl TextEdit {
 
     fn insert(&mut self, ch: char, style: TextStyle) {
         self.delete_selection();
+        // Shares the style of the glyph before, if it is the same.
+        let style = match self.cursor.checked_sub(1).and_then(|i| self.glyphs.get(i)) {
+            Some(before) if *before.style == style => before.style.clone(),
+            _ => Rc::new(style),
+        };
         self.glyphs.insert(self.cursor, Glyph { ch, style });
         self.cursor += 1;
         self.anchor = None;
@@ -276,7 +283,7 @@ impl TextEdit {
     fn style_selection(&mut self, f: impl Fn(&mut TextStyle)) -> bool {
         if let Some((s, e)) = self.selection() {
             for g in &mut self.glyphs[s..e] {
-                f(&mut g.style);
+                f(Rc::make_mut(&mut g.style));
             }
             true
         } else {
@@ -289,8 +296,8 @@ impl TextEdit {
         let mut runs: Vec<TextRun> = Vec::new();
         for g in &self.glyphs {
             match runs.last_mut() {
-                Some(last) if last.style == g.style => last.text.push(g.ch),
-                _ => runs.push(TextRun { text: g.ch.to_string(), style: g.style.clone() }),
+                Some(last) if last.style == *g.style => last.text.push(g.ch),
+                _ => runs.push(TextRun { text: g.ch.to_string(), style: (*g.style).clone() }),
             }
         }
         runs
@@ -310,7 +317,8 @@ impl TextEdit {
 /// Builds a plain (uniformly default-styled) glyph buffer from raw text, for
 /// editing a Markdown box's source (which has no per-character styling).
 fn glyphs_from_plain(source: &str) -> Vec<Glyph> {
-    source.chars().map(|ch| Glyph { ch, style: TextStyle::default() }).collect()
+    let style = Rc::new(TextStyle::default());
+    source.chars().map(|ch| Glyph { ch, style: style.clone() }).collect()
 }
 
 /// An annotation lifted out of the model while being dragged (any kind).
@@ -1941,7 +1949,7 @@ impl Canvas {
                 Some((ed, (s, e))) => {
                     let target = !ed.glyphs[s..e].iter().all(|g| get(&g.style));
                     for g in &mut ed.glyphs[s..e] {
-                        set(&mut g.style, target);
+                        set(Rc::make_mut(&mut g.style), target);
                     }
                     set(text_style, target);
                 }
@@ -5247,8 +5255,16 @@ fn annotation_at(page: &Page, lx: f64, ly: f64) -> Option<usize> {
     None
 }
 
+/// The characters of `t` with their styles, flattened across its runs:
+/// each run's style made once and shared by its characters.
 fn ann_glyphs(t: &TextAnnotation) -> Vec<Glyph> {
-    t.glyphs().into_iter().map(|(ch, style)| Glyph { ch, style }).collect()
+    t.runs
+        .iter()
+        .flat_map(|run| {
+            let style = Rc::new(run.style.clone());
+            run.text.chars().map(move |ch| Glyph { ch, style: style.clone() })
+        })
+        .collect()
 }
 
 /// Selects a glyph's font family, slant, and weight on the context.
@@ -8309,7 +8325,8 @@ mod tests {
     }
 
     fn glyphs_of(s: &str) -> Vec<Glyph> {
-        s.chars().map(|ch| Glyph { ch, style: TextStyle::default() }).collect()
+        let style = Rc::new(TextStyle::default());
+        s.chars().map(|ch| Glyph { ch, style: style.clone() }).collect()
     }
 
     fn empty_edit() -> TextEdit {
