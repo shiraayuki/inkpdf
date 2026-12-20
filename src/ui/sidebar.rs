@@ -21,11 +21,11 @@ use crate::ui::widgets::{
 };
 use crate::ui::window::{WindowUi, add_secondary_click, set_dark, show_menu};
 
-/// Width of a page thumbnail in the Pages tab (logical pixels): two columns
-/// of them fit the sidebar.
+/// Width of a page thumbnail in the Pages tab (logical pixels): three
+/// columns of them fit the sidebar.
 const THUMB_WIDTH: i32 = 150;
 /// Page thumbnails per row in the Pages tab.
-const THUMB_COLUMNS: usize = 2;
+const THUMB_COLUMNS: usize = 3;
 
 /// The sidebar's sections, in rail order: (stack name, title, icon).
 const SECTIONS: [(&str, &str, &str); 3] = [
