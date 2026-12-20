@@ -37,11 +37,13 @@ pub const SANDBOX_SELFTEST_ARG: &str = "--pdf-sandbox-selftest";
 
 /// Path to the `inkpdf` binary to re-invoke as a worker. Uses the real
 /// running executable in production; unit tests run inside a separate test
-/// harness binary (`target/<profile>/deps/inkpdf-<hash>`) that has no
-/// worker-dispatch logic of its own - `CARGO_BIN_EXE_inkpdf` isn't available
-/// here (Cargo only sets it for integration tests/benches), so tests derive
-/// the sibling `inkpdf` binary's path instead, which `cargo test` already
-/// built alongside the test harness.
+/// harness binary that has no worker-dispatch logic of its own -
+/// `CARGO_BIN_EXE_inkpdf` isn't available here (Cargo only sets it for
+/// integration tests/benches), so tests look for the `inkpdf` binary that
+/// `cargo test` already built alongside the harness. Where the harness sits
+/// relative to it depends on the Cargo version (`target/<profile>/deps/`, or
+/// `target/<profile>/build/inkpdf/<hash>/out/` with the newer build-dir
+/// layout), so this walks up to the first directory that has one.
 #[cfg(not(test))]
 pub(crate) fn worker_exe_path() -> PathBuf {
     std::env::current_exe().expect("current executable path")
@@ -49,13 +51,13 @@ pub(crate) fn worker_exe_path() -> PathBuf {
 
 #[cfg(test)]
 pub(crate) fn worker_exe_path() -> PathBuf {
-    let mut exe = std::env::current_exe().expect("current test exe path");
-    exe.pop(); // drop the test harness binary's own file name
-    if exe.ends_with("deps") {
-        exe.pop();
-    }
-    exe.push("inkpdf");
-    exe
+    let harness = std::env::current_exe().expect("current test exe path");
+    harness
+        .ancestors()
+        .skip(1) // the harness binary itself
+        .map(|dir| dir.join("inkpdf"))
+        .find(|candidate| candidate.is_file())
+        .expect("inkpdf binary built next to the test harness")
 }
 
 /// Spawns a fresh, sandboxed export worker, hands it `doc`, and waits for it
