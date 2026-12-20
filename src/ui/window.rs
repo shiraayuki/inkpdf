@@ -253,6 +253,8 @@ pub struct WindowUi {
     autosave_timer: Rc<RefCell<Option<glib::SourceId>>>,
     /// Folders pinned in the file browser.
     places: Rc<RefCell<Vec<PathBuf>>>,
+    /// The files opened or saved last, most recent first.
+    recent: Rc<RefCell<Vec<PathBuf>>>,
     /// The tools' color swatches, as the user set them.
     palettes: tools::SharedPalettes,
     /// Whether the file browser lists hidden folders and files, and how to
@@ -345,6 +347,7 @@ impl WindowUi {
                 });
                 self.canvas.set_open_document(open);
                 self.show_title(Some(path));
+                self.note_recent(path, true);
             }
             Err(err) => show_error(&self.window, &format!("{err:#}")),
         }
@@ -517,6 +520,28 @@ impl WindowUi {
         self.places.borrow().clone()
     }
 
+    /// The files opened or saved last that are still there, most recent
+    /// first - for the file browser's Recent list.
+    pub(crate) fn recent(&self) -> Vec<PathBuf> {
+        self.recent.borrow().iter().filter(|p| p.is_file()).take(RECENT_SHOWN).cloned().collect()
+    }
+
+    /// Puts `path` at the top of the recent files (or takes it out, for
+    /// `!keep`), writes the list to disk and shows it in the file browser.
+    pub(crate) fn note_recent(&self, path: &Path, keep: bool) {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        remember(&mut self.recent.borrow_mut(), &path, keep);
+        self.persist_settings();
+        self.refresh_browser();
+    }
+
+    fn refresh_browser(&self) {
+        let refresh = self.browser_refresh.borrow().clone();
+        if let Some(refresh) = refresh {
+            refresh();
+        }
+    }
+
     /// Pins `folder` in the file browser or takes it out again. Written to
     /// disk right away: a pinned folder should survive even a crash.
     pub(crate) fn set_place(&self, folder: &Path, pinned: bool) {
@@ -561,10 +586,11 @@ impl WindowUi {
         }
         let changed = {
             let mut places = self.places.borrow_mut();
+            let mut recent = self.recent.borrow_mut();
             let mut changed = false;
-            for place in places.iter_mut() {
-                if let Some(new) = moved_path(place, from, to) {
-                    *place = new;
+            for path in places.iter_mut().chain(recent.iter_mut()) {
+                if let Some(new) = moved_path(path, from, to) {
+                    *path = new;
                     changed = true;
                 }
             }
@@ -588,9 +614,10 @@ impl WindowUi {
                 tab.opened_from = None;
             }
         }
-        let before = self.places.borrow().len();
+        let before = self.places.borrow().len() + self.recent.borrow().len();
         self.places.borrow_mut().retain(|p| !p.starts_with(path));
-        if self.places.borrow().len() != before {
+        self.recent.borrow_mut().retain(|p| !p.starts_with(path));
+        if self.places.borrow().len() + self.recent.borrow().len() != before {
             self.persist_settings();
         }
     }
@@ -604,10 +631,7 @@ impl WindowUi {
     pub(crate) fn set_show_hidden(&self, show: bool) {
         self.show_hidden.set(show);
         self.persist_settings();
-        let refresh = self.browser_refresh.borrow().clone();
-        if let Some(refresh) = refresh {
-            refresh();
-        }
+        self.refresh_browser();
     }
 
     /// Lets the file browser know how to list its folder again.
@@ -722,6 +746,7 @@ impl WindowUi {
             shape_regular: self.canvas.shape_regular(),
             shortcuts: self.keymap.borrow().changes().clone(),
             places: self.places.borrow().clone(),
+            recent: self.recent.borrow().clone(),
             show_hidden: self.show_hidden.get(),
             beside_share: self.beside.share.get(),
             pen_color: self.canvas.pen_color(),
@@ -1378,6 +1403,7 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
         autosave_minutes: Rc::new(Cell::new(saved.autosave_minutes.min(AUTOSAVE_MAX_MINUTES))),
         autosave_timer: Rc::new(RefCell::new(None)),
         places: Rc::new(RefCell::new(saved.places.clone())),
+        recent: Rc::new(RefCell::new(saved.recent.clone())),
         palettes,
         show_hidden: Rc::new(Cell::new(saved.show_hidden)),
         browser_refresh: Rc::new(RefCell::new(None)),
@@ -2285,6 +2311,7 @@ fn save_dialog_then(ui: &WindowUi, and_then: impl Fn(&WindowUi) + 'static) {
                     t.saved_snapshot = Some(saved);
                     t.label = file_label(&path);
                 });
+                ui.note_recent(&path, true);
                 ui.sync_title();
                 ui.refresh_dirty();
                 and_then(ui);
@@ -2396,6 +2423,21 @@ fn show_error(window: &adw::ApplicationWindow, message: &str) {
     dialog.show(Some(window));
 }
 
+/// How many recent files the file browser shows, and how many are kept
+/// (more than shown, so that files gone missing don't empty the list).
+const RECENT_SHOWN: usize = 5;
+const RECENT_KEPT: usize = 12;
+
+/// Puts `path` at the front of `recent` (once), or takes it out for
+/// `!keep`; at most `RECENT_KEPT` stay.
+fn remember(recent: &mut Vec<PathBuf>, path: &Path, keep: bool) {
+    recent.retain(|p| p != path);
+    if keep {
+        recent.insert(0, path.to_path_buf());
+        recent.truncate(RECENT_KEPT);
+    }
+}
+
 /// Where `path` is after `from` was renamed to `to`, if it was `from` or
 /// inside it.
 fn moved_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
@@ -2453,6 +2495,21 @@ pub(crate) fn show_menu(anchor: &impl IsA<gtk::Widget>, items: Vec<MenuItem>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recent_file_comes_first_once_and_the_list_stays_short() {
+        let mut recent = Vec::new();
+        for i in 0..20 {
+            remember(&mut recent, Path::new(&format!("/notes/{i}.pdf")), true);
+        }
+        assert_eq!(recent.len(), RECENT_KEPT);
+        assert_eq!(recent[0], Path::new("/notes/19.pdf"));
+        remember(&mut recent, Path::new("/notes/15.pdf"), true);
+        assert_eq!(recent[0], Path::new("/notes/15.pdf"));
+        assert_eq!(recent.iter().filter(|p| p.ends_with("15.pdf")).count(), 1);
+        remember(&mut recent, Path::new("/notes/15.pdf"), false);
+        assert!(!recent.iter().any(|p| p.ends_with("15.pdf")));
+    }
 
     #[test]
     fn a_renamed_folder_takes_the_paths_inside_it_along() {

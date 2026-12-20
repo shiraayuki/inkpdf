@@ -62,6 +62,8 @@ pub struct AppSettings {
     pub shortcuts: std::collections::BTreeMap<String, Vec<String>>,
     /// Folders the user pinned in the file browser, in the order pinned.
     pub places: Vec<PathBuf>,
+    /// The files opened or saved last, most recent first.
+    pub recent: Vec<PathBuf>,
     /// Whether the file browser lists hidden folders and files (names
     /// starting with a dot).
     pub show_hidden: bool,
@@ -104,6 +106,7 @@ impl Default for AppSettings {
             shape_regular: false,
             shortcuts: Default::default(),
             places: Vec::new(),
+            recent: Vec::new(),
             show_hidden: false,
             beside_share: 0.5,
         }

@@ -29,6 +29,10 @@ pub struct FileBrowser {
 struct Browser {
     ui: WindowUi,
     dir: RefCell<PathBuf>,
+    /// The "Recent" rows - the files opened or saved last - and their
+    /// section, hidden while there are none.
+    recent: gtk::Box,
+    recent_section: gtk::Box,
     /// The "Places" rows: the standard folders, then the pinned ones.
     places: gtk::Box,
     /// The current folder's rows.
@@ -48,6 +52,9 @@ struct Browser {
 
 impl FileBrowser {
     pub fn new(ui: &WindowUi) -> Self {
+        let recent = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let recent_section = section("Recent");
+        recent_section.append(&recent);
         let places = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let places_section = section("Places");
         places_section.append(&places);
@@ -96,12 +103,15 @@ impl FileBrowser {
         folder_section.append(&scroller);
 
         let widget = tab_column();
+        widget.append(&recent_section);
         widget.append(&places_section);
         widget.append(&folder_section);
 
         let browser = Rc::new(Browser {
             ui: ui.clone(),
             dir: RefCell::new(glib::home_dir()),
+            recent,
+            recent_section,
             places,
             entries,
             crumbs,
@@ -180,6 +190,14 @@ impl Browser {
         let dir = self.dir.borrow().clone();
         let pinned = self.ui.places();
         let standard = standard_places();
+
+        // --- Recent: the files opened or saved last.
+        clear(&self.recent);
+        let recent = self.ui.recent();
+        self.recent_section.set_visible(!recent.is_empty());
+        for path in &recent {
+            self.recent.append(&self.recent_row(path));
+        }
 
         // --- Places: the standard folders, then the pinned ones. The one
         // you are in (or deepest inside of) is marked.
@@ -280,6 +298,47 @@ impl Browser {
 
     /// One row of Places. `removable`: a folder the user pinned (the
     /// standard ones stay), so right-clicking offers to take it out again.
+    /// A row of the Recent list: opens the file on a click (or goes to its
+    /// tab); its right-click menu also opens it in a tab of its own or
+    /// beside, or takes it off the list.
+    fn recent_row(self: &Rc<Self>, path: &Path) -> gtk::Button {
+        let is_inkpdf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case(FILE_EXTENSION));
+        let icon = if is_inkpdf { "document-edit-symbolic" } else { "x-office-document-symbolic" };
+        let row = list_row(icon, &folder_name(path));
+        // The folder it is in, so that two files of one name tell apart.
+        if let (Some(face), Some(folder)) = (row.child().and_downcast::<gtk::Box>(), path.parent()) {
+            let place = gtk::Label::new(Some(&place_name(folder)));
+            place.add_css_class("rl-meta");
+            place.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            place.set_max_width_chars(14);
+            face.append(&place);
+        }
+        row.set_tooltip_text(Some(&path.display().to_string()));
+        {
+            let ui = self.ui.clone();
+            let path = path.to_path_buf();
+            row.connect_clicked(move |_| ui.open_from_browser(&path, false));
+        }
+        let ui = self.ui.clone();
+        let path = path.to_path_buf();
+        let anchor = row.downgrade();
+        add_secondary_click(&row, move || {
+            let Some(anchor) = anchor.upgrade() else {
+                return;
+            };
+            let item = |action: fn(&WindowUi, &Path)| -> Box<dyn Fn()> {
+                let (ui, path) = (ui.clone(), path.clone());
+                Box::new(move || action(&ui, &path))
+            };
+            show_menu(&anchor, vec![
+                ("Open in new tab", true, item(|ui, path| ui.open_from_browser(path, true))),
+                ("Open beside", true, item(|ui, path| ui.open_beside(path))),
+                ("Remove from Recent", true, item(|ui, path| ui.note_recent(path, false))),
+            ]);
+        });
+        row
+    }
+
     fn place_row(self: &Rc<Self>, icon: &str, name: &str, path: &Path, here: Option<&PathBuf>, removable: bool) -> gtk::Button {
         let row = list_row(icon, name);
         row.set_tooltip_text(Some(&path.display().to_string()));
