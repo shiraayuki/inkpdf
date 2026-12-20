@@ -42,6 +42,6 @@ jobs:
           mv dist/inkpdf.flatpak "dist/inkpdf-$version-x86_64.flatpak"
           (cd dist && sha256sum -- * > SHA256SUMS.txt)
           # The CHANGELOG section of this version: from its heading to the next.
-          awk -v v="$version" '/^## /{p = index($0, "[" v "]") > 0; next} p' CHANGELOG.md > notes.md
+          awk -v v="$version" '/^## /{p = index($0, "[" v "]") > 0; next} /^\[[^]]*\]: /{next} p' CHANGELOG.md > notes.md
           gh release create "$TAG" --draft --verify-tag --title "inkpdf $version" \
             --notes-file notes.md dist/*

@@ -38,7 +38,7 @@ The first release, for Linux and Windows.
 
 ### Get it
 - Windows installer and portable zip.
-- AUR packages `inkpdf` and `inkpdf-git`.
+- PKGBUILDs for the AUR packages `inkpdf` and `inkpdf-git`, in `packaging/arch`.
 - Flatpak (build it yourself, or the bundle on the release page).
 
 [Unreleased]: https://github.com/shiraayuki/inkpdf/compare/v0.1.0...HEAD
