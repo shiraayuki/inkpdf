@@ -15,6 +15,7 @@ use crate::engine::pdf::PdfDocument;
 use crate::engine::storage;
 use crate::ui::canvas::{Canvas, Relative, SnapGrid};
 use crate::ui::settings::{self, AppSettings};
+use crate::ui::tab_strip::TabStripLayout;
 use crate::ui::widgets::{icon_button, mono, outline_button, separator, text_button};
 use crate::ui::{sidebar, style, tools};
 
@@ -572,9 +573,12 @@ impl WindowUi {
             dot.set_visible(self.tab_has_changes(i));
             dot.set_tooltip_text(Some("Unsaved changes"));
 
+            // Tabs are all equally wide (see `TabStripLayout`); a name that
+            // doesn't fit is shortened in the middle.
             let name = gtk::Label::new(Some(&label));
             name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-            name.set_max_width_chars(28);
+            name.set_xalign(0.0);
+            name.set_hexpand(true);
             let face = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             face.append(&dot);
             face.append(&name);
@@ -583,6 +587,7 @@ impl WindowUi {
             let select = gtk::Button::builder().child(&face).tooltip_text(&tip).focus_on_click(false).build();
             select.add_css_class("rl-btn");
             select.add_css_class("rl-tab-label");
+            select.set_hexpand(true);
             {
                 let ui = self.clone();
                 select.connect_clicked(move |_| ui.switch_to_tab(i));
@@ -794,6 +799,7 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
     // straight into the canvas below it.
     let tab_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     tab_bar.set_valign(gtk::Align::End);
+    tab_bar.set_layout_manager(Some(TabStripLayout::default()));
     // External = scrollable without a visible bar: with many tabs the strip
     // scrolls instead of pushing the menu out of the window.
     let tab_scroller = gtk::ScrolledWindow::builder()
