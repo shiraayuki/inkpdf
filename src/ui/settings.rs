@@ -51,6 +51,8 @@ pub struct AppSettings {
     pub show_grid: bool,
     /// Rectangles and ellipses are drawn as squares and circles.
     pub shape_regular: bool,
+    /// Keyboard shortcuts changed from their defaults, by command id.
+    pub shortcuts: std::collections::BTreeMap<String, Vec<String>>,
     /// Folders the user pinned in the file browser, in the order pinned.
     pub places: Vec<PathBuf>,
     /// Whether the file browser lists hidden folders and files (names
@@ -87,6 +89,7 @@ impl Default for AppSettings {
             touch_draws: false,
             show_grid: false,
             shape_regular: false,
+            shortcuts: Default::default(),
             places: Vec::new(),
             show_hidden: false,
         }

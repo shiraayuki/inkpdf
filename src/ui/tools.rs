@@ -99,6 +99,10 @@ pub struct ToolUi {
     /// Brings the rail and card in line with the canvas (selection count,
     /// undo/redo availability, color dots). Wire it to `Canvas::connect_changed`.
     pub refresh: Rc<dyn Fn()>,
+    /// Picks the tool at a rail position (as its keyboard shortcut does),
+    /// and tells which one is picked.
+    pub pick: Rc<dyn Fn(usize)>,
+    pub picked: Rc<dyn Fn() -> usize>,
 }
 
 /// Builds the rail and the options card and adds both to `overlay`, which must
@@ -290,7 +294,19 @@ pub fn build(canvas: &Canvas, overlay: &gtk::Overlay) -> ToolUi {
         })
     };
     refresh();
-    ToolUi { refresh }
+    let pick: Rc<dyn Fn(usize)> = {
+        let (active, open, apply) = (active.clone(), open.clone(), apply.clone());
+        Rc::new(move |i| {
+            if i >= SLOTS.len() || active.get() == i {
+                return;
+            }
+            active.set(i);
+            open.set(SLOTS[i].0 == Slot::Image);
+            apply();
+        })
+    };
+    let picked: Rc<dyn Fn() -> usize> = Rc::new(move || active.get());
+    ToolUi { refresh, pick, picked }
 }
 
 /// One tool button of the rail; tools with a color of their own also get a

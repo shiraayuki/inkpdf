@@ -19,6 +19,7 @@ use crate::engine::document::{
     ShapeKind, StrokeAnnotation, TextAnnotation, TextRun, TextStyle,
 };
 use crate::engine::pdf::{OutlineEntry, PageText, PdfDocument};
+use crate::ui::shortcuts::{Command, Keymap};
 
 const PAGE_GAP: f64 = 16.0;
 const MIN_ZOOM: f64 = 0.1;
@@ -718,6 +719,8 @@ struct State {
     pressure_enabled: bool,
     /// Whether a page grows to take strokes written past its edge.
     grow_pages: bool,
+    /// The keyboard shortcuts (the canvas handles undo, redo and zoom).
+    keymap: Keymap,
     /// Whether the pointer is just past a page's edge (showing a resize
     /// cursor).
     hover_edge: bool,
@@ -910,6 +913,7 @@ impl Canvas {
             straighten: true,
             pressure_enabled: false,
             grow_pages: true,
+            keymap: Keymap::default(),
             hover_edge: false,
             edge_drag: None,
             pressure: 1.0,
@@ -1582,6 +1586,17 @@ impl Canvas {
 
     pub fn show_grid(&self) -> bool {
         self.state.borrow().show_grid
+    }
+
+    /// Uses `keymap` for undo, redo and zoom.
+    pub fn set_keymap(&self, keymap: Keymap) {
+        self.state.borrow_mut().keymap = keymap;
+    }
+
+    /// Whether the pages have the keyboard focus and are not taking typed
+    /// text (an open text box), so a plain key can be a shortcut.
+    pub fn takes_shortcut_keys(&self) -> bool {
+        self.area.has_focus() && self.state.borrow().editing.is_none()
     }
 
     pub fn grow_pages(&self) -> bool {
@@ -2515,32 +2530,20 @@ impl Canvas {
             }
             return glib::Propagation::Stop;
         }
-        // Undo/redo work in every mode (any active edit is committed first).
-        if state.contains(gdk::ModifierType::CONTROL_MASK) {
-            let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
-            match keyval {
-                gdk::Key::z | gdk::Key::Z if shift => {
-                    self.redo();
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::z | gdk::Key::Z => {
-                    self.undo();
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::y | gdk::Key::Y => {
-                    self.redo();
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::plus | gdk::Key::KP_Add | gdk::Key::equal => {
-                    self.zoom_in();
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::minus | gdk::Key::KP_Subtract => {
-                    self.zoom_out();
-                    return glib::Propagation::Stop;
-                }
-                _ => {}
+        // Undo, redo and zoom work in every mode (any active edit is
+        // committed first) - on whatever keys they are set to, as long as
+        // those take a modifier: a plain letter types while editing.
+        let command = self.state.borrow().keymap.find(&[Command::Redo, Command::Undo, Command::ZoomIn, Command::ZoomOut], keyval, state);
+        let plain_while_editing = self.state.borrow().editing.is_some()
+            && !state.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK);
+        if let Some(command) = command.filter(|_| !plain_while_editing) {
+            match command {
+                Command::Redo => self.redo(),
+                Command::Undo => self.undo(),
+                Command::ZoomIn => self.zoom_in(),
+                _ => self.zoom_out(),
             }
+            return glib::Propagation::Stop;
         }
 
         if self.state.borrow().editing.is_none() {

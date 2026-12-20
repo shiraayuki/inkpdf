@@ -21,6 +21,7 @@ use crate::ui::style;
 use crate::ui::widgets::{
     PAD, ROW_GAP, flare, hint, icon_button, mono, outline_button, section, segmented, separator, setting_row, stepper, tab_column,
 };
+use crate::ui::shortcuts::{self, Command};
 use crate::ui::window::{WindowUi, add_secondary_click, set_dark, show_menu};
 
 /// Width of a page thumbnail in the Pages tab (logical pixels): two
@@ -609,6 +610,10 @@ impl SettingsTab {
         shapes.add(&regular);
         page.add(&shapes);
 
+        // --- Keyboard shortcuts
+        let (keys_group, refresh_keys) = shortcuts_group(ui);
+        page.add(&keys_group);
+
         let refresh: Rc<dyn Fn()> = {
             let page = page.clone();
             Rc::new(move || {
@@ -629,11 +634,134 @@ impl SettingsTab {
                 regular.set_active(canvas.shape_regular());
                 size.set_sensitive(grid.enabled);
                 offset.set_sensitive(grid.enabled);
+                refresh_keys();
             })
         };
 
         Self { widget: page, refresh }
     }
+}
+
+/// The Settings group listing every keyboard shortcut. Clicking one takes
+/// the next key press as its new shortcut (Escape keeps the old one,
+/// Backspace leaves none); a shortcut another command had moves over.
+/// Returns the group and how to bring its labels up to date.
+fn shortcuts_group(ui: &WindowUi) -> (adw::PreferencesGroup, Rc<dyn Fn()>) {
+    let group = adw::PreferencesGroup::builder()
+        .title("Keyboard shortcuts")
+        .description("Hold a tool's key to use it only until you let go.")
+        .build();
+    let keymap = ui.keymap();
+    let buttons: Rc<Vec<(Command, gtk::Button)>> = Rc::new(
+        shortcuts::COMMANDS
+            .iter()
+            .map(|info| {
+                let button = gtk::Button::builder()
+                    .label(shortcuts::label(&keymap.accels(info.command)))
+                    .valign(gtk::Align::Center)
+                    .tooltip_text("Click, then press the new shortcut")
+                    .build();
+                button.add_css_class("rl-btn");
+                button.add_css_class("rl-key");
+                let row = adw::ActionRow::builder().title(info.label).build();
+                row.add_suffix(&button);
+                group.add(&row);
+                (info.command, button)
+            })
+            .collect(),
+    );
+    let refresh: Rc<dyn Fn()> = {
+        let (ui, buttons) = (ui.clone(), buttons.clone());
+        Rc::new(move || {
+            let keymap = ui.keymap();
+            for (command, button) in buttons.iter() {
+                button.set_label(&shortcuts::label(&keymap.accels(*command)));
+                button.remove_css_class("on");
+            }
+        })
+    };
+    // The command whose new shortcut is being typed.
+    let capturing: Rc<Cell<Option<Command>>> = Rc::new(Cell::new(None));
+    let stop: Rc<dyn Fn()> = {
+        let (ui, capturing, refresh) = (ui.clone(), capturing.clone(), refresh.clone());
+        Rc::new(move || {
+            if capturing.take().is_some() {
+                ui.apply_shortcuts();
+                refresh();
+            }
+        })
+    };
+    for (command, button) in buttons.iter() {
+        let command = *command;
+        {
+            let (ui, capturing, stop) = (ui.clone(), capturing.clone(), stop.clone());
+            button.connect_clicked(move |button| {
+                stop();
+                capturing.set(Some(command));
+                ui.suspend_shortcuts();
+                button.set_label("Press keys…");
+                button.add_css_class("on");
+                button.grab_focus();
+            });
+        }
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        {
+            let (ui, capturing, stop) = (ui.clone(), capturing.clone(), stop.clone());
+            keys.connect_key_pressed(move |_, key, _, mods| {
+                if capturing.get() != Some(command) {
+                    return gtk::glib::Propagation::Proceed;
+                }
+                let plain = !mods.intersects(
+                    gtk::gdk::ModifierType::CONTROL_MASK
+                        | gtk::gdk::ModifierType::SHIFT_MASK
+                        | gtk::gdk::ModifierType::ALT_MASK
+                        | gtk::gdk::ModifierType::SUPER_MASK,
+                );
+                match key {
+                    gtk::gdk::Key::Escape if plain => stop(),
+                    gtk::gdk::Key::BackSpace | gtk::gdk::Key::Delete if plain => {
+                        ui.set_shortcut(command, None);
+                        stop();
+                    }
+                    _ => {
+                        // A modifier on its own waits for the rest.
+                        if let Some(accel) = shortcuts::accel_name(key, mods) {
+                            ui.set_shortcut(command, Some(&accel));
+                            stop();
+                        }
+                    }
+                }
+                gtk::glib::Propagation::Stop
+            });
+        }
+        button.add_controller(keys);
+        let focus = gtk::EventControllerFocus::new();
+        {
+            let (capturing, stop) = (capturing.clone(), stop.clone());
+            focus.connect_leave(move |_| {
+                if capturing.get() == Some(command) {
+                    stop();
+                }
+            });
+        }
+        button.add_controller(focus);
+    }
+    let reset = gtk::Button::builder().label("Reset to defaults").valign(gtk::Align::Center).build();
+    reset.add_css_class("rl-btn");
+    reset.add_css_class("rl-key");
+    {
+        let (ui, refresh, stop) = (ui.clone(), refresh.clone(), stop.clone());
+        reset.connect_clicked(move |_| {
+            stop();
+            ui.reset_shortcuts();
+            refresh();
+        });
+    }
+    let reset_row = adw::ActionRow::builder().title("All shortcuts").build();
+    reset_row.add_suffix(&reset);
+    group.add(&reset_row);
+    (group, refresh)
 }
 
 /// What a list of thumbnail rows was built for: the document (by epoch) and

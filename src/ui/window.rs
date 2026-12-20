@@ -15,6 +15,7 @@ use crate::engine::pdf::PdfDocument;
 use crate::engine::storage;
 use crate::ui::canvas::{Canvas, Relative, SnapGrid};
 use crate::ui::settings::{self, AppSettings};
+use crate::ui::shortcuts::{self, Command, Keymap};
 use crate::ui::tab_strip::TabStripLayout;
 use crate::ui::widgets::{flare, icon_button, mono, outline_button, separator, text_button};
 use crate::ui::{sidebar, style, tools};
@@ -103,9 +104,59 @@ pub struct WindowUi {
     /// Opens the sidebar on its Settings tab; set once the sidebar exists.
     settings_opener: Rc<RefCell<Option<Action>>>,
     search_bar: SearchBar,
+    /// The keyboard shortcuts in force.
+    keymap: Rc<RefCell<Keymap>>,
 }
 
 impl WindowUi {
+    /// The keyboard shortcuts in force.
+    pub fn keymap(&self) -> Keymap {
+        self.keymap.borrow().clone()
+    }
+
+    /// Gives `command` the one shortcut `accel` (none for `None`) and puts
+    /// the shortcuts into force.
+    pub fn set_shortcut(&self, command: Command, accel: Option<&str>) {
+        self.keymap.borrow_mut().set(command, accel);
+        self.apply_shortcuts();
+        self.persist_settings();
+    }
+
+    /// Back to the default shortcuts.
+    pub fn reset_shortcuts(&self) {
+        self.keymap.borrow_mut().reset();
+        self.apply_shortcuts();
+        self.persist_settings();
+    }
+
+    /// Puts the shortcuts into force: the window commands' accelerators,
+    /// and the canvas's keys.
+    pub fn apply_shortcuts(&self) {
+        let keymap = self.keymap.borrow().clone();
+        if let Some(app) = self.window.application() {
+            for command in shortcuts::WINDOW_COMMANDS {
+                let accels = keymap.accels(command);
+                let accels: Vec<&str> = accels.iter().map(String::as_str).collect();
+                app.set_accels_for_action(&format!("win.{}", shortcuts::info(command).id), &accels);
+            }
+        }
+        self.canvas.set_keymap(keymap);
+    }
+
+    /// Lifts every shortcut while a new one is being typed in Settings, so
+    /// pressing, say, Ctrl+S sets it instead of saving. `apply_shortcuts`
+    /// puts them back.
+    pub fn suspend_shortcuts(&self) {
+        if let Some(app) = self.window.application() {
+            for command in shortcuts::WINDOW_COMMANDS {
+                app.set_accels_for_action(&format!("win.{}", shortcuts::info(command).id), &[]);
+            }
+        }
+        self.canvas.set_keymap(Keymap::with_changes(
+            shortcuts::COMMANDS.iter().map(|i| (i.id.to_string(), Vec::new())).collect(),
+        ));
+    }
+
     /// Loads a `.pdf` or `.inkpdf` file into the active tab, dispatched by extension.
     pub fn load_path(&self, path: &Path) {
         let is_inkpdf = path
@@ -404,6 +455,7 @@ impl WindowUi {
             touch_draws: self.canvas.touch_draws(),
             show_grid: self.canvas.show_grid(),
             shape_regular: self.canvas.shape_regular(),
+            shortcuts: self.keymap.borrow().changes().clone(),
             places: self.places.borrow().clone(),
             show_hidden: self.show_hidden.get(),
             pen_color: self.canvas.pen_color(),
@@ -823,6 +875,7 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
     overlay.set_hexpand(true);
     overlay.set_vexpand(true);
     let tool_ui = tools::build(&canvas, &overlay);
+    let (pick_tool, picked_tool) = (tool_ui.pick.clone(), tool_ui.picked.clone());
     let status = build_status_chip(&canvas);
     overlay.add_overlay(&status.widget);
     let search_bar = build_search_bar(&canvas);
@@ -942,6 +995,7 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
         browser_refresh: Rc::new(RefCell::new(None)),
         settings_opener: Rc::new(RefCell::new(None)),
         search_bar,
+        keymap: Rc::new(RefCell::new(Keymap::with_changes(saved.shortcuts.clone()))),
     };
 
     // Start on the first (blank) tab.
@@ -1071,7 +1125,8 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
         });
     }
 
-    register_actions(app, &window, &ui);
+    register_actions(&window, &ui);
+    add_tool_keys(&ui, &overlay, pick_tool, picked_tool);
 
     window.present();
 
@@ -1421,26 +1476,70 @@ pub(crate) fn insert_image_dialog(anchor: &gtk::Button, canvas: &Canvas) {
 
 /// Registers the window's actions - the menu's items activate them by name -
 /// and their keyboard shortcuts, where they have one.
-fn register_actions(app: &adw::Application, window: &adw::ApplicationWindow, ui: &WindowUi) {
+fn register_actions(window: &adw::ApplicationWindow, ui: &WindowUi) {
     type Handler = Box<dyn Fn(&WindowUi)>;
-    let actions: [(&str, Option<&str>, Handler); 7] = [
-        ("open", Some("<Control>o"), Box::new(open_entry)),
-        ("save", Some("<Control>s"), Box::new(|ui: &WindowUi| ui.save())),
-        ("save-as", Some("<Control><Shift>s"), Box::new(save_dialog)),
-        ("export-pdf", None, Box::new(export_pdf_dialog)),
-        ("insert-pdf", None, Box::new(insert_pdf_dialog)),
-        ("settings", Some("<Control>comma"), Box::new(|ui: &WindowUi| ui.show_settings())),
-        ("find", Some("<Control>f"), Box::new(|ui: &WindowUi| ui.search_bar.open())),
+    // Their keys come from the keymap (`apply_shortcuts`).
+    let actions: [(&str, Handler); 7] = [
+        ("open", Box::new(open_entry)),
+        ("save", Box::new(|ui: &WindowUi| ui.save())),
+        ("save-as", Box::new(save_dialog)),
+        ("export-pdf", Box::new(export_pdf_dialog)),
+        ("insert-pdf", Box::new(insert_pdf_dialog)),
+        ("settings", Box::new(|ui: &WindowUi| ui.show_settings())),
+        ("find", Box::new(|ui: &WindowUi| ui.search_bar.open())),
     ];
-    for (name, accel, handler) in actions {
+    for (name, handler) in actions {
         let action = gio::SimpleAction::new(name, None);
         let ui = ui.clone();
         action.connect_activate(move |_, _| handler(&ui));
         window.add_action(&action);
-        if let Some(accel) = accel {
-            app.set_accels_for_action(&format!("win.{name}"), &[accel]);
-        }
     }
+    ui.apply_shortcuts();
+}
+
+/// How long a tool key must be held for the tool to last only while it is
+/// held: a quick tap switches for good.
+const HOLD_TOOL: std::time::Duration = std::time::Duration::from_millis(350);
+
+/// Lets the tools' keys pick them while the pages have the focus. Held
+/// down instead of tapped, a tool key switches back to the tool before it
+/// on release - hold E to erase a slip, let go to keep writing.
+fn add_tool_keys(ui: &WindowUi, overlay: &gtk::Overlay, pick: Rc<dyn Fn(usize)>, picked: Rc<dyn Fn() -> usize>) {
+    // The key held, the tool before it, and since when.
+    let held: Rc<RefCell<Option<(gdk::Key, usize, std::time::Instant)>>> = Rc::new(RefCell::new(None));
+    let keys = gtk::EventControllerKey::new();
+    {
+        let (ui, held, pick) = (ui.clone(), held.clone(), pick.clone());
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            if !ui.canvas.takes_shortcut_keys() {
+                return glib::Propagation::Proceed;
+            }
+            let Some(command) = ui.keymap.borrow().find(&shortcuts::TOOLS, key, mods) else {
+                return glib::Propagation::Proceed;
+            };
+            // Key repeat while held: nothing new.
+            if held.borrow().as_ref().is_some_and(|(k, ..)| *k == key.to_lower()) {
+                return glib::Propagation::Stop;
+            }
+            let slot = shortcuts::TOOLS.iter().position(|c| *c == command).unwrap_or(0);
+            *held.borrow_mut() = Some((key.to_lower(), picked(), std::time::Instant::now()));
+            pick(slot);
+            glib::Propagation::Stop
+        });
+    }
+    keys.connect_key_released(move |_, key, _, _| {
+        let Some((held_key, before, since)) = held.borrow().as_ref().copied() else {
+            return;
+        };
+        if held_key != key.to_lower() {
+            return;
+        }
+        *held.borrow_mut() = None;
+        if since.elapsed() >= HOLD_TOOL {
+            pick(before);
+        }
+    });
+    overlay.add_controller(keys);
 }
 
 /// Entry point for "Open": asks whether to replace the active tab's document or

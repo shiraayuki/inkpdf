@@ -2,6 +2,7 @@ pub mod canvas;
 pub mod file_browser;
 pub mod flare_layout;
 pub mod settings;
+pub mod shortcuts;
 pub mod sidebar;
 pub mod style;
 pub mod tab_strip;
