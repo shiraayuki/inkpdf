@@ -7008,6 +7008,9 @@ fn draw_text_run(c: &cairo::Context, x: f64, baseline_y: f64, text: &str, size: 
     let _ = c.show_text(text);
 }
 
+/// The color of quoted lines in a Markdown box, their bars included.
+const QUOTE_TEXT: (f64, f64, f64) = (0.4, 0.4, 0.43);
+
 fn heading_scale(level: HeadingLevel) -> f64 {
     match level {
         HeadingLevel::H1 => 2.0,
@@ -7038,6 +7041,8 @@ enum MdPiece {
 struct MdLine {
     prefix: Option<String>,
     indent: usize,
+    /// How many quotes (`>`) deep the line is.
+    quote: usize,
     pieces: Vec<MdPiece>,
     size_scale: f64,
     rule: bool,
@@ -7045,7 +7050,7 @@ struct MdLine {
 
 impl MdLine {
     fn empty(size_scale: f64) -> Self {
-        Self { prefix: None, indent: 0, pieces: Vec::new(), size_scale, rule: false }
+        Self { prefix: None, indent: 0, quote: 0, pieces: Vec::new(), size_scale, rule: false }
     }
 
     fn is_empty(&self) -> bool {
@@ -7118,6 +7123,9 @@ fn parse_markdown_lines(source: &str) -> Vec<MdLine> {
     let mut code = 0usize;
     let mut list_stack: Vec<Option<u64>> = Vec::new();
     let mut heading = 1.0_f64;
+    // Headings are bold as well as bigger (H6 is only bold).
+    let mut in_heading = false;
+    let mut quote = 0usize;
 
     let push_line = |cur: &mut MdLine, lines: &mut Vec<MdLine>, scale: f64| {
         if !cur.is_empty() {
@@ -7133,10 +7141,12 @@ fn parse_markdown_lines(source: &str) -> Vec<MdLine> {
                 push_line(&mut cur, &mut lines, heading);
                 heading = heading_scale(level);
                 cur.size_scale = heading;
+                in_heading = true;
             }
             Event::End(TagEnd::Heading(_)) => {
                 push_line(&mut cur, &mut lines, 1.0);
                 heading = 1.0;
+                in_heading = false;
             }
             Event::Start(Tag::Paragraph) => push_line(&mut cur, &mut lines, heading),
             Event::End(TagEnd::Paragraph) => push_line(&mut cur, &mut lines, heading),
@@ -7171,7 +7181,11 @@ fn parse_markdown_lines(source: &str) -> Vec<MdLine> {
             }
             Event::Start(Tag::BlockQuote(_)) => {
                 push_line(&mut cur, &mut lines, heading);
-                cur.indent += 1;
+                quote += 1;
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                push_line(&mut cur, &mut lines, heading);
+                quote = quote.saturating_sub(1);
             }
             Event::Rule => {
                 push_line(&mut cur, &mut lines, heading);
@@ -7179,9 +7193,13 @@ fn parse_markdown_lines(source: &str) -> Vec<MdLine> {
                 push_line(&mut cur, &mut lines, heading);
             }
             Event::SoftBreak | Event::HardBreak => push_line(&mut cur, &mut lines, heading),
-            Event::Text(text) => push_md_pieces(&mut cur, &text, bold > 0, italic > 0, code > 0),
-            Event::Code(text) => push_md_pieces(&mut cur, &text, bold > 0, italic > 0, true),
+            Event::Text(text) => push_md_pieces(&mut cur, &text, bold > 0 || in_heading, italic > 0, code > 0),
+            Event::Code(text) => push_md_pieces(&mut cur, &text, bold > 0 || in_heading, italic > 0, true),
             _ => {}
+        }
+        // A line belongs to the quotes open where it starts.
+        if cur.pieces.is_empty() && !cur.rule {
+            cur.quote = quote;
         }
     }
     push_line(&mut cur, &mut lines, heading);
@@ -7494,9 +7512,12 @@ fn layout_and_draw_markdown(c: &cairo::Context, x: f64, y: f64, base_size: f64, 
             continue;
         }
 
-        let indent = line.indent as f64 * base_size * 1.2;
+        let indent = (line.quote + line.indent) as f64 * base_size * 1.2;
         let mut content_x = x + indent;
         let baseline = cursor_y + ascent;
+        if draw && line.quote > 0 {
+            c.set_source_rgba(QUOTE_TEXT.0, QUOTE_TEXT.1, QUOTE_TEXT.2, 1.0);
+        }
 
         if let Some(prefix) = &line.prefix {
             let w = measure_text(c, prefix, size, false, false, false);
@@ -7542,7 +7563,19 @@ fn layout_and_draw_markdown(c: &cairo::Context, x: f64, y: f64, base_size: f64, 
             }
         }
 
-        cursor_y += line_height + extra_ascent + extra_descent;
+        let height = line_height + extra_ascent + extra_descent;
+        // A quote's bar runs down its lines' left edge, one per level.
+        if draw && line.quote > 0 {
+            c.set_line_width((base_size * 0.15).max(1.0));
+            for level in 0..line.quote {
+                let bar_x = x + level as f64 * base_size * 1.2 + base_size * 0.3;
+                c.move_to(bar_x, cursor_y);
+                c.line_to(bar_x, cursor_y + height);
+            }
+            let _ = c.stroke();
+            c.set_source_rgba(0.0, 0.0, 0.0, 1.0);
+        }
+        cursor_y += height;
     }
 
     ((max_width).max(base_size * 2.0), (cursor_y - y).max(base_line_height))
@@ -9125,6 +9158,21 @@ mod tests {
             kind: TextEditKind::Text,
             wrap: f64::INFINITY,
         }
+    }
+
+    #[test]
+    fn markdown_headings_are_bold_and_quotes_keep_their_lines() {
+        let lines = parse_markdown_lines("### Before Thursday\n\n> Ask: why\n> no uniform convergence?\n>\n> > nested\n\nafter");
+        let bold = |l: &MdLine| l.pieces.iter().all(|p| matches!(p, MdPiece::Run(r) if r.bold));
+        assert!(bold(&lines[0]), "{:?}", lines[0]);
+        assert_eq!(lines[0].size_scale, heading_scale(HeadingLevel::H3));
+        let quotes: Vec<usize> = lines.iter().map(|l| l.quote).collect();
+        assert_eq!(quotes, vec![0, 1, 1, 2, 0], "{lines:?}");
+        assert!(!bold(&lines[1]));
+        // Quoted lines take room for their bar.
+        let (plain_w, _) = measure_markdown(TEXT_SIZE, "no uniform");
+        let (quoted_w, _) = measure_markdown(TEXT_SIZE, "> no uniform");
+        assert!(quoted_w > plain_w);
     }
 
     #[test]
