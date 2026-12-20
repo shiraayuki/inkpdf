@@ -1,6 +1,6 @@
 # inkpdf
 
-A PDF viewer and annotator for Linux. Open a PDF (or start from a blank page) and draw, type,
+A PDF viewer and annotator for Linux and Windows. Open a PDF (or start from a blank page) and draw, type,
 or sketch on top with a pen, shapes, text, Markdown, or LaTeX math boxes — annotations live in
 their own layer over the rendered PDF, and export back into a real, flattened PDF file.
 
@@ -29,14 +29,14 @@ simplicity, with room to grow toward Xournal++-style depth.
   file is fully self-contained.
 - **PDF export** — flattens the background and every annotation into a real, standalone PDF.
 - **Sandboxed PDF parsing** — all PDF parsing/rendering runs in a separate process, restricted
-  via Landlock and seccomp, so a malicious or malformed PDF can't do anything with the app's
-  own privileges.
+  via Landlock and seccomp on Linux, and via a job object and low integrity on Windows, so a
+  malicious or malformed PDF can't do anything with the app's own privileges.
 - Light/dark theme, persisted tool defaults, and zoom controls.
 
 ## Installation
 
-inkpdf currently only targets Linux. There's no published Flathub/AUR release yet, but you can
-build a proper sandboxed Flatpak (or build from source) yourself.
+inkpdf runs on Linux and Windows. There's no published release yet, but you can build a
+proper sandboxed Flatpak (or build from source) yourself, and a Windows build on Linux.
 
 ### Flatpak
 
@@ -81,6 +81,20 @@ cd inkpdf
 cargo build --release
 ./target/release/inkpdf
 ```
+
+### Windows
+
+The Windows build is made on Linux, in a container (podman): llvm-mingw and MSYS2's clang64
+packages of GTK 4, libadwaita and poppler, with Rust's `x86_64-pc-windows-gnullvm` target.
+
+```sh
+packaging/windows/build.sh
+```
+
+This gives `target/windows/inkpdf-windows-x86_64.zip`: a folder to unpack anywhere and start
+`bin\inkpdf.exe` from, nothing to install. `build.sh --smoke` also starts it once under Wine
+and saves a screenshot (`target/windows/smoke.png`). The bundle's `README.txt` says how to get
+timings (to compare with Linux) and check the sandbox there.
 
 ## Screenshots
 

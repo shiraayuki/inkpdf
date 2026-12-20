@@ -1,0 +1,51 @@
+# A Linux container that cross-builds inkpdf for Windows (x86-64):
+# llvm-mingw as the C toolchain and linker, MSYS2's clang64 packages
+# (GTK 4, libadwaita, poppler and what they need) as the Windows sysroot,
+# and Rust's x86_64-pc-windows-gnullvm target, made for exactly that pair.
+# `build.sh` next to this file builds the image and runs it.
+
+FROM docker.io/library/archlinux:latest
+
+# Wine (from multilib) runs the few Windows tools a bundle needs at build
+# time - gdk-pixbuf's loader query - and lets the bundle be started once
+# under Xvfb as a smoke test.
+RUN printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf \
+    && pacman -Syu --noconfirm --needed base-devel curl zstd xz pkgconf glib2 python \
+        wine xorg-server-xvfb xorg-xwd imagemagick \
+    && pacman -Scc --noconfirm
+
+ARG LLVM_MINGW=20261215
+RUN curl -sSfL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW}/llvm-mingw-${LLVM_MINGW}-ucrt-ubuntu-22.04-x86_64.tar.xz" \
+    | tar -xJ -C /opt \
+    && mv /opt/llvm-mingw-* /opt/llvm-mingw
+
+# The Windows libraries, unpacked into /msys/clang64 straight from MSYS2's
+# repository (install scripts skipped: they are Windows programs).
+COPY pacman-msys2.conf /etc/pacman-msys2.conf
+RUN mkdir -p /msys/var/lib/pacman \
+    && pacman --config /etc/pacman-msys2.conf --root /msys --dbpath /msys/var/lib/pacman \
+        -Sy --noconfirm --noscriptlet \
+        mingw-w64-clang-x86_64-gtk4 \
+        mingw-w64-clang-x86_64-libadwaita \
+        mingw-w64-clang-x86_64-poppler \
+        mingw-w64-clang-x86_64-adwaita-icon-theme \
+        mingw-w64-clang-x86_64-librsvg \
+    && pacman --config /etc/pacman-msys2.conf -Scc --noconfirm
+
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:/opt/llvm-mingw/bin:$PATH
+RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path \
+        --target x86_64-pc-windows-gnullvm
+
+# pkg-config answers for the Windows sysroot, not for this container.
+ENV PKG_CONFIG_ALLOW_CROSS=1 \
+    PKG_CONFIG_SYSROOT_DIR=/msys \
+    PKG_CONFIG_LIBDIR=/msys/clang64/lib/pkgconfig:/msys/clang64/share/pkgconfig \
+    CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=x86_64-w64-mingw32-clang \
+    CC_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-clang \
+    AR_x86_64_pc_windows_gnullvm=llvm-ar
+
+# Free fonts metric-compatible with Windows' own, for the smoke test: a
+# fresh Wine prefix has none in C:\windows\Fonts.
+RUN pacman -Sy --noconfirm --needed ttf-liberation && pacman -Scc --noconfirm
+
+WORKDIR /src
