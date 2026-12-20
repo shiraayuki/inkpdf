@@ -48,4 +48,10 @@ ENV PKG_CONFIG_ALLOW_CROSS=1 \
 # fresh Wine prefix has none in C:\windows\Fonts.
 RUN pacman -Sy --noconfirm --needed ttf-liberation && pacman -Scc --noconfirm
 
+# The SPDX license texts, for the license notices put into the bundle
+# (notices.py): Arch's own collection has only a few of them.
+RUN curl -fsSL https://github.com/spdx/license-list-data/archive/refs/tags/v3.29.0.tar.gz \
+        | tar -xz -C /opt && mv /opt/license-list-data-3.29.0/text /opt/spdx-licenses \
+        && rm -rf /opt/license-list-data-3.29.0
+
 WORKDIR /src

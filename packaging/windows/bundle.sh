@@ -16,6 +16,7 @@ export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-/src/target/windows-cross}
 OUT=/src/target/windows
 DIST=$OUT/inkpdf
 export WINEPREFIX=/tmp/wine WINEDEBUG=-all
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' /src/Cargo.toml | head -1)
 
 cargo build --release --target "$TARGET"
 
@@ -77,6 +78,12 @@ cp -r "$SYSROOT/etc/fonts" "$DIST/etc/"
 cp /src/LICENSE "$DIST/"
 cp /src/packaging/windows/README.txt "$DIST/"
 cp /src/packaging/windows/inkpdf-perf.bat /src/packaging/windows/inkpdf-selftest.bat "$DIST/"
+
+# The licenses of everything in the bundle and where the sources are
+# (notices.py); sources.txt lists the source packages for a release
+# (fetch-sources.sh).
+cargo metadata --format-version 1 --filter-platform "$TARGET" --manifest-path /src/Cargo.toml > "$OUT/cargo-metadata.json"
+python3 /src/packaging/windows/notices.py "$DIST" "$SYSROOT" "$OUT/cargo-metadata.json" "$VERSION"
 
 rm -f "$OUT/inkpdf-windows-x86_64.zip"
 (cd "$OUT" && python3 -m zipfile -c inkpdf-windows-x86_64.zip inkpdf)
