@@ -54,6 +54,8 @@ pub struct AppSettings {
     pub grow_pages: bool,
     /// Whether the snap grid is drawn over the pages.
     pub show_grid: bool,
+    /// Night mode: pages shown dark with light ink.
+    pub night_pages: bool,
     /// Rectangles and ellipses are drawn as squares and circles.
     pub shape_regular: bool,
     /// Keyboard shortcuts changed from their defaults, by command id.
@@ -98,6 +100,7 @@ impl Default for AppSettings {
             grow_pages: true,
             touch_draws: false,
             show_grid: false,
+            night_pages: false,
             shape_regular: false,
             shortcuts: Default::default(),
             places: Vec::new(),

@@ -718,6 +718,7 @@ impl WindowUi {
             grow_pages: self.canvas.grow_pages(),
             touch_draws: self.canvas.touch_draws(),
             show_grid: self.canvas.show_grid(),
+            night_pages: self.canvas.night(),
             shape_regular: self.canvas.shape_regular(),
             shortcuts: self.keymap.borrow().changes().clone(),
             places: self.places.borrow().clone(),
@@ -1467,6 +1468,20 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
         });
     }
 
+    {
+        // Night mode, for both halves of a split view; kept across restarts.
+        status.night.set_visible(true);
+        status.night.set_active(saved.night_pages);
+        canvas.set_night(saved.night_pages);
+        ui.beside.canvas.set_night(saved.night_pages);
+        let ui = ui.clone();
+        status.night.connect_toggled(move |button| {
+            ui.canvas.set_night(button.is_active());
+            ui.beside.canvas.set_night(button.is_active());
+            ui.persist_settings();
+        });
+    }
+
     // Everything that mirrors canvas state follows it from here.
     {
         let ui = ui.clone();
@@ -1643,6 +1658,8 @@ fn build_main_menu() -> gtk::MenuButton {
 struct StatusChip {
     widget: gtk::Box,
     pages: gtk::Button,
+    /// Night mode on or off (see `Canvas::set_night`).
+    night: gtk::ToggleButton,
     refresh: Rc<dyn Fn()>,
 }
 
@@ -1787,6 +1804,20 @@ fn build_status_chip(canvas: &Canvas) -> StatusChip {
         .build();
     zoom_reset.add_css_class("rl-btn");
 
+    let night_divider = separator(gtk::Orientation::Vertical);
+    night_divider.set_margin_top(11);
+    night_divider.set_margin_bottom(11);
+    night_divider.set_margin_start(4);
+    night_divider.set_margin_end(4);
+    let night_icon = gtk::Image::from_icon_name("weather-clear-night-symbolic");
+    let night = gtk::ToggleButton::builder()
+        .child(&night_icon)
+        .tooltip_text("Night mode: dark pages, light ink")
+        .focus_on_click(false)
+        .build();
+    night.add_css_class("rl-btn");
+    night.update_property(&[gtk::accessible::Property::Label("Night mode")]);
+
     let widget = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     widget.add_css_class("rl-float");
     widget.add_css_class("rl-chip");
@@ -1799,6 +1830,15 @@ fn build_status_chip(canvas: &Canvas) -> StatusChip {
     widget.append(&zoom_out);
     widget.append(&zoom_reset);
     widget.append(&zoom_in);
+    widget.append(&night_divider);
+    widget.append(&night);
+    // Shown only where it is wired up (the main canvas's chip).
+    night_divider.set_visible(false);
+    night.set_visible(false);
+    {
+        let divider = night_divider.clone();
+        night.connect_visible_notify(move |night| divider.set_visible(night.is_visible()));
+    }
 
     let refresh: Rc<dyn Fn()> = {
         let canvas = canvas.clone();
@@ -1842,7 +1882,7 @@ fn build_status_chip(canvas: &Canvas) -> StatusChip {
     }
     refresh();
 
-    StatusChip { widget, pages, refresh }
+    StatusChip { widget, pages, night, refresh }
 }
 
 /// Opens an image picker and inserts the chosen file as an image annotation

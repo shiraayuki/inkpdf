@@ -1092,6 +1092,9 @@ struct State {
     presenting: Option<Presenting>,
     /// The laser pointer, while it is on (only while presenting).
     laser: Option<Laser>,
+    /// Night mode: the pages are shown with light and dark swapped (see
+    /// `Canvas::set_night`).
+    night: bool,
     /// A canvas only to read in (see `Canvas::new_reader`).
     read_only: bool,
     /// Whether the next redraw may render one page sharp that is still
@@ -1346,6 +1349,7 @@ impl Canvas {
             touch_draws: false,
             live_zoom: None,
             presenting: None,
+            night: false,
             laser: None,
             read_only: false,
             refine_ready: false,
@@ -2362,6 +2366,32 @@ impl Canvas {
 
     /// Whether the snap grid is drawn over the pages. Only on screen: it is
     /// never part of thumbnails, saved files or exports.
+    /// Night mode: the pages show light and dark swapped - white paper
+    /// turns near-black and black ink white - while colors keep their hue,
+    /// so a yellow highlight stays yellow. Only what is shown changes: the
+    /// document, exports and prints stay as they are.
+    ///
+    /// Done by GTK on the way to the screen (a CSS filter on the drawing
+    /// area, see style.rs), so with OpenGL it costs the processor nothing,
+    /// and the page renders kept stay valid. The backdrop around the pages
+    /// is left out of the filter: the drawing area leaves it clear and the
+    /// scrolled view behind it shows it.
+    pub fn set_night(&self, night: bool) {
+        self.state.borrow_mut().night = night;
+        if night {
+            self.area.add_css_class("rl-night");
+            self.root.add_css_class("rl-night-desk");
+        } else {
+            self.area.remove_css_class("rl-night");
+            self.root.remove_css_class("rl-night-desk");
+        }
+        self.area.queue_draw();
+    }
+
+    pub fn night(&self) -> bool {
+        self.state.borrow().night
+    }
+
     pub fn set_show_grid(&self, show: bool) {
         self.state.borrow_mut().show_grid = show;
         self.area.queue_draw();
@@ -6009,8 +6039,20 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32, view: (f64
     } else {
         CANVAS_BG_LIGHT
     };
-    ctx.set_source_rgb(r, g, b);
-    let _ = ctx.paint();
+    // In night mode the backdrop is the scrolled view's, behind (see
+    // `Canvas::set_night`) - save while presenting: black, which the filter
+    // makes of white.
+    match (state.borrow().night, presenting) {
+        (false, _) => {
+            ctx.set_source_rgb(r, g, b);
+            let _ = ctx.paint();
+        }
+        (true, true) => {
+            ctx.set_source_rgb(1.0, 1.0, 1.0);
+            let _ = ctx.paint();
+        }
+        (true, false) => {}
+    }
 
     let mut st = state.borrow_mut();
     let State {

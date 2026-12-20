@@ -81,6 +81,10 @@ button.rl-btn.rl-quiet.rl-sidebar-toggle:checked { min-width: 44px; min-height: 
 .rl-search entry { min-height: 34px; border-radius: 9px; }
 .rl-card { border-radius: 14px; padding: 12px 14px 14px 14px; }
 .rl-chip { border-radius: 15px; padding: 4px; }
+/* Night mode (Canvas::set_night): light and dark swapped, hues kept; the
+   backdrop around the pages comes from behind, unfiltered. */
+.rl-night { filter: invert(1) hue-rotate(180deg); }
+.rl-night-desk { background-color: @rl_desk; }
 /* The split view's reading half, and its tab. */
 .rl-beside { border-left: 1px solid @rl_line; background-color: @rl_desk; }
 .rl-beside-head { background-color: @rl_chrome; border-bottom: 1px solid @rl_line; padding: 4px 6px 4px 14px; min-height: 36px; }
