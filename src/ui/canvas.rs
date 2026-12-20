@@ -1368,7 +1368,9 @@ impl Canvas {
             let listeners = listeners.clone();
             let pending = Rc::new(Cell::new(false));
             let (hadj, vadj) = (root.hadjustment(), root.vadjustment());
+            let frames = RefCell::new(crate::engine::perf::Frames::default());
             area.set_draw_func(move |area, ctx, width, _height| {
+                let began = std::time::Instant::now();
                 // Rendered anew for another screen scale.
                 let scale = f64::from(area.scale_factor().max(1));
                 {
@@ -1389,6 +1391,9 @@ impl Canvas {
                 let _ = ctx.restore();
                 if let Some(laser) = state.borrow().laser.as_ref() {
                     draw_laser(ctx, laser);
+                }
+                if crate::engine::perf::enabled() {
+                    frames.borrow_mut().frame(began, began.elapsed());
                 }
                 // Pages still shown from before a zoom change are rendered
                 // sharp one per frame, after this one is on screen.

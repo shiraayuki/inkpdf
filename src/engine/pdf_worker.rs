@@ -134,14 +134,17 @@ pub fn run_render_worker() -> ! {
                 let _ = write_message(&mut stdout, &resp, &[]);
             }
             RenderRequest::RenderPage { page_index, width, height, zoom } => {
+                let began = std::time::Instant::now();
+                let millis = || began.elapsed().as_secs_f64() * 1000.0;
                 // Into a memory file handed over whole, if it can be made;
                 // else through the stream. Either way the byte that may
                 // carry the file comes first.
                 if let Ok((file, stride)) = render_to_memory_file(doc.as_ref(), page_index, width, height, zoom) {
+                    let millis = millis();
                     if send_fd(std::io::stdout().as_raw_fd(), Some(&file)).is_err() {
                         std::process::exit(0);
                     }
-                    let _ = write_message(&mut stdout, &RenderResponse::Rendered { width, height, stride }, &[]);
+                    let _ = write_message(&mut stdout, &RenderResponse::Rendered { width, height, stride, millis }, &[]);
                     continue;
                 }
                 if send_fd(std::io::stdout().as_raw_fd(), None).is_err() {
@@ -153,6 +156,7 @@ pub fn run_render_worker() -> ! {
                             width: surface.width(),
                             height: surface.height(),
                             stride: surface.stride(),
+                            millis: millis(),
                         };
                         // Sent straight from the surface, not copied first.
                         match surface.data() {

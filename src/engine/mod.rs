@@ -4,6 +4,7 @@ pub mod autosave;
 pub mod document;
 pub mod pdf;
 pub mod pdf_worker;
+pub mod perf;
 pub mod sandbox;
 pub mod storage;
 pub mod worker_protocol;

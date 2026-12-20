@@ -22,6 +22,7 @@ pub fn run() -> gtk::glib::ExitCode {
         engine::sandbox::run_selftest();
     }
 
+    engine::perf::start();
     adw::init().expect("failed to initialize libadwaita");
 
     let app = adw::Application::builder()

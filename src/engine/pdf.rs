@@ -245,8 +245,17 @@ impl Worker {
         let mut stdin = BufWriter::new(ours.try_clone()?);
         let mut stdout = BufReader::new(ours);
 
+        let began = std::time::Instant::now();
         write_message(&mut stdin, &RenderRequest::Load, &data)?;
         let (resp, _): (RenderResponse, Vec<u8>) = read_message(&mut stdout)?;
+        if let RenderResponse::Loaded { page_sizes } = &resp {
+            crate::perf!(
+                "PDF loaded: {} pages, {:.1} MB, {:.1} ms (worker started and parsed it)",
+                page_sizes.len(),
+                data.len() as f64 / 1e6,
+                crate::engine::perf::ms(began.elapsed())
+            );
+        }
         let page_sizes = match resp {
             RenderResponse::Loaded { page_sizes } => page_sizes,
             RenderResponse::Error(msg) => bail!("could not open PDF: {msg}"),
@@ -311,6 +320,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn render_raster(io: &mut Io, index: usize, width: i32, height: i32, zoom: f64) -> Result<Raster> {
+    let began = std::time::Instant::now();
     let (stdin, stdout) = io;
     write_message(stdin, &RenderRequest::RenderPage { page_index: index, width, height, zoom }, &[])?;
     // The byte that may carry the memory file comes first, read straight
@@ -321,7 +331,7 @@ fn render_raster(io: &mut Io, index: usize, width: i32, height: i32, zoom: f64) 
     let file = recv_fd(stdout.get_ref().as_raw_fd())?;
     let (resp, data): (RenderResponse, Vec<u8>) = read_message(stdout)?;
     match resp {
-        RenderResponse::Rendered { width, height, stride } => {
+        RenderResponse::Rendered { width, height, stride, millis } => {
             let data = match file {
                 Some(file) => {
                     if width <= 0 || height <= 0 || stride < width.saturating_mul(4) {
@@ -331,6 +341,15 @@ fn render_raster(io: &mut Io, index: usize, width: i32, height: i32, zoom: f64) 
                 }
                 None => Pixels::Copied(data),
             };
+            crate::perf!(
+                "page {} rendered at {}x{}: {:.1} ms in the worker, {:.1} ms in all ({})",
+                index + 1,
+                width,
+                height,
+                millis,
+                crate::engine::perf::ms(began.elapsed()),
+                if matches!(data, Pixels::Mapped(_)) { "shared memory" } else { "copied" }
+            );
             Ok(Raster { width, height, stride, data })
         }
         RenderResponse::Error(msg) => bail!("render failed: {msg}"),

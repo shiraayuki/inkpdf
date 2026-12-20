@@ -46,7 +46,14 @@ pub enum RenderResponse {
     /// `cairo::Format::ARgb32`/`ImageSurface::stride`): in the sealed memory
     /// file passed just before this message (see `send_fd`), or else as
     /// the raw blob.
-    Rendered { width: i32, height: i32, stride: i32 },
+    /// `millis`: how long the worker took to render it.
+    Rendered {
+        width: i32,
+        height: i32,
+        stride: i32,
+        #[serde(default)]
+        millis: f64,
+    },
     /// A page's text and, for each of its characters in order, its box
     /// `(x1, y1, x2, y2)` in page points from the top-left corner.
     Text { text: String, boxes: Vec<(f32, f32, f32, f32)> },
