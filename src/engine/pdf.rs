@@ -11,11 +11,15 @@ use crate::engine::pdf_worker::{RENDER_WORKER_ARG, worker_exe_path};
 pub use crate::engine::worker_protocol::OutlineEntry;
 use crate::engine::worker_protocol::{RenderRequest, RenderResponse, read_message, write_message};
 
-/// The text of one PDF page: each character with its box `(x1, y1, x2,
-/// y2)` in page points from the top-left corner, in reading order.
+/// A character's box `[x1, y1, x2, y2]` in page points: single precision
+/// is plenty on a page, and keeps a long document's text half the size.
+pub type CharBox = [f32; 4];
+
+/// The text of one PDF page: each character with its box, from the
+/// top-left corner, in reading order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PageText {
-    pub chars: Vec<(char, (f64, f64, f64, f64))>,
+    pub chars: Vec<(char, CharBox)>,
 }
 
 impl PageText {
@@ -25,7 +29,7 @@ impl PageText {
         let chars = text
             .chars()
             .zip(boxes.iter())
-            .map(|(ch, &(x1, y1, x2, y2))| (ch, (x1 as f64, y1 as f64, x2 as f64, y2 as f64)))
+            .map(|(ch, &(x1, y1, x2, y2))| (ch, [x1, y1, x2, y2]))
             .collect();
         Self { chars }
     }
@@ -389,7 +393,7 @@ mod tests {
         let pdf = PdfDocument::from_bytes(pdf_with_text("Hello PDF").into()).expect("PDF should load");
         let text = pdf.page_text(0, 0).expect("page text");
         assert!(text.text().contains("Hello PDF"), "got {:?}", text.text());
-        let (ch, (x1, y1, x2, y2)) = text.chars[0];
+        let (ch, [x1, y1, x2, y2]) = text.chars[0];
         assert_eq!(ch, 'H');
         assert!(x2 > x1 && y2 > y1, "boxes have a size");
         // Written at x 72 on a baseline at y 100, measured from the top.

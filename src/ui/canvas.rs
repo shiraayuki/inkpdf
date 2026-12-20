@@ -19,7 +19,7 @@ use crate::engine::document::{
     LatexAnnotation, MarkdownAnnotation, Page, PageKind, PagePattern, PdfSource, ShapeAnnotation,
     ShapeKind, StrokeAnnotation, TextAnnotation, TextRun, TextStyle,
 };
-use crate::engine::pdf::{OutlineEntry, PageText, PdfDocument, RenderTicket, Urgency};
+use crate::engine::pdf::{CharBox, OutlineEntry, PageText, PdfDocument, RenderTicket, Urgency};
 use crate::ui::shortcuts::{Command, Keymap};
 
 const PAGE_GAP: f64 = 16.0;
@@ -515,12 +515,139 @@ struct Overlay<'a> {
     lasso_op: Option<&'a LassoOp>,
 }
 
-/// A search through the document's PDF text: every hit (its page and the
-/// boxes it covers, one per line it runs over) and which one is current.
+/// A search through the document's PDF text: the hits found so far and
+/// which one is current. A long document is looked through bit by bit
+/// while the window is idle (see `Canvas::search_some`), from the page on
+/// show on.
 struct Search {
     query: String,
+    /// The query as looked for (see `fold_query`).
+    needle: Rc<str>,
+    /// Every hit so far, in page order: its page and the boxes it covers,
+    /// one per line it runs over.
     hits: Vec<(usize, Vec<Rect>)>,
     current: usize,
+    /// The pages still to look through, the next one last.
+    todo: Vec<usize>,
+    /// Whether to scroll to the first hit found.
+    reveal: bool,
+    /// Tells this search from the ones before it.
+    id: u64,
+}
+
+/// How long a search looks through pages at a time, before letting the
+/// window draw and handle input again.
+const SEARCH_SLICE: Duration = Duration::from_millis(8);
+
+/// How many characters of PDF text (with their boxes) are kept at most.
+const TEXT_CACHE_CHARS: usize = 250_000;
+
+/// The PDF pages' texts with their character boxes, read from the worker
+/// as needed; past `TEXT_CACHE_CHARS` characters the least recently used
+/// are let go.
+#[derive(Default)]
+struct TextCache {
+    texts: HashMap<TextKey, (Rc<PageText>, u64)>,
+    clock: u64,
+    chars: usize,
+}
+
+impl TextCache {
+    fn get(&mut self, key: &TextKey) -> Option<Rc<PageText>> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.texts.get_mut(key).map(|(text, used)| {
+            *used = clock;
+            text.clone()
+        })
+    }
+
+    /// Like `get`, but without counting as a use.
+    fn peek(&self, key: &TextKey) -> Option<&PageText> {
+        self.texts.get(key).map(|(text, _)| &**text)
+    }
+
+    /// Keeps `text`, letting go of the least recently used others (never
+    /// the one for `keep`) while there are too many characters.
+    fn insert(&mut self, key: TextKey, text: Rc<PageText>, keep: Option<TextKey>) {
+        self.clock += 1;
+        self.chars += text.chars.len();
+        if let Some((old, _)) = self.texts.insert(key, (text, self.clock)) {
+            self.chars -= old.chars.len();
+        }
+        while self.chars > TEXT_CACHE_CHARS {
+            let oldest = self
+                .texts
+                .iter()
+                .filter(|(k, _)| **k != key && Some(**k) != keep)
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| *k);
+            let Some((text, _)) = oldest.and_then(|k| self.texts.remove(&k)) else {
+                break;
+            };
+            self.chars -= text.chars.len();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.texts.clear();
+        self.chars = 0;
+    }
+}
+
+/// What a search looks through on a PDF page: its text folded (see
+/// `fold_char`, every run of whitespace one space), with, for each byte,
+/// the index of the page text's character it comes from. Kept for every
+/// page looked through - a few bytes a character - so searching again
+/// needs neither the worker nor the boxes until something is found.
+struct SearchText {
+    folded: String,
+    origins: Vec<u32>,
+}
+
+impl SearchText {
+    fn new(text: &PageText) -> Self {
+        let mut folded = String::new();
+        let mut origins = Vec::new();
+        for (i, (ch, _)) in text.chars.iter().enumerate() {
+            let ch = fold_char(*ch);
+            if ch == ' ' && folded.ends_with(' ') {
+                continue;
+            }
+            folded.push(ch);
+            origins.resize(folded.len(), i as u32);
+        }
+        folded.shrink_to_fit();
+        origins.shrink_to_fit();
+        Self { folded, origins }
+    }
+
+    /// Where `needle` (see `fold_query`) occurs, not overlapping: the first
+    /// and last character of each occurrence in the page text.
+    fn find<'a>(&'a self, needle: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
+        let any = if needle.is_empty() { 0 } else { usize::MAX };
+        self.folded
+            .match_indices(needle)
+            .take(any)
+            .map(|(at, hit)| (self.origins[at] as usize, self.origins[at + hit.len() - 1] as usize))
+    }
+}
+
+/// A character as the search compares it: lower case, any whitespace a
+/// space.
+fn fold_char(ch: char) -> char {
+    if ch.is_whitespace() { ' ' } else { ch.to_lowercase().next().unwrap_or(ch) }
+}
+
+/// `query` as the search looks for it: folded, its words one space apart.
+fn fold_query(query: &str) -> String {
+    query.split_whitespace().collect::<Vec<_>>().join(" ").chars().map(fold_char).collect()
+}
+
+/// The boxes of the hits of `needle` in `text`, one list per hit, found
+/// with `searched` (made from `text`).
+fn hits_in(searched: &SearchText, text: &PageText, needle: &str) -> Vec<Vec<Rect>> {
+    searched.find(needle).filter_map(|(first, last)| Some(line_boxes(text.chars.get(first..=last)?))).collect()
 }
 
 /// An (x, y, width, height) box in page points.
@@ -835,7 +962,11 @@ struct State {
     pdf: Option<PdfDocument>,
     /// The text of PDF pages read so far, by (source, page index, quarter
     /// turns), the boxes turned with the page; cleared with the document.
-    page_texts: HashMap<TextKey, Rc<PageText>>,
+    page_texts: TextCache,
+    /// What the search looks through, per PDF page (source, page index).
+    search_texts: HashMap<(usize, usize), Rc<SearchText>>,
+    /// How many searches were started (see `Search::id`).
+    searches: u64,
     search: Option<Search>,
     crop: Option<CropOp>,
     /// The tables of contents of the embedded PDFs read so far, by source.
@@ -1081,7 +1212,9 @@ impl Canvas {
             pdf: None,
             zoom: 1.0,
             cache: PageCache::default(),
-            page_texts: HashMap::new(),
+            page_texts: TextCache::default(),
+            search_texts: HashMap::new(),
+            searches: 0,
             search: None,
             crop: None,
             outlines: HashMap::new(),
@@ -1377,6 +1510,7 @@ impl Canvas {
             st.doc = Some(open.model);
             st.pdf = open.pdf;
             st.page_texts.clear();
+            st.search_texts.clear();
             st.outlines.clear();
             st.pdf_selection = None;
             st.pdf_selecting = false;
@@ -3748,47 +3882,150 @@ impl Canvas {
 
     /// The text of page `index` if it is a PDF page (read once, then kept).
     pub fn page_text(&self, index: usize) -> Option<Rc<PageText>> {
-        let (key, (bx, by, bw, bh)) = {
+        let (key, (bx, by, bw, bh), keep) = {
             let st = self.state.borrow();
-            let page = st.doc.as_ref()?.pages.get(index)?;
-            (text_key(page)?, page.background_rect())
+            let doc = st.doc.as_ref()?;
+            let page = doc.pages.get(index)?;
+            // The text of the page with picked-out text stays.
+            let keep = st.pdf_selection.and_then(|s| doc.pages.get(s.page)).and_then(text_key);
+            (text_key(page)?, page.background_rect(), keep)
         };
-        if let Some(text) = self.state.borrow().page_texts.get(&key) {
-            return Some(text.clone());
+        if let Some(text) = self.state.borrow_mut().page_texts.get(&key) {
+            return Some(text);
         }
         let (source, page_index, turns, ..) = key;
         let mut text = self.state.borrow().pdf.as_ref()?.page_text(source, page_index).ok()?;
         // The boxes come in the unturned PDF page's points; it sits inside
         // the page's margins.
         let unturned = if turns % 2 == 1 { (bh, bw) } else { (bw, bh) };
-        for (_, (x1, y1, x2, y2)) in &mut text.chars {
-            let a = turn_point(turns, unturned, (*x1, *y1));
-            let b = turn_point(turns, unturned, (*x2, *y2));
-            (*x1, *y1, *x2, *y2) = (a.0.min(b.0) + bx, a.1.min(b.1) + by, a.0.max(b.0) + bx, a.1.max(b.1) + by);
+        for (_, b) in &mut text.chars {
+            let [x1, y1, x2, y2] = b.map(f64::from);
+            let p = turn_point(turns, unturned, (x1, y1));
+            let q = turn_point(turns, unturned, (x2, y2));
+            *b = [p.0.min(q.0) + bx, p.1.min(q.1) + by, p.0.max(q.0) + bx, p.1.max(q.1) + by].map(|v| v as f32);
         }
         let text = Rc::new(text);
-        self.state.borrow_mut().page_texts.insert(key, text.clone());
+        self.state.borrow_mut().page_texts.insert(key, text.clone(), keep);
         Some(text)
     }
 
     /// Searches the PDF text of every page for `query` (ignoring case),
     /// makes the first hit at or after the current page current, and
-    /// scrolls to it. Returns (current hit, number of hits); an empty query
-    /// ends the search.
+    /// scrolls to it. Returns (current hit, number of hits) found so far:
+    /// a long document is looked through bit by bit, and the search
+    /// listener hears as more is found. An empty query ends the search.
     pub fn search(&self, query: &str) -> Option<(usize, usize)> {
         if query.trim().is_empty() {
             self.clear_search();
             return None;
         }
-        let hits = self.search_hits(query);
-        let from = self.current_index();
-        let current = hits.iter().position(|(page, _)| *page >= from).unwrap_or(0);
-        let found = (!hits.is_empty()).then_some((current, hits.len()));
-        self.state.borrow_mut().search = Some(Search { query: query.to_string(), hits, current });
-        self.reveal_search_hit();
+        self.start_search(query, self.current_index(), true);
+        self.search_found()
+    }
+
+    /// Starts looking through the pages for `query`, from page `from` to
+    /// the end, then from the start; `reveal` scrolls to the first hit.
+    fn start_search(&self, query: &str, from: usize, reveal: bool) {
+        let id = {
+            let mut st = self.state.borrow_mut();
+            let pages = st.doc.as_ref().map_or(0, |d| d.pages.len());
+            st.searches += 1;
+            let id = st.searches;
+            let todo = (from.min(pages)..pages).chain(0..from.min(pages)).rev().collect();
+            let needle = fold_query(query).into();
+            st.search = Some(Search { query: query.to_string(), needle, hits: Vec::new(), current: 0, todo, reveal, id });
+            id
+        };
         self.area.queue_draw();
-        self.notify_search(found);
-        found
+        if self.search_some(id) {
+            let canvas = self.clone();
+            glib::idle_add_local(move || {
+                if canvas.search_some(id) { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+            });
+        }
+    }
+
+    /// Looks through pages for search `id` for a while (`SEARCH_SLICE`);
+    /// returns whether pages are left. Stops once another search started.
+    fn search_some(&self, id: u64) -> bool {
+        let until = Instant::now() + SEARCH_SLICE;
+        let mut reveal = false;
+        let more = loop {
+            let (page, needle) = {
+                let mut st = self.state.borrow_mut();
+                let Some(search) = st.search.as_mut().filter(|s| s.id == id) else {
+                    return false;
+                };
+                let Some(page) = search.todo.pop() else {
+                    break false;
+                };
+                (page, search.needle.clone())
+            };
+            let found = self.hits_on_page(page, &needle);
+            if !found.is_empty() {
+                let mut st = self.state.borrow_mut();
+                let Some(search) = st.search.as_mut() else {
+                    return false;
+                };
+                // The pages are looked through from where the search began,
+                // so the first page with hits holds the hit to start at.
+                let at = search.hits.partition_point(|(p, _)| *p < page);
+                if search.hits.is_empty() {
+                    reveal = search.reveal;
+                } else if at <= search.current {
+                    search.current += found.len();
+                }
+                search.hits.splice(at..at, found.into_iter().map(|rects| (page, rects)));
+            }
+            if Instant::now() >= until {
+                break true;
+            }
+        };
+        if reveal {
+            self.reveal_search_hit();
+        }
+        self.area.queue_draw();
+        // Nothing found yet: said only once every page was looked through.
+        let found = self.search_found();
+        if found.is_some() || !more {
+            self.notify_search(found);
+        }
+        more
+    }
+
+    /// (current hit, number of hits) of the search, if it found any.
+    fn search_found(&self) -> Option<(usize, usize)> {
+        let st = self.state.borrow();
+        st.search.as_ref().filter(|s| !s.hits.is_empty()).map(|s| (s.current, s.hits.len()))
+    }
+
+    /// The hits of `needle` (see `fold_query`) on page `index`: the boxes
+    /// of each.
+    fn hits_on_page(&self, index: usize, needle: &str) -> Vec<Vec<Rect>> {
+        let key = {
+            let st = self.state.borrow();
+            st.doc.as_ref().and_then(|d| d.pages.get(index)).and_then(text_key)
+        };
+        let Some((source, page_index, ..)) = key else {
+            return Vec::new();
+        };
+        let known = self.state.borrow().search_texts.get(&(source, page_index)).cloned();
+        let searched = match known {
+            Some(searched) => searched,
+            None => {
+                let Some(text) = self.page_text(index) else {
+                    return Vec::new();
+                };
+                let searched = Rc::new(SearchText::new(&text));
+                self.state.borrow_mut().search_texts.insert((source, page_index), searched.clone());
+                searched
+            }
+        };
+        // The boxes are only needed where something was found.
+        if searched.find(needle).next().is_none() {
+            return Vec::new();
+        }
+        self.page_text(index).map_or_else(Vec::new, |text| hits_in(&searched, &text, needle))
     }
 
     /// The table of contents: the outlines of the document's PDFs, each
@@ -3848,18 +4085,6 @@ impl Canvas {
         Some(outline)
     }
 
-    /// Every hit of `query` in the document: its page and boxes.
-    fn search_hits(&self, query: &str) -> Vec<(usize, Vec<Rect>)> {
-        let pages = self.state.borrow().doc.as_ref().map_or(0, |d| d.pages.len());
-        let mut hits = Vec::new();
-        for page in 0..pages {
-            if let Some(text) = self.page_text(page) {
-                hits.extend(find_in_page_text(&text, query).into_iter().map(|rects| (page, rects)));
-            }
-        }
-        hits
-    }
-
     /// After pages moved, turned, came or went: finds the search hits again
     /// (staying near the current one, without scrolling) and lets go of
     /// picked-out PDF text, whose page may be another now.
@@ -3869,20 +4094,16 @@ impl Canvas {
             st.pdf_selection = None;
             st.layout_revision += 1;
         }
-        let Some(query) = self.search_query() else {
-            return;
+        // Looked through again from the current hit's page, without
+        // scrolling.
+        let current = self.current_index();
+        let again = {
+            let st = self.state.borrow();
+            st.search.as_ref().map(|s| (s.query.clone(), s.hits.get(s.current).map_or(current, |(page, _)| *page)))
         };
-        let hits = self.search_hits(&query);
-        let found = {
-            let mut st = self.state.borrow_mut();
-            let Some(search) = st.search.as_mut() else {
-                return;
-            };
-            search.current = search.current.min(hits.len().saturating_sub(1));
-            search.hits = hits;
-            (!search.hits.is_empty()).then_some((search.current, search.hits.len()))
-        };
-        self.notify_search(found);
+        if let Some((query, from)) = again {
+            self.start_search(&query, from, false);
+        }
     }
 
     /// Lets `listener` know (current hit, number of hits) whenever the
@@ -5309,7 +5530,7 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32, view: (f64
             }
             if let Some(selection) = pdf_selection.filter(|s| s.page == i)
                 && let Some(key) = text_key(page)
-                && let Some(text) = page_texts.get(&key)
+                && let Some(text) = page_texts.peek(&key)
             {
                 draw_pdf_selection(ctx, text, &selection, *marker_color);
             }
@@ -5356,10 +5577,9 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32, view: (f64
 /// Marks the search hits on page `page`: all of them in a light yellow,
 /// the current one stronger and outlined.
 fn draw_search_hits(c: &cairo::Context, search: &Search, page: usize, zoom: f64) {
-    for (i, (hit_page, rects)) in search.hits.iter().enumerate() {
-        if *hit_page != page {
-            continue;
-        }
+    let first = search.hits.partition_point(|(p, _)| *p < page);
+    let on_page = search.hits.iter().enumerate().skip(first).take_while(|(_, (p, _))| *p == page);
+    for (i, (_, rects)) in on_page {
         let current = i == search.current;
         for &(x, y, w, h) in rects {
             c.rectangle(x - 1.0, y - 1.0, w + 2.0, h + 2.0);
@@ -5496,16 +5716,17 @@ fn draw_pdf_selection(c: &cairo::Context, text: &PageText, selection: &PdfSelect
 /// one whose box (give or take a point) holds the point; else the nearest,
 /// counting vertical distance three times so it keeps to the line.
 fn char_at(text: &PageText, x: f64, y: f64, exact: bool) -> Option<usize> {
-    let distance = |(x1, y1, x2, y2): (f64, f64, f64, f64)| {
+    let distance = |b: &CharBox| {
+        let [x1, y1, x2, y2] = b.map(f64::from);
         let dx = (x1 - x).max(0.0).max(x - x2);
         let dy = (y1 - y).max(0.0).max(y - y2);
         dx + dy * 3.0
     };
-    let real = text.chars.iter().enumerate().filter(|(_, (ch, (x1, y1, x2, y2)))| !ch.is_whitespace() && x2 > x1 && y2 > y1);
+    let real = text.chars.iter().enumerate().filter(|(_, (ch, [x1, y1, x2, y2]))| !ch.is_whitespace() && x2 > x1 && y2 > y1);
     if exact {
-        real.filter(|(_, (_, b))| distance(*b) <= 1.0).min_by(|a, b| distance(a.1.1).total_cmp(&distance(b.1.1))).map(|(i, _)| i)
+        real.filter(|(_, (_, b))| distance(b) <= 1.0).min_by(|a, b| distance(&a.1.1).total_cmp(&distance(&b.1.1))).map(|(i, _)| i)
     } else {
-        real.min_by(|a, b| distance(a.1.1).total_cmp(&distance(b.1.1))).map(|(i, _)| i)
+        real.min_by(|a, b| distance(&a.1.1).total_cmp(&distance(&b.1.1))).map(|(i, _)| i)
     }
 }
 
@@ -5517,46 +5738,14 @@ fn highlight_stroke((x, y, w, h): Rect, color: Color) -> StrokeAnnotation {
     StrokeAnnotation { points: Arc::from([(x + inset, cy), (x + w - inset, cy)]), color, width: h, pressures: Arc::default() }
 }
 
-/// Where `query` occurs in `text`, ignoring case and treating any run of
-/// whitespace (line breaks included) as one space: per occurrence, the
-/// boxes it covers, one per line.
-fn find_in_page_text(text: &PageText, query: &str) -> Vec<Vec<Rect>> {
-    let fold = |ch: char| if ch.is_whitespace() { ' ' } else { ch.to_lowercase().next().unwrap_or(ch) };
-    let needle: Vec<char> = query.split_whitespace().collect::<Vec<_>>().join(" ").chars().map(fold).collect();
-    if needle.is_empty() {
-        return Vec::new();
-    }
-    // Collapse whitespace runs in the page text, remembering which original
-    // character each folded one stands for.
-    let mut hay: Vec<(char, usize)> = Vec::new();
-    for (i, (ch, _)) in text.chars.iter().enumerate() {
-        let ch = fold(*ch);
-        if ch == ' ' && hay.last().is_some_and(|(prev, _)| *prev == ' ') {
-            continue;
-        }
-        hay.push((ch, i));
-    }
-    let mut found = Vec::new();
-    let mut at = 0;
-    while at + needle.len() <= hay.len() {
-        if hay[at..at + needle.len()].iter().map(|(ch, _)| *ch).eq(needle.iter().copied()) {
-            let (first, last) = (hay[at].1, hay[at + needle.len() - 1].1);
-            found.push(line_boxes(&text.chars[first..=last]));
-            at += needle.len();
-        } else {
-            at += 1;
-        }
-    }
-    found
-}
-
 /// The boxes covering `chars`, one per line: characters whose boxes share
 /// most of their height belong to the same line - or, on a turned page
 /// where lines run up or down, most of their width. Whitespace adds nothing.
-fn line_boxes(chars: &[(char, Rect)]) -> Vec<Rect> {
+fn line_boxes(chars: &[(char, CharBox)]) -> Vec<Rect> {
     // Each line's box (x1, y1, x2, y2) and how many characters it has.
     let mut lines: Vec<(Rect, usize)> = Vec::new();
-    for &(ch, (x1, y1, x2, y2)) in chars {
+    for &(ch, b) in chars {
+        let [x1, y1, x2, y2] = b.map(f64::from);
         if ch.is_whitespace() || x2 <= x1 || y2 <= y1 {
             continue;
         }
@@ -7584,17 +7773,21 @@ fn draw_caret(c: &cairo::Context, ed: &TextEdit, l: &TextLayout, zoom: f64) {
 mod tests {
     use super::*;
 
-    fn page_text(lines: &[(&str, f64)]) -> PageText {
+    fn page_text(lines: &[(&str, f32)]) -> PageText {
         // Monospaced 10 pt characters, each line 12 pt tall at height y.
         let mut chars = Vec::new();
         for (text, y) in lines {
             for (i, ch) in text.chars().enumerate() {
-                let x = 10.0 + i as f64 * 10.0;
-                chars.push((ch, (x, *y, x + 10.0, y + 12.0)));
+                let x = 10.0 + i as f32 * 10.0;
+                chars.push((ch, [x, *y, x + 10.0, y + 12.0]));
             }
-            chars.push(('\n', (0.0, 0.0, 0.0, 0.0)));
+            chars.push(('\n', [0.0; 4]));
         }
         PageText { chars }
+    }
+
+    fn find_in_page_text(text: &PageText, query: &str) -> Vec<Vec<Rect>> {
+        hits_in(&SearchText::new(text), text, &fold_query(query))
     }
 
     #[test]
@@ -7691,7 +7884,7 @@ mod tests {
     #[test]
     fn text_running_down_a_turned_page_makes_one_box_per_line() {
         // Three characters stacked downwards, then a second such line.
-        let column = |x: f64| (0..3).map(move |i| ('a', (x, 10.0 * i as f64, x + 12.0, 10.0 * i as f64 + 10.0)));
+        let column = |x: f32| (0..3).map(move |i| ('a', [x, 10.0 * i as f32, x + 12.0, 10.0 * i as f32 + 10.0]));
         let chars: Vec<_> = column(100.0).chain(column(80.0)).collect();
         assert_eq!(line_boxes(&chars), vec![(100.0, 0.0, 12.0, 30.0), (80.0, 0.0, 12.0, 30.0)]);
     }
@@ -7829,6 +8022,45 @@ mod tests {
         let dark = |x: usize, y: usize| data[y * stride + x * 4] < 0x80;
         assert!(dark(50, 50), "the PDF page keeps its place");
         assert!(!dark(125, 50) && !dark(50, 125), "the room around it is blank");
+    }
+
+    #[test]
+    fn page_texts_are_kept_up_to_a_number_of_characters() {
+        let text = |n: usize| Rc::new(PageText { chars: vec![('x', [0.0; 4]); n] });
+        let key = |i: usize| (0, i, 0, 0, 0);
+        let mut cache = TextCache::default();
+        let third = TEXT_CACHE_CHARS / 3;
+        cache.insert(key(0), text(third), None);
+        cache.insert(key(1), text(third), None);
+        cache.insert(key(2), text(third), None);
+        // Page 0 used again: page 1 is now the one used longest ago.
+        assert!(cache.get(&key(0)).is_some());
+        cache.insert(key(3), text(third), None);
+        assert!(cache.peek(&key(1)).is_none());
+        assert!(cache.peek(&key(0)).is_some() && cache.peek(&key(3)).is_some());
+        assert!(cache.chars <= TEXT_CACHE_CHARS);
+        // The one to keep stays, even as the oldest.
+        cache.insert(key(4), text(third), Some(key(2)));
+        assert!(cache.peek(&key(2)).is_some());
+        assert!(cache.peek(&key(0)).is_none());
+        // One page bigger than all of it is still kept, alone.
+        cache.insert(key(5), text(TEXT_CACHE_CHARS * 2), Some(key(2)));
+        assert!(cache.peek(&key(5)).is_some());
+        assert_eq!(cache.texts.len(), 2);
+    }
+
+    #[test]
+    fn search_hits_map_back_past_wider_characters() {
+        // 'Ä' and 'ß' take two bytes folded; the hit must still point at
+        // the right characters (and their boxes).
+        let text = page_text(&[("Äpfel  und Süßes", 100.0)]);
+        let searched = SearchText::new(&text);
+        assert_eq!(searched.find(&fold_query("SÜSSES")).count(), 0);
+        let hits: Vec<_> = searched.find(&fold_query("süßes")).collect();
+        assert_eq!(hits, vec![(11, 15)]);
+        assert_eq!(text.chars[11].0, 'S');
+        assert_eq!(searched.find(&fold_query("äpfel und")).collect::<Vec<_>>(), vec![(0, 9)]);
+        assert_eq!(searched.find("").count(), 0);
     }
 
     #[test]
