@@ -2233,9 +2233,14 @@ impl Canvas {
         self.state.borrow().show_grid
     }
 
-    /// Uses `keymap` for undo, redo and zoom.
+    /// Uses `keymap` for undo, redo, zoom and arranging the selection.
     pub fn set_keymap(&self, keymap: Keymap) {
         self.state.borrow_mut().keymap = keymap;
+    }
+
+    /// The shortcuts the canvas goes by.
+    pub fn keymap(&self) -> Keymap {
+        self.state.borrow().keymap.clone()
     }
 
     /// Whether the pages have the keyboard focus and are not taking typed
@@ -3487,6 +3492,14 @@ impl Canvas {
         }
 
         if self.state.borrow().editing.is_none() {
+            // Not editing: the selection goes in front of or behind the rest.
+            if self.selection().is_some() {
+                let order = self.state.borrow().keymap.find(&[Command::ToFront, Command::ToBack], keyval, state);
+                if let Some(command) = order {
+                    self.arrange_selection(command == Command::ToFront);
+                    return glib::Propagation::Stop;
+                }
+            }
             // Not editing: Delete/Backspace removes the Lasso group, or else the
             // single selected box.
             if matches!(keyval, gdk::Key::Delete | gdk::Key::KP_Delete | gdk::Key::BackSpace) {
@@ -4268,6 +4281,36 @@ impl Canvas {
         } else {
             self.delete_selected();
         }
+    }
+
+    /// Puts the selection in front of (`to_front`) or behind everything
+    /// else on its page, keeping the selected objects' own order (one undo
+    /// entry; nothing happens if they are there already).
+    pub fn arrange_selection(&self, to_front: bool) {
+        let Some((page, ids)) = self.selection() else {
+            return;
+        };
+        let arranged = {
+            let st = self.state.borrow();
+            let Some(p) = st.doc.as_ref().and_then(|d| d.pages.get(page)) else {
+                return;
+            };
+            let mut annotations = p.annotations.clone();
+            arrange(&mut annotations, &ids, to_front);
+            (annotations.iter().map(|a| a.id).ne(p.annotations.iter().map(|a| a.id))).then_some(annotations)
+        };
+        let Some(annotations) = arranged else {
+            return;
+        };
+        self.record_change();
+        {
+            let mut st = self.state.borrow_mut();
+            if let Some(p) = st.doc.as_mut().and_then(|d| d.pages.get_mut(page)) {
+                p.annotations = annotations;
+            }
+            st.cache.remove(&page);
+        }
+        self.area.queue_draw();
     }
 
     /// Whether the selection holds a rectangle or ellipse, which can be filled.
@@ -5698,6 +5741,21 @@ fn hit_test(pages: &[Page], tops: &[f64], zoom: f64, width: f64, x: f64, y: f64)
     let (pw, ph) = (page.width * zoom, page.height * zoom);
     let left = (width - pw) / 2.0;
     (x >= left && x <= left + pw && y >= top && y <= top + ph).then(|| (i, (x - left) / zoom, (y - top) / zoom))
+}
+
+/// Moves the annotations `ids` to the end of `annotations` - drawn last, so
+/// on top - or to the start, keeping their order among themselves and the
+/// others' among theirs.
+fn arrange(annotations: &mut Vec<Annotation>, ids: &[Uuid], to_front: bool) {
+    let (mut moved, mut rest): (Vec<Annotation>, Vec<Annotation>) =
+        std::mem::take(annotations).into_iter().partition(|a| ids.contains(&a.id));
+    if to_front {
+        rest.append(&mut moved);
+        *annotations = rest;
+    } else {
+        moved.append(&mut rest);
+        *annotations = moved;
+    }
 }
 
 /// Topmost annotation (any kind) whose bounding box contains the page-local
@@ -9169,6 +9227,25 @@ mod tests {
         assert_eq!(hit2, Some((1, 5.0, 1.0)));
 
         assert_eq!(hit_test(&pages, &page_tops(&pages, 1.0), 1.0, width, 2.0, 2.0), None);
+    }
+
+    #[test]
+    fn arranging_moves_the_chosen_to_one_end_and_keeps_every_order() {
+        let notes: Vec<Annotation> = (0..5).map(|i| text_page(i as f64 * 10.0, 0.0, "x").annotations.remove(0)).collect();
+        let id = |i: usize| notes[i].id;
+        let order = |list: &[Annotation]| list.iter().map(|a| notes.iter().position(|n| n.id == a.id).unwrap()).collect::<Vec<_>>();
+
+        let mut front = notes.clone();
+        arrange(&mut front, &[id(3), id(1)], true);
+        assert_eq!(order(&front), [0, 2, 4, 1, 3]);
+
+        let mut back = notes.clone();
+        arrange(&mut back, &[id(3), id(1)], false);
+        assert_eq!(order(&back), [1, 3, 0, 2, 4]);
+
+        let mut nothing = notes.clone();
+        arrange(&mut nothing, &[], true);
+        assert_eq!(order(&nothing), [0, 1, 2, 3, 4]);
     }
 
     #[test]

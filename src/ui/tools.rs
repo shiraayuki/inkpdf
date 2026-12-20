@@ -828,6 +828,20 @@ fn select_page(canvas: &Canvas, palettes: &SharedPalettes, refreshers: &Refreshe
         fill_row.append(&buttons);
         restyle.append(&fill_row);
     }
+    // In front of or behind the page's other objects.
+    let order = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    order.append(&caption("Order"));
+    let order_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    order_buttons.set_homogeneous(true);
+    let to_front = outline_button("To front");
+    let to_back = outline_button("To back");
+    for (button, front) in [(&to_front, true), (&to_back, false)] {
+        let canvas = canvas.clone();
+        button.connect_clicked(move |_| canvas.arrange_selection(front));
+        order_buttons.append(button);
+    }
+    order.append(&order_buttons);
+    restyle.append(&order);
     page.append(&restyle);
 
     page.append(&separator(gtk::Orientation::Horizontal));
@@ -862,6 +876,9 @@ fn select_page(canvas: &Canvas, palettes: &SharedPalettes, refreshers: &Refreshe
             n => format!("{n} objects selected"),
         });
         restyle.set_sensitive(n > 0);
+        let keymap = canvas.keymap();
+        to_front.set_tooltip_text(Some(&with_keys("Bring to front", &keymap, Command::ToFront)));
+        to_back.set_tooltip_text(Some(&with_keys("Send to back", &keymap, Command::ToBack)));
         fill_row.set_visible(canvas.selection_can_fill());
         delete.set_sensitive(n > 0);
         crop.set_visible(canvas.can_crop_selection());
