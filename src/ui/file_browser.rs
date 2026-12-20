@@ -72,8 +72,11 @@ impl FileBrowser {
         header.append(&pin);
 
         let entries = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        // External = scrolls without a visible bar, which would otherwise
+        // sit on top of the rows' details and arrows.
         let scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::External)
             .vexpand(true)
             .child(&entries)
             .build();
