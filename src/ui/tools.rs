@@ -879,6 +879,5 @@ fn image_page(canvas: &Canvas) -> gtk::Box {
         choose.connect_clicked(move |button| insert_image_dialog(button, &canvas));
     }
     page.append(&choose);
-    page.append(&hint("or paste one with Ctrl+V"));
     page
 }
