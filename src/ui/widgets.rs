@@ -116,38 +116,6 @@ pub fn stepper(what: &str) -> (gtk::Box, gtk::Label, gtk::Button, gtk::Button) {
     (row, label, minus, plus)
 }
 
-/// A row of text tabs with an underline under the selected one: the
-/// sidebar's sections. Works like `segmented`.
-pub fn tab_strip(
-    labels: &[&str],
-    active: usize,
-    on_pick: impl Fn(usize) + 'static,
-) -> (gtk::Box, Vec<gtk::ToggleButton>) {
-    let strip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    strip.add_css_class("rl-sidetabs");
-    let on_pick = std::rc::Rc::new(on_pick);
-
-    let mut buttons: Vec<gtk::ToggleButton> = Vec::new();
-    for (i, label) in labels.iter().enumerate() {
-        let button = gtk::ToggleButton::builder().label(*label).focus_on_click(false).build();
-        button.add_css_class("rl-btn");
-        button.add_css_class("rl-sidetab");
-        if let Some(first) = buttons.first() {
-            button.set_group(Some(first));
-        }
-        button.set_active(i == active);
-        let on_pick = on_pick.clone();
-        button.connect_toggled(move |button| {
-            if button.is_active() {
-                on_pick(i);
-            }
-        });
-        strip.append(&button);
-        buttons.push(button);
-    }
-    (strip, buttons)
-}
-
 /// A labelled checkbox. `on_toggle` runs with the new state on every change.
 pub fn check(label: &str, active: bool, on_toggle: impl Fn(bool) + 'static) -> gtk::CheckButton {
     let button = gtk::CheckButton::builder().label(label).active(active).focus_on_click(false).build();

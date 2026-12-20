@@ -21,7 +21,7 @@ use crate::ui::{sidebar, style, tools};
 const DEFAULT_WIDTH: i32 = 1200;
 const DEFAULT_HEIGHT: i32 = 800;
 /// Fixed width of the sidebar (files / pages / settings).
-const SIDEBAR_WIDTH: f64 = 380.0;
+const SIDEBAR_WIDTH: f64 = 420.0;
 /// Longest crash-recovery autosave interval that can be set, in minutes.
 const AUTOSAVE_MAX_MINUTES: u32 = 60;
 /// Label of a document that has no file yet.

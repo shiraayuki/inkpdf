@@ -2,9 +2,9 @@
 //! inked in (near-black in light mode, near-white in dark), and one vermilion
 //! accent reserved for recovery and selection frames.
 //!
-//! Two ways of showing "this one is active", by level: tabs (documents in
-//! the top bar, the sidebar's sections) are plain text with an ink underline;
-//! tools and choices inside a panel are filled in with ink.
+//! What is active is filled in with ink: the tool in the rail, the sidebar
+//! section, a choice in a panel. Document tabs are the exception - the
+//! active one takes the canvas's color and opens into it.
 //!
 //! The palette is a set of named colors swapped as a whole when the color
 //! scheme changes; the component rules below only ever refer to those names.
@@ -144,21 +144,9 @@ button.rl-btn.rl-tab-close {
 .rl-tab.on button.rl-btn.rl-tab-close { opacity: 1; }
 .rl-dot { background-color: @rl_ink; border-radius: 50%; min-width: 7px; min-height: 7px; }
 
-.rl-sidetabs { border-bottom: 1px solid @rl_line; padding: 0 6px; }
-button.rl-btn.rl-sidetab,
-button.rl-btn.rl-sidetab:checked {
-  background: none;
-  min-width: 0;
-  min-height: 44px;
-  padding: 0 10px;
-  border-radius: 0;
-  color: @rl_mute;
-  box-shadow: inset 0 -2px 0 transparent;
-}
-button.rl-btn.rl-sidetab:hover,
-button.rl-btn.rl-sidetab:checked:hover { background: none; color: @rl_ink; }
-button.rl-btn.rl-sidetab:checked,
-button.rl-btn.rl-sidetab:checked:hover { color: @rl_ink; font-weight: 600; box-shadow: inset 0 -2px 0 @rl_ink; }
+.rl-siderail { border-right: 1px solid @rl_line; padding: 10px 8px; }
+.rl-siderail image { -gtk-icon-size: 20px; }
+.rl-panel-title { font-size: 15px; font-weight: 600; }
 
 button.rl-btn.rl-row { min-height: 36px; padding: 0 8px; border-radius: 8px; }
 button.rl-btn.rl-row.on,

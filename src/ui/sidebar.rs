@@ -1,5 +1,6 @@
-//! The sidebar that slides in from the left: "Files" (the embedded file
-//! browser), "Pages" (page thumbnails, add/delete, paper) and "Settings"
+//! The sidebar that slides in from the left: a rail of three section
+//! buttons, and next to it the section on show - "Files" (the embedded file
+//! browser), "Pages" (page thumbnails, add/delete, paper) or "Settings"
 //! (everything about how the app behaves). All three lay their content out
 //! on the spacing system in `ui/widgets.rs`.
 
@@ -16,7 +17,7 @@ use crate::ui::file_browser::FileBrowser;
 use crate::ui::canvas::SnapGrid;
 use crate::ui::style;
 use crate::ui::widgets::{
-    PAD, ROW_GAP, mono, outline_button, section, segmented, separator, setting_row, stepper, tab_column, tab_strip,
+    PAD, ROW_GAP, mono, outline_button, section, segmented, separator, setting_row, stepper, tab_column,
 };
 use crate::ui::window::{WindowUi, add_secondary_click, set_dark, show_menu};
 
@@ -25,6 +26,13 @@ use crate::ui::window::{WindowUi, add_secondary_click, set_dark, show_menu};
 const THUMB_WIDTH: i32 = 150;
 /// Page thumbnails per row in the Pages tab.
 const THUMB_COLUMNS: usize = 2;
+
+/// The sidebar's sections, in rail order: (stack name, title, icon).
+const SECTIONS: [(&str, &str, &str); 3] = [
+    ("files", "Files", "folder-symbolic"),
+    ("pages", "Pages", "inkpdf-pagestack-symbolic"),
+    ("settings", "Settings", "inkpdf-settings-symbolic"),
+];
 /// Points added/removed per click on the page width/height steppers.
 const PAGE_SIZE_STEP: f64 = 10.0;
 /// Rendered thumbnails kept before the cache is dropped and rebuilt from
@@ -63,24 +71,55 @@ pub fn build(ui: &WindowUi) -> Sidebar {
     let settings = SettingsTab::build(ui);
     stack.add_named(&settings.widget, Some("settings"));
 
-    let (switcher, tabs) = {
+    // The section on show is named above it.
+    let title = gtk::Label::new(Some(SECTIONS[0].1));
+    title.set_xalign(0.0);
+    title.add_css_class("rl-panel-title");
+    title.set_margin_top(PAD);
+    title.set_margin_start(PAD);
+    title.set_margin_end(PAD);
+
+    // A slim rail of section buttons down the sidebar's left edge.
+    let rail = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    rail.add_css_class("rl-siderail");
+    let mut tabs: Vec<gtk::ToggleButton> = Vec::new();
+    for (i, (name, label, icon)) in SECTIONS.into_iter().enumerate() {
+        let button = gtk::ToggleButton::builder().icon_name(icon).tooltip_text(label).focus_on_click(false).build();
+        button.add_css_class("rl-btn");
+        button.update_property(&[gtk::accessible::Property::Label(label)]);
+        if let Some(first) = tabs.first() {
+            button.set_group(Some(first));
+        }
+        button.set_active(i == 0);
         let stack = stack.clone();
+        let title = title.clone();
         let refresh_pages = pages.refresh.clone();
         let refresh_settings = settings.refresh.clone();
-        tab_strip(&["Files", "Pages", "Settings"], 0, move |i| {
-            stack.set_visible_child_name(["files", "pages", "settings"][i]);
-            match i {
-                1 => refresh_pages(),
-                2 => refresh_settings(),
+        button.connect_toggled(move |button| {
+            if !button.is_active() {
+                return;
+            }
+            stack.set_visible_child_name(name);
+            title.set_text(label);
+            match name {
+                "pages" => refresh_pages(),
+                "settings" => refresh_settings(),
                 _ => {}
             }
-        })
-    };
+        });
+        rail.append(&button);
+        tabs.push(button);
+    }
 
-    let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    content.set_hexpand(true);
+    content.append(&title);
+    content.append(&stack);
+
+    let widget = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     widget.add_css_class("rl-sidebar");
-    widget.append(&switcher);
-    widget.append(&stack);
+    widget.append(&rail);
+    widget.append(&content);
 
     let pages_button = tabs[1].clone();
     let show_pages: Rc<dyn Fn()> = {
