@@ -322,6 +322,15 @@ impl SettingsTab {
         selection.add(&touching);
         page.add(&selection);
 
+        // --- Files
+        let files = adw::PreferencesGroup::builder().title("Files").build();
+        let hidden = {
+            let ui = ui.clone();
+            switch_row("Show hidden files", ui.show_hidden(), move |on| ui.set_show_hidden(on))
+        };
+        files.add(&hidden);
+        page.add(&files);
+
         // --- Grid
         let grid_group = adw::PreferencesGroup::builder().title("Grid").build();
         let grid = canvas.snap_grid();

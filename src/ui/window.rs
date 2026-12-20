@@ -93,6 +93,10 @@ pub struct WindowUi {
     autosave_timer: Rc<RefCell<Option<glib::SourceId>>>,
     /// Folders pinned in the file browser.
     places: Rc<RefCell<Vec<PathBuf>>>,
+    /// Whether the file browser lists hidden folders and files, and how to
+    /// make it list them again once that changes (set by the browser).
+    show_hidden: Rc<Cell<bool>>,
+    browser_refresh: Rc<RefCell<Option<Action>>>,
     /// Opens the sidebar on its Settings tab; set once the sidebar exists.
     settings_opener: Rc<RefCell<Option<Action>>>,
 }
@@ -282,6 +286,26 @@ impl WindowUi {
         self.persist_settings();
     }
 
+    /// Whether the file browser lists hidden folders and files.
+    pub(crate) fn show_hidden(&self) -> bool {
+        self.show_hidden.get()
+    }
+
+    /// Shows or hides hidden folders and files in the file browser.
+    pub(crate) fn set_show_hidden(&self, show: bool) {
+        self.show_hidden.set(show);
+        self.persist_settings();
+        let refresh = self.browser_refresh.borrow().clone();
+        if let Some(refresh) = refresh {
+            refresh();
+        }
+    }
+
+    /// Lets the file browser know how to list its folder again.
+    pub(crate) fn set_browser_refresh(&self, refresh: Action) {
+        *self.browser_refresh.borrow_mut() = Some(refresh);
+    }
+
     /// Opens the sidebar on its Settings tab.
     fn show_settings(&self) {
         let opener = self.settings_opener.borrow().clone();
@@ -374,6 +398,7 @@ impl WindowUi {
             show_grid: self.canvas.show_grid(),
             shape_regular: self.canvas.shape_regular(),
             places: self.places.borrow().clone(),
+            show_hidden: self.show_hidden.get(),
             pen_color: self.canvas.pen_color(),
             pen_width: self.canvas.pen_width(),
             marker_color: self.canvas.marker_color(),
@@ -895,6 +920,8 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
         autosave_minutes: Rc::new(Cell::new(saved.autosave_minutes.min(AUTOSAVE_MAX_MINUTES))),
         autosave_timer: Rc::new(RefCell::new(None)),
         places: Rc::new(RefCell::new(saved.places.clone())),
+        show_hidden: Rc::new(Cell::new(saved.show_hidden)),
+        browser_refresh: Rc::new(RefCell::new(None)),
         settings_opener: Rc::new(RefCell::new(None)),
     };
 

@@ -113,6 +113,15 @@ impl FileBrowser {
             widget.add_controller(click);
         }
         {
+            // Settings can show or hide hidden entries.
+            let this = Rc::downgrade(&browser);
+            ui.set_browser_refresh(Rc::new(move || {
+                if let Some(this) = this.upgrade() {
+                    this.show();
+                }
+            }));
+        }
+        {
             let this = browser.clone();
             browser.pin.connect_clicked(move |_| {
                 let dir = this.dir.borrow().clone();
@@ -209,7 +218,8 @@ impl Browser {
 
         // --- what is in it: folders, then documents, each under a heading
         clear(&self.entries);
-        let found = list_dir_entries(&dir);
+        let hidden = self.ui.show_hidden();
+        let found = list_dir_entries(&dir, hidden);
         if found.is_empty() {
             let empty = hint("This folder has no folders or PDF documents.");
             empty.set_margin_top(ROW_GAP);
@@ -225,7 +235,7 @@ impl Browser {
                 self.entries.append(&heading);
             }
             let name = folder_name(&path);
-            let row = if is_dir { folder_row(&path, &name) } else { document_row(&path, &name) };
+            let row = if is_dir { folder_row(&path, &name, hidden) } else { document_row(&path, &name) };
             row.set_tooltip_text(Some(&path.display().to_string()));
             {
                 let this = self.clone();
@@ -314,8 +324,8 @@ impl Browser {
 
 /// A folder in the list: its name, how much is in it, and an arrow that
 /// says a click goes into it.
-fn folder_row(path: &Path, name: &str) -> gtk::Button {
-    let count = list_dir_entries(path).len();
+fn folder_row(path: &Path, name: &str, show_hidden: bool) -> gtk::Button {
+    let count = list_dir_entries(path, show_hidden).len();
     let meta = match count {
         0 => "Empty".to_string(),
         1 => "1 item".to_string(),
@@ -438,11 +448,13 @@ fn standard_places() -> Vec<(&'static str, &'static str, PathBuf)> {
 
 /// Lists `dir`'s entries for the browser: directories first, then
 /// `.pdf`/`.inkpdf` files (other files are hidden), both alphabetical.
-fn list_dir_entries(dir: &std::path::Path) -> Vec<(PathBuf, bool)> {
+/// Hidden entries (names starting with a dot) only with `show_hidden`.
+fn list_dir_entries(dir: &std::path::Path, show_hidden: bool) -> Vec<(PathBuf, bool)> {
     let mut found: Vec<(PathBuf, bool)> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .filter_map(|entry| entry.ok())
+        .filter(|entry| show_hidden || !entry.file_name().to_string_lossy().starts_with('.'))
         .filter_map(|entry| {
             let path = entry.path();
             if path.is_dir() {
@@ -496,14 +508,21 @@ mod tests {
         std::fs::write(root.join("notes.pdf"), b"").unwrap();
         std::fs::write(root.join("doc.inkpdf"), b"").unwrap();
         std::fs::write(root.join("ignore.txt"), b"").unwrap();
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+        std::fs::write(root.join(".secret.pdf"), b"").unwrap();
 
-        let found = list_dir_entries(&root);
-        let names: Vec<String> =
-            found.iter().map(|(p, is_dir)| format!("{}{}", p.file_name().unwrap().to_string_lossy(), if *is_dir { "/" } else { "" })).collect();
+        let names = |show_hidden: bool| -> Vec<String> {
+            list_dir_entries(&root, show_hidden)
+                .iter()
+                .map(|(p, is_dir)| format!("{}{}", p.file_name().unwrap().to_string_lossy(), if *is_dir { "/" } else { "" }))
+                .collect()
+        };
+        let (shown, all) = (names(false), names(true));
 
         std::fs::remove_dir_all(&root).ok();
 
         // Dirs first (alphabetical), then only the pdf/inkpdf files (alphabetical).
-        assert_eq!(names, vec!["asubdir/", "zsubdir/", "doc.inkpdf", "notes.pdf"]);
+        assert_eq!(shown, vec!["asubdir/", "zsubdir/", "doc.inkpdf", "notes.pdf"]);
+        assert_eq!(all, vec![".hidden/", "asubdir/", "zsubdir/", ".secret.pdf", "doc.inkpdf", "notes.pdf"]);
     }
 }

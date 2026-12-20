@@ -47,6 +47,9 @@ pub struct AppSettings {
     pub shape_regular: bool,
     /// Folders the user pinned in the file browser, in the order pinned.
     pub places: Vec<PathBuf>,
+    /// Whether the file browser lists hidden folders and files (names
+    /// starting with a dot).
+    pub show_hidden: bool,
 }
 
 impl Default for AppSettings {
@@ -76,6 +79,7 @@ impl Default for AppSettings {
             show_grid: false,
             shape_regular: false,
             places: Vec::new(),
+            show_hidden: false,
         }
     }
 }
