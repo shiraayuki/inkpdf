@@ -790,9 +790,10 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
     sidebar_toggle.add_css_class("rl-quiet");
     sidebar_toggle.update_property(&[gtk::accessible::Property::Label("Sidebar")]);
 
-    // The tabs fill the bar's height, so the active tab's underline sits
-    // right on the bar's bottom edge.
-    let tab_bar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    // The tabs sit on the bar's bottom edge, so the active one runs
+    // straight into the canvas below it.
+    let tab_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    tab_bar.set_valign(gtk::Align::End);
     // External = scrollable without a visible bar: with many tabs the strip
     // scrolls instead of pushing the menu out of the window.
     let tab_scroller = gtk::ScrolledWindow::builder()
@@ -804,13 +805,24 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
 
     let menu = build_main_menu();
 
-    let topbar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    // Two parts: over the sidebar (as wide as it while it is open), and
+    // over the canvas - the tabs belong to the canvas, so they start there.
+    let topbar_side = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    topbar_side.add_css_class("rl-topbar-side");
+    topbar_side.append(&gtk::WindowControls::new(gtk::PackType::Start));
+    topbar_side.append(&sidebar_toggle);
+    let topbar_main = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    topbar_main.add_css_class("rl-topbar-main");
+    topbar_main.set_hexpand(true);
+    topbar_main.append(&tab_scroller);
+    topbar_main.append(&menu);
+    topbar_main.append(&gtk::WindowControls::new(gtk::PackType::End));
+    menu.set_valign(gtk::Align::Center);
+
+    let topbar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     topbar.add_css_class("rl-topbar");
-    topbar.append(&gtk::WindowControls::new(gtk::PackType::Start));
-    topbar.append(&sidebar_toggle);
-    topbar.append(&tab_scroller);
-    topbar.append(&menu);
-    topbar.append(&gtk::WindowControls::new(gtk::PackType::End));
+    topbar.append(&topbar_side);
+    topbar.append(&topbar_main);
     let handle = gtk::WindowHandle::new();
     handle.set_child(Some(&topbar));
 
@@ -891,6 +903,19 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
         .sync_create()
         .build();
     split_view.set_show_sidebar(browse);
+    {
+        // The part of the top bar over the sidebar follows it.
+        let fit = move |shown: bool| {
+            topbar_side.set_size_request(if shown { SIDEBAR_WIDTH as i32 } else { -1 }, -1);
+            if shown {
+                topbar_side.add_css_class("open");
+            } else {
+                topbar_side.remove_css_class("open");
+            }
+        };
+        fit(browse);
+        split_view.connect_show_sidebar_notify(move |split_view| fit(split_view.shows_sidebar()));
+    }
     {
         let split_view = split_view.clone();
         let show_settings = sidebar.show_settings.clone();

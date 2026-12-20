@@ -62,10 +62,11 @@ const COMPONENTS: &str = "
 .rl-topbar {
   background-color: @rl_chrome;
   color: @rl_ink;
-  border-bottom: 1px solid @rl_line;
   min-height: 48px;
-  padding: 0 6px;
 }
+.rl-topbar-side { padding-left: 6px; padding-right: 6px; }
+.rl-topbar-side.open { border-bottom: 1px solid @rl_line; border-right: 1px solid @rl_line; }
+.rl-topbar-main { padding-left: 10px; padding-right: 6px; }
 .rl-float {
   background-color: @rl_chrome;
   color: @rl_ink;
@@ -127,9 +128,22 @@ button.rl-btn.rl-accent:hover {
 button.rl-btn.rl-swatch { min-width: 38px; border-radius: 10px; }
 button.rl-btn.rl-item { padding: 0 10px; border-radius: 9px; }
 
-.rl-tab { box-shadow: inset 0 -2px 0 transparent; padding: 0 2px; }
-.rl-tab.on { box-shadow: inset 0 -2px 0 @rl_ink; }
-button.rl-btn.rl-tab-label { padding: 0 10px; min-height: 40px; color: @rl_mute; }
+/* Document tabs: the active one takes the canvas's color and opens into
+   it; between the others a short divider. */
+.rl-tab {
+  border-radius: 10px 10px 0 0;
+  padding: 0 4px;
+  min-height: 38px;
+  background-image: linear-gradient(@rl_line, @rl_line);
+  background-size: 1px 16px;
+  background-position: left center;
+  background-repeat: no-repeat;
+}
+.rl-tab:first-child,
+.rl-tab.on,
+.rl-tab.on + .rl-tab { background-image: none; }
+.rl-tab.on { background-color: @rl_desk; }
+button.rl-btn.rl-tab-label { padding: 0 12px; min-height: 38px; color: @rl_mute; }
 button.rl-btn.rl-tab-label:hover { background: none; color: @rl_ink; }
 .rl-tab.on button.rl-btn.rl-tab-label { color: @rl_ink; font-weight: 600; }
 button.rl-btn.rl-tab-close {
