@@ -1,7 +1,8 @@
-//! The sidebar that slides in from the left: a rail of three section
+//! The sidebar that slides in from the left: a rail of four section
 //! buttons, and next to it the section on show - "Files" (the embedded file
-//! browser), "Pages" (page thumbnails, add/delete, paper) or "Settings"
-//! (everything about how the app behaves). All three lay their content out
+//! browser), "Pages" (page thumbnails, add/delete, paper), "Contents" (the
+//! table of contents) or "Settings" (everything about how the app
+//! behaves). All of them lay their content out
 //! on the spacing system in `ui/widgets.rs`.
 
 use std::cell::{Cell, RefCell};
@@ -12,13 +13,13 @@ use gtk::cairo;
 use adw::prelude::*;
 
 use crate::engine::document::{Page, PagePattern};
-use crate::ui::canvas::{Canvas, Relative, draw_page_pattern};
+use crate::ui::canvas::{Canvas, ContentsEntry, Relative, draw_page_pattern};
 use crate::ui::file_browser::FileBrowser;
 use crate::ui::flare_layout::FlareLayout;
 use crate::ui::canvas::SnapGrid;
 use crate::ui::style;
 use crate::ui::widgets::{
-    PAD, ROW_GAP, flare, icon_button, mono, outline_button, section, segmented, separator, setting_row, stepper, tab_column,
+    PAD, ROW_GAP, flare, hint, icon_button, mono, outline_button, section, segmented, separator, setting_row, stepper, tab_column,
 };
 use crate::ui::window::{WindowUi, add_secondary_click, set_dark, show_menu};
 
@@ -29,9 +30,10 @@ const THUMB_WIDTH: i32 = 160;
 const THUMB_COLUMNS: usize = 2;
 
 /// The sidebar's sections, in rail order: (stack name, title, icon).
-const SECTIONS: [(&str, &str, &str); 3] = [
+const SECTIONS: [(&str, &str, &str); 4] = [
     ("files", "Files", "folder-symbolic"),
     ("pages", "Pages", "inkpdf-pagestack-symbolic"),
+    ("contents", "Contents", "inkpdf-contents-symbolic"),
     ("settings", "Settings", "inkpdf-settings-symbolic"),
 ];
 /// Points added/removed per click on the page width/height steppers.
@@ -69,6 +71,8 @@ pub fn build(ui: &WindowUi) -> Sidebar {
     stack.add_named(&FileBrowser::new(ui).widget, Some("files"));
     let pages = PagesTab::build(&canvas);
     stack.add_named(&pages.widget, Some("pages"));
+    let contents = ContentsTab::build(&canvas);
+    stack.add_named(&contents.widget, Some("contents"));
     let settings = SettingsTab::build(ui);
     stack.add_named(&settings.widget, Some("settings"));
 
@@ -108,6 +112,7 @@ pub fn build(ui: &WindowUi) -> Sidebar {
         let stack = stack.clone();
         let title = title.clone();
         let refresh_pages = pages.refresh.clone();
+        let refresh_contents = contents.refresh.clone();
         let refresh_settings = settings.refresh.clone();
         let marked = item.clone();
         button.connect_toggled(move |button| {
@@ -120,6 +125,7 @@ pub fn build(ui: &WindowUi) -> Sidebar {
             title.set_text(label);
             match name {
                 "pages" => refresh_pages(),
+                "contents" => refresh_contents(),
                 "settings" => refresh_settings(),
                 _ => {}
             }
@@ -144,19 +150,220 @@ pub fn build(ui: &WindowUi) -> Sidebar {
         Rc::new(move || pages_button.set_active(true))
     };
     let showing_pages: Rc<dyn Fn() -> bool> = Rc::new(move || pages_button.is_active());
-    let settings_button = tabs[2].clone();
+    let settings_button = tabs[3].clone();
     let show_settings: Rc<dyn Fn()> = Rc::new(move || settings_button.set_active(true));
 
     let refresh: Rc<dyn Fn()> = {
         let refresh_pages = pages.refresh;
+        let refresh_contents = contents.refresh;
         let refresh_settings = settings.refresh;
         Rc::new(move || {
             refresh_pages();
+            refresh_contents();
             refresh_settings();
         })
     };
 
     Sidebar { widget, refresh, show_pages, showing_pages, show_settings }
+}
+
+/// The "Contents" tab: the table of contents of the document's PDFs, an
+/// entry per row (indented by how deep it is nested) with its page number;
+/// clicking one goes to its place. Entries with entries under them fold
+/// open and shut; a long table starts folded to its top level. The entry
+/// of the section on show is marked.
+struct ContentsTab {
+    widget: gtk::Box,
+    refresh: Rc<dyn Fn()>,
+}
+
+/// A row of the Contents tab.
+struct ContentsRow {
+    /// The whole row: indent, fold button (or the room for one), entry.
+    widget: gtk::Box,
+    button: gtk::Button,
+    fold: Option<gtk::Button>,
+    depth: usize,
+    page: Option<usize>,
+    open: Cell<bool>,
+}
+
+/// Up to this many entries, the table starts all open.
+const CONTENTS_OPEN_LIMIT: usize = 40;
+
+impl ContentsTab {
+    fn build(canvas: &Canvas) -> Self {
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        list.set_margin_top(PAD - 6);
+        list.set_margin_bottom(PAD);
+        list.set_margin_start(PAD - 10);
+        list.set_margin_end(PAD - 6);
+        let scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&list)
+            .build();
+        let empty = hint("This document has no table of contents. PDFs that come with one show it here.");
+        empty.set_margin_top(PAD - 6);
+        empty.set_margin_start(PAD);
+        empty.set_margin_end(PAD);
+        empty.set_valign(gtk::Align::Start);
+
+        let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        widget.append(&scroller);
+        widget.append(&empty);
+
+        // What the rows were last built for, the rows, and the row last
+        // clicked (marked while its page is on show).
+        let built: RefCell<Option<Vec<ContentsEntry>>> = RefCell::new(None);
+        let rows: Rc<RefCell<Vec<ContentsRow>>> = Rc::new(RefCell::new(Vec::new()));
+        let clicked: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+        let refresh: Rc<dyn Fn()> = {
+            let canvas = canvas.clone();
+            let widget = widget.clone();
+            Rc::new(move || {
+                if !widget.is_mapped() {
+                    return;
+                }
+                let entries = canvas.contents();
+                if built.borrow().as_ref() != Some(&entries) {
+                    while let Some(child) = list.first_child() {
+                        list.remove(&child);
+                    }
+                    let open = entries.len() <= CONTENTS_OPEN_LIMIT;
+                    let built_rows = entries
+                        .iter()
+                        .enumerate()
+                        .map(|(i, entry)| {
+                            let has_children = entries.get(i + 1).is_some_and(|next| next.depth > entry.depth);
+                            contents_row(entry, has_children, open)
+                        })
+                        .collect::<Vec<_>>();
+                    for (i, (row, entry)) in built_rows.iter().zip(&entries).enumerate() {
+                        list.append(&row.widget);
+                        if let Some(page) = entry.page {
+                            let (canvas, clicked, top) = (canvas.clone(), clicked.clone(), entry.top);
+                            row.button.connect_clicked(move |_| {
+                                clicked.set(Some(i));
+                                match top {
+                                    Some(top) => canvas.scroll_to_page_point(page, top),
+                                    None => canvas.scroll_to_page(page),
+                                }
+                            });
+                        }
+                        if let Some(fold) = &row.fold {
+                            let (rows, canvas, clicked) = (rows.clone(), canvas.clone(), clicked.clone());
+                            fold.connect_clicked(move |_| {
+                                let rows = rows.borrow();
+                                if let Some(row) = rows.get(i) {
+                                    row.open.set(!row.open.get());
+                                }
+                                show_open_rows(&rows);
+                                mark_current_row(&rows, canvas.current_index(), clicked.get());
+                            });
+                        }
+                    }
+                    scroller.set_visible(!entries.is_empty());
+                    empty.set_visible(entries.is_empty());
+                    *rows.borrow_mut() = built_rows;
+                    show_open_rows(&rows.borrow());
+                    clicked.set(None);
+                    *built.borrow_mut() = Some(entries);
+                }
+                mark_current_row(&rows.borrow(), canvas.current_index(), clicked.get());
+            })
+        };
+        Self { widget, refresh }
+    }
+}
+
+/// One row of the Contents tab (its click is wired up by the caller).
+fn contents_row(entry: &ContentsEntry, has_children: bool, open: bool) -> ContentsRow {
+    let title = gtk::Label::new(Some(if entry.title.is_empty() { "Untitled" } else { &entry.title }));
+    title.set_xalign(0.0);
+    title.set_hexpand(true);
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let face = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    face.append(&title);
+    if let Some(page) = entry.page {
+        let number = mono(&(page + 1).to_string());
+        number.add_css_class("rl-hint");
+        face.append(&number);
+    }
+    let button = gtk::Button::builder().child(&face).focus_on_click(false).hexpand(true).build();
+    button.add_css_class("rl-btn");
+    button.add_css_class("rl-row");
+    if entry.depth == 0 {
+        button.add_css_class("rl-top");
+    }
+    button.set_tooltip_text(Some(&entry.title));
+    if entry.page.is_none() {
+        button.set_sensitive(false);
+    }
+
+    let widget = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    widget.set_margin_start(16 * entry.depth.min(6) as i32);
+    let fold = has_children.then(|| {
+        let fold = icon_button(if open { "pan-down-symbolic" } else { "pan-end-symbolic" }, "Fold open or shut");
+        fold.add_css_class("rl-fold");
+        fold.set_valign(gtk::Align::Center);
+        fold
+    });
+    match &fold {
+        Some(fold) => widget.append(fold),
+        None => {
+            let room = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            room.set_size_request(24, -1);
+            widget.append(&room);
+        }
+    }
+    widget.append(&button);
+    ContentsRow { widget, button, fold, depth: entry.depth, page: entry.page, open: Cell::new(open) }
+}
+
+/// Shows the rows whose every enclosing entry is open, and turns each fold
+/// button to match.
+fn show_open_rows(rows: &[ContentsRow]) {
+    let mut shut_above: Option<usize> = None;
+    for row in rows {
+        if let Some(depth) = shut_above {
+            if row.depth > depth {
+                row.widget.set_visible(false);
+                continue;
+            }
+            shut_above = None;
+        }
+        row.widget.set_visible(true);
+        if let Some(fold) = &row.fold {
+            fold.set_icon_name(if row.open.get() { "pan-down-symbolic" } else { "pan-end-symbolic" });
+            if !row.open.get() {
+                shut_above = Some(row.depth);
+            }
+        }
+    }
+}
+
+/// Marks the entry of the section on show: the row last clicked while its
+/// page is the current one, else the last entry at or before the current
+/// page - or, when that one is folded away, the open entry it is under.
+fn mark_current_row(rows: &[ContentsRow], current: usize, clicked: Option<usize>) {
+    let on = clicked
+        .filter(|&i| rows.get(i).is_some_and(|row| row.page == Some(current)))
+        .or_else(|| rows.iter().rposition(|row| row.page.is_some_and(|p| p <= current)));
+    let on = on.map(|mut i| {
+        while !rows[i].widget.is_visible() && i > 0 {
+            let depth = rows[i].depth;
+            i = rows[..i].iter().rposition(|row| row.depth < depth).unwrap_or(0);
+        }
+        i
+    });
+    for (i, row) in rows.iter().enumerate() {
+        if Some(i) == on {
+            row.button.add_css_class("on");
+        } else {
+            row.button.remove_css_class("on");
+        }
+    }
 }
 
 /// The "Settings" tab: how the app looks and behaves, in groups of rows on

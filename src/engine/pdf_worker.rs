@@ -26,7 +26,7 @@ use gtk::glib;
 use crate::engine::document::Document;
 use crate::engine::sandbox;
 use crate::engine::worker_protocol::{
-    ExportRequest, ExportResponse, RenderRequest, RenderResponse, read_message, write_message,
+    ExportRequest, ExportResponse, OutlineEntry, RenderRequest, RenderResponse, read_message, write_message,
 };
 
 pub const RENDER_WORKER_ARG: &str = "--pdf-render-worker";
@@ -122,6 +122,13 @@ pub fn run_render_worker() -> ! {
                 };
                 let _ = write_message(&mut stdout, &resp, &[]);
             }
+            RenderRequest::Outline => {
+                let resp = match doc.as_ref() {
+                    Some(doc) => RenderResponse::Outline { entries: outline(doc) },
+                    None => RenderResponse::Error("no PDF loaded".into()),
+                };
+                let _ = write_message(&mut stdout, &resp, &[]);
+            }
             RenderRequest::RenderPage { page_index, width, height, zoom } => {
                 let resp = render_one_page(doc.as_ref(), page_index, width, height, zoom);
                 let (header, blob) = match resp {
@@ -132,6 +139,95 @@ pub fn run_render_worker() -> ! {
             }
         }
     }
+}
+
+/// Entries past these are left out of a table of contents: a hostile PDF
+/// could otherwise nest or repeat entries without end.
+const OUTLINE_MAX_ENTRIES: usize = 5000;
+const OUTLINE_MAX_DEPTH: usize = 16;
+
+/// The PDF's table of contents, depth first. poppler-rs doesn't wrap an
+/// entry's action, so this walks the outline through the C API.
+fn outline(doc: &poppler::Document) -> Vec<OutlineEntry> {
+    use gtk::glib::translate::ToGlibPtr;
+    use poppler::ffi;
+
+    /// The page (from 0) `dest` leads to and, if it says, where on it
+    /// (points from the top), looking up a named destination.
+    unsafe fn dest_target(doc: &poppler::Document, dest: *const ffi::PopplerDest) -> Option<(usize, Option<f64>)> {
+        // SAFETY (caller): `doc` is live and `dest` null or poppler's own.
+        unsafe {
+            if dest.is_null() {
+                return None;
+            }
+            if (*dest).type_ == ffi::POPPLER_DEST_NAMED {
+                let named = ffi::poppler_document_find_dest(doc.to_glib_none().0, (*dest).named_dest);
+                if named.is_null() {
+                    return None;
+                }
+                let target = dest_target(doc, named);
+                ffi::poppler_dest_free(named);
+                return target;
+            }
+            let page = usize::try_from((*dest).page_num).ok()?.checked_sub(1)?;
+            // These kinds name a top edge, in PDF points from the bottom.
+            let has_top = matches!((*dest).type_, ffi::POPPLER_DEST_XYZ | ffi::POPPLER_DEST_FITH | ffi::POPPLER_DEST_FITBH | ffi::POPPLER_DEST_FITR);
+            let height = doc.page(page as i32).map(|p| p.size().1);
+            let top = height.filter(|_| has_top).map(|h| (h - (*dest).top).clamp(0.0, h));
+            Some((page, top))
+        }
+    }
+
+    unsafe fn walk(doc: &poppler::Document, iter: *mut ffi::PopplerIndexIter, depth: usize, out: &mut Vec<OutlineEntry>) {
+        // SAFETY (caller): `doc` and `iter` are live; every action and
+        // child iterator poppler hands out here is freed here.
+        unsafe {
+            loop {
+                if out.len() >= OUTLINE_MAX_ENTRIES {
+                    return;
+                }
+                let action = ffi::poppler_index_iter_get_action(iter);
+                if !action.is_null() {
+                    let title = (*action).any.title;
+                    let title = if title.is_null() {
+                        String::new()
+                    } else {
+                        std::ffi::CStr::from_ptr(title).to_string_lossy().trim().to_string()
+                    };
+                    let target = if (*action).type_ == ffi::POPPLER_ACTION_GOTO_DEST {
+                        dest_target(doc, (*action).goto_dest.dest)
+                    } else {
+                        None
+                    };
+                    let (page, top) = target.map_or((None, None), |(page, top)| (Some(page), top));
+                    out.push(OutlineEntry { depth, title, page, top });
+                    ffi::poppler_action_free(action);
+                }
+                if depth + 1 < OUTLINE_MAX_DEPTH {
+                    let child = ffi::poppler_index_iter_get_child(iter);
+                    if !child.is_null() {
+                        walk(doc, child, depth + 1, out);
+                        ffi::poppler_index_iter_free(child);
+                    }
+                }
+                if ffi::poppler_index_iter_next(iter) == 0 {
+                    return;
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    // SAFETY: `doc` outlives the walk; the root iterator (null when the PDF
+    // has no outline) is freed after it.
+    unsafe {
+        let iter = ffi::poppler_index_iter_new(doc.to_glib_none().0);
+        if !iter.is_null() {
+            walk(doc, iter, 0, &mut out);
+            ffi::poppler_index_iter_free(iter);
+        }
+    }
+    out
 }
 
 /// A character's box: (x1, y1, x2, y2).

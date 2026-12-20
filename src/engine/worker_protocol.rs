@@ -22,6 +22,20 @@ pub enum RenderRequest {
     RenderPage { page_index: usize, width: i32, height: i32, zoom: f64 },
     /// The text on one page, with where each character sits.
     PageText { page_index: usize },
+    /// The PDF's table of contents (its outline).
+    Outline,
+}
+
+/// One entry of a PDF's table of contents: how deep it is nested (0 at the
+/// top), its title, the page it leads to (from 0) if it leads to one, and
+/// where on that page (points from its top) if it says.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct OutlineEntry {
+    pub depth: usize,
+    pub title: String,
+    pub page: Option<usize>,
+    #[serde(default)]
+    pub top: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -33,6 +47,7 @@ pub enum RenderResponse {
     /// A page's text and, for each of its characters in order, its box
     /// `(x1, y1, x2, y2)` in page points from the top-left corner.
     Text { text: String, boxes: Vec<(f32, f32, f32, f32)> },
+    Outline { entries: Vec<OutlineEntry> },
     Error(String),
 }
 

@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use gtk::cairo;
 
 use crate::engine::pdf_worker::{RENDER_WORKER_ARG, worker_exe_path};
+pub use crate::engine::worker_protocol::OutlineEntry;
 use crate::engine::worker_protocol::{RenderRequest, RenderResponse, read_message, write_message};
 
 /// The text of one PDF page: each character with its box `(x1, y1, x2,
@@ -96,6 +97,12 @@ impl PdfDocument {
         worker.page_text(index)
     }
 
+    /// The table of contents of PDF `source` (empty if it has none).
+    pub fn outline(&self, source: usize) -> Result<Vec<OutlineEntry>> {
+        let worker = self.sources.get(source).ok_or_else(|| anyhow::anyhow!("no embedded PDF #{source}"))?;
+        worker.outline()
+    }
+
     /// Renders page `index` of PDF `source` at `width x height` device
     /// pixels (the caller controls resolution via `zoom`) and returns it
     /// ready to blit via `Context::set_source_surface`.
@@ -144,6 +151,18 @@ impl Worker {
             RenderResponse::Text { text, boxes } => Ok(PageText::from_layout(&text, &boxes)),
             RenderResponse::Error(msg) => bail!("reading page text failed: {msg}"),
             _ => bail!("unexpected worker response to PageText"),
+        }
+    }
+
+    fn outline(&self) -> Result<Vec<OutlineEntry>> {
+        let mut io = self.io.borrow_mut();
+        let (stdin, stdout) = &mut *io;
+        write_message(stdin, &RenderRequest::Outline, &[])?;
+        let (resp, _): (RenderResponse, Vec<u8>) = read_message(stdout)?;
+        match resp {
+            RenderResponse::Outline { entries } => Ok(entries),
+            RenderResponse::Error(msg) => bail!("reading the table of contents failed: {msg}"),
+            _ => bail!("unexpected worker response to Outline"),
         }
     }
 
@@ -225,6 +244,52 @@ mod tests {
         // Written at x 72 on a baseline at y 100, measured from the top.
         assert!((70.0..80.0).contains(&x1), "x1 {x1}");
         assert!(y1 < 100.0 && y2 > 90.0, "y counts from the top: {y1}..{y2}");
+    }
+
+    /// A three-page PDF (200 pt tall pages) whose outline is "Intro" ->
+    /// page 1, "Part" -> page 2, 50 pt from its top, and, under it, "Detail" -> page 3 through the named
+    /// destination "detail".
+    fn pdf_with_outline() -> Vec<u8> {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R /Dests << /detail [5 0 R /Fit] >> >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            "<< /Type /Outlines /First 7 0 R /Last 8 0 R /Count 3 >>",
+            "<< /Title (Intro) /Parent 6 0 R /Next 8 0 R /Dest [3 0 R /Fit] >>",
+            "<< /Title (Part) /Parent 6 0 R /Prev 7 0 R /First 9 0 R /Last 9 0 R /Count 1 /Dest [4 0 R /XYZ 0 150 0] >>",
+            "<< /Title (Detail) /Parent 8 0 R /Dest /detail >>",
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, object) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend(format!("{} 0 obj\n{object}\nendobj\n", i + 1).bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+        for offset in offsets {
+            pdf.extend(format!("{offset:010} 00000 n \n").bytes());
+        }
+        pdf.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).bytes());
+        pdf
+    }
+
+    #[test]
+    fn the_outline_comes_with_depths_and_pages() {
+        let pdf = PdfDocument::from_bytes(pdf_with_outline().into()).expect("PDF should load");
+        let entry = |depth, title: &str, page, top| OutlineEntry { depth, title: title.into(), page: Some(page), top };
+        assert_eq!(
+            pdf.outline(0).unwrap(),
+            vec![entry(0, "Intro", 0, None), entry(0, "Part", 1, Some(50.0)), entry(1, "Detail", 2, None)]
+        );
+    }
+
+    #[test]
+    fn a_pdf_without_an_outline_has_an_empty_one() {
+        let pdf = PdfDocument::from_bytes(pdf_with_text("No outline").into()).expect("PDF should load");
+        assert!(pdf.outline(0).unwrap().is_empty());
     }
 
     #[test]

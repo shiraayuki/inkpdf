@@ -18,7 +18,7 @@ use crate::engine::document::{
     LatexAnnotation, MarkdownAnnotation, Page, PageKind, PagePattern, PdfSource, ShapeAnnotation,
     ShapeKind, StrokeAnnotation, TextAnnotation, TextRun, TextStyle,
 };
-use crate::engine::pdf::{PageText, PdfDocument};
+use crate::engine::pdf::{OutlineEntry, PageText, PdfDocument};
 
 const PAGE_GAP: f64 = 16.0;
 const MIN_ZOOM: f64 = 0.1;
@@ -505,6 +505,17 @@ struct Search {
 /// An (x, y, width, height) box in page points.
 type Rect = (f64, f64, f64, f64);
 
+/// An entry of the document's table of contents: how deep it is nested,
+/// its title, the page of the document it leads to if any, and where on
+/// that page (points from its top) if known.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContentsEntry {
+    pub depth: usize,
+    pub title: String,
+    pub page: Option<usize>,
+    pub top: Option<f64>,
+}
+
 /// Told (current hit, number of hits) when a search changes.
 type SearchListener = Rc<dyn Fn(Option<(usize, usize)>)>;
 
@@ -533,6 +544,8 @@ struct State {
     /// turns), the boxes turned with the page; cleared with the document.
     page_texts: HashMap<(usize, usize, usize), Rc<PageText>>,
     search: Option<Search>,
+    /// The tables of contents of the embedded PDFs read so far, by source.
+    outlines: HashMap<usize, Rc<Vec<OutlineEntry>>>,
     /// PDF text picked out with the Select tool (or being highlighted), and
     /// whether a drag is extending it right now.
     pdf_selection: Option<PdfSelection>,
@@ -755,6 +768,7 @@ impl Canvas {
             cache: HashMap::new(),
             page_texts: HashMap::new(),
             search: None,
+            outlines: HashMap::new(),
             pdf_selection: None,
             pdf_selecting: false,
             search_listener: None,
@@ -978,6 +992,7 @@ impl Canvas {
             st.doc = Some(open.model);
             st.pdf = open.pdf;
             st.page_texts.clear();
+            st.outlines.clear();
             st.pdf_selection = None;
             st.pdf_selecting = false;
             st.zoom = zoom;
@@ -3079,6 +3094,62 @@ impl Canvas {
         found
     }
 
+    /// The table of contents: the outlines of the document's PDFs, each
+    /// entry leading to the document page that shows its PDF page (wherever
+    /// pages were moved to). With several PDFs that have one, each comes
+    /// under its PDF's name.
+    pub fn contents(&self) -> Vec<ContentsEntry> {
+        let (sources, names, where_shown) = {
+            let st = self.state.borrow();
+            let Some(doc) = st.doc.as_ref() else {
+                return Vec::new();
+            };
+            // Where each PDF page is shown first, and whether turned.
+            let mut where_shown: HashMap<(usize, usize), (usize, bool)> = HashMap::new();
+            for (i, page) in doc.pages.iter().enumerate() {
+                if let PageKind::Pdf { page_index, source, turns } = page.kind {
+                    where_shown.entry((source, page_index)).or_insert((i, turns != 0));
+                }
+            }
+            let names: Vec<String> = doc.sources().map(|s| s.name.clone()).collect();
+            (st.pdf.as_ref().map_or(0, |p| p.n_sources()), names, where_shown)
+        };
+        let outlines: Vec<(usize, Rc<Vec<OutlineEntry>>)> = (0..sources)
+            .filter_map(|source| Some((source, self.outline(source)?)))
+            .filter(|(_, outline)| !outline.is_empty())
+            .collect();
+        let nest = outlines.len() > 1;
+        let mut entries = Vec::new();
+        for (source, outline) in outlines {
+            if nest {
+                let first = where_shown.iter().filter(|((s, _), _)| *s == source).map(|(_, &(i, _))| i).min();
+                let title = names.get(source).cloned().unwrap_or_default();
+                entries.push(ContentsEntry { depth: 0, title, page: first, top: None });
+            }
+            entries.extend(outline.iter().map(|entry| {
+                let shown = entry.page.and_then(|page| where_shown.get(&(source, page)).copied());
+                ContentsEntry {
+                    depth: entry.depth + usize::from(nest),
+                    title: entry.title.clone(),
+                    page: shown.map(|(i, _)| i),
+                    // On a turned page the PDF's top edge is somewhere else.
+                    top: entry.top.filter(|_| shown.is_some_and(|(_, turned)| !turned)),
+                }
+            }));
+        }
+        entries
+    }
+
+    /// The outline of PDF `source` (read once, then kept).
+    fn outline(&self, source: usize) -> Option<Rc<Vec<OutlineEntry>>> {
+        if let Some(outline) = self.state.borrow().outlines.get(&source) {
+            return Some(outline.clone());
+        }
+        let outline = Rc::new(self.state.borrow().pdf.as_ref()?.outline(source).ok()?);
+        self.state.borrow_mut().outlines.insert(source, outline.clone());
+        Some(outline)
+    }
+
     /// Every hit of `query` in the document: its page and boxes.
     fn search_hits(&self, query: &str) -> Vec<(usize, Vec<Rect>)> {
         let pages = self.state.borrow().doc.as_ref().map_or(0, |d| d.pages.len());
@@ -3285,6 +3356,20 @@ impl Canvas {
         };
         // Half a gap of backdrop stays visible above the page.
         self.root.vadjustment().set_value(top + PAGE_GAP / 2.0);
+    }
+
+    /// Scrolls so that the point `y` points down page `index` sits near the
+    /// top of the viewport.
+    pub fn scroll_to_page_point(&self, index: usize, y: f64) {
+        let top = {
+            let st = self.state.borrow();
+            let Some(doc) = st.doc.as_ref() else {
+                return;
+            };
+            let z = st.zoom;
+            PAGE_GAP + doc.pages.iter().take(index).map(|p| p.height * z + PAGE_GAP).sum::<f64>() + y * z
+        };
+        self.root.vadjustment().set_value(top - PAGE_GAP);
     }
 
     /// Copy of page `index` as it is right now (for change detection).
