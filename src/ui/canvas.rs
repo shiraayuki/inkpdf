@@ -4508,8 +4508,8 @@ impl Canvas {
     /// moving/resizing.
     pub fn insert_image_bytes(&self, bytes: Vec<u8>) -> anyhow::Result<()> {
         let bytes: std::sync::Arc<[u8]> = bytes.into();
-        let pixbuf = cached_pixbuf(&bytes)
-            .ok_or_else(|| anyhow::anyhow!("The image could not be decoded."))?;
+        let (natural_w, natural_h) =
+            picture_size(&bytes).ok_or_else(|| anyhow::anyhow!("The image could not be decoded."))?;
 
         let (page, pw, ph) = {
             let st = self.state.borrow();
@@ -4524,7 +4524,7 @@ impl Canvas {
         };
 
         // CSS pixel -> PDF point (96 dpi -> 72 pt/inch).
-        let (mut w, mut h) = (pixbuf.width() as f64 * 0.75, pixbuf.height() as f64 * 0.75);
+        let (mut w, mut h) = (natural_w as f64 * 0.75, natural_h as f64 * 0.75);
         if w <= 0.0 || h <= 0.0 {
             anyhow::bail!("The image is empty.");
         }
@@ -6375,42 +6375,154 @@ fn draw_annotation(c: &cairo::Context, kind: &AnnotationKind) {
     }
 }
 
-/// Decodes an image annotation's bytes, memoized per `Arc` allocation - the
-/// bytes are immutable and shared across document clones (tabs, undo
-/// snapshots), so the pointer identifies the content for the Arc's lifetime.
-fn cached_pixbuf(bytes: &std::sync::Arc<[u8]>) -> Option<gtk::gdk_pixbuf::Pixbuf> {
-    use gtk::gdk_pixbuf::{Pixbuf, PixbufLoader};
-    thread_local! {
-        static CACHE: RefCell<HashMap<usize, Option<Pixbuf>>> = RefCell::new(HashMap::new());
+/// How much memory decoded pictures may take before the least recently
+/// drawn are let go.
+const PICTURE_CACHE_BYTES: usize = 128 << 20;
+
+/// A picture decoded for drawing, at its full size divided by `shrink`
+/// (a power of two).
+struct DecodedPicture {
+    /// The picture's bytes, held weakly: while held, their address can't
+    /// be reused by another picture, so it is a safe key.
+    source: std::sync::Weak<[u8]>,
+    shrink: u32,
+    /// `None` if the bytes don't decode.
+    surface: Option<cairo::ImageSurface>,
+    last_used: u64,
+}
+
+impl DecodedPicture {
+    fn bytes(&self) -> usize {
+        self.surface.as_ref().map_or(0, |s| s.stride() as usize * s.height() as usize)
     }
-    let key = bytes.as_ptr() as usize;
-    CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        // Unbounded growth would pin every pasted image's decode forever;
-        // dropping the whole map just costs a re-decode on the next draw.
-        if cache.len() > 32 {
-            cache.clear();
+}
+
+/// Decoded pictures, by the address of their bytes. A picture is decoded
+/// straight to about the size it is drawn at (halving its full size as
+/// often as that allows), so a big photo shown small costs little memory
+/// and draws fast; drawn bigger later, it is decoded again larger.
+#[derive(Default)]
+struct PictureCache {
+    pictures: HashMap<usize, DecodedPicture>,
+    clock: u64,
+}
+
+impl PictureCache {
+    /// The picture in `bytes` decoded at least `need` times its full size
+    /// (1 or more: full size), and how many times it is shrunk.
+    fn get(&mut self, bytes: &std::sync::Arc<[u8]>, need: f64) -> Option<(cairo::ImageSurface, u32)> {
+        // The most a picture may be shrunk and still be sharp at `need`.
+        let mut shrink = 1u32;
+        while shrink < 64 && need * (shrink * 2) as f64 <= 1.0 {
+            shrink *= 2;
         }
-        cache
-            .entry(key)
-            .or_insert_with(|| {
-                let loader = PixbufLoader::new();
-                let pixbuf = loader
-                    .write(bytes)
-                    .and_then(|()| loader.close())
-                    .ok()
-                    .and_then(|()| loader.pixbuf());
-                if pixbuf.is_none() {
-                    eprintln!("failed to decode embedded image ({} bytes)", bytes.len());
-                }
-                pixbuf
-            })
-            .clone()
-    })
+        self.clock += 1;
+        let key = bytes.as_ptr() as *const u8 as usize;
+        let alive = |entry: &DecodedPicture| entry.source.upgrade().is_some_and(|b| std::sync::Arc::ptr_eq(&b, bytes));
+        if let Some(entry) = self.pictures.get_mut(&key).filter(|entry| alive(entry))
+            && (entry.shrink <= shrink || entry.surface.is_none())
+        {
+            entry.last_used = self.clock;
+            return entry.surface.clone().map(|surface| (surface, entry.shrink));
+        }
+        let surface = decode_picture(bytes, shrink);
+        if surface.is_none() {
+            eprintln!("failed to decode embedded image ({} bytes)", bytes.len());
+        }
+        let entry = DecodedPicture { source: std::sync::Arc::downgrade(bytes), shrink, surface, last_used: self.clock };
+        let found = entry.surface.clone().map(|surface| (surface, shrink));
+        self.pictures.insert(key, entry);
+        self.trim();
+        found
+    }
+
+    /// Lets go of pictures that are gone, then of the least recently drawn
+    /// until the rest fit in `PICTURE_CACHE_BYTES`.
+    fn trim(&mut self) {
+        self.pictures.retain(|_, entry| entry.source.strong_count() > 0);
+        let mut total: usize = self.pictures.values().map(DecodedPicture::bytes).sum();
+        while total > PICTURE_CACHE_BYTES && self.pictures.len() > 1 {
+            let Some((&oldest, _)) = self.pictures.iter().min_by_key(|(_, entry)| entry.last_used) else {
+                break;
+            };
+            if let Some(entry) = self.pictures.remove(&oldest) {
+                total -= entry.bytes();
+            }
+        }
+    }
+}
+
+thread_local! {
+    static PICTURES: RefCell<PictureCache> = RefCell::new(PictureCache::default());
+}
+
+/// Decodes `bytes` at its full size divided by `shrink`, into a surface
+/// cairo can draw directly.
+fn decode_picture(bytes: &[u8], shrink: u32) -> Option<cairo::ImageSurface> {
+    use gtk::gdk::prelude::GdkCairoContextExt;
+    use gtk::gdk_pixbuf::PixbufLoader;
+    let loader = PixbufLoader::new();
+    loader.connect_size_prepared(move |loader, w, h| {
+        if shrink > 1 {
+            let s = shrink as i32;
+            loader.set_size((w / s).max(1), (h / s).max(1));
+        }
+    });
+    loader.write(bytes).ok()?;
+    loader.close().ok()?;
+    let pixbuf = loader.pixbuf()?;
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, pixbuf.width(), pixbuf.height()).ok()?;
+    {
+        let c = cairo::Context::new(&surface).ok()?;
+        c.set_source_pixbuf(&pixbuf, 0.0, 0.0);
+        c.paint().ok()?;
+    }
+    surface.flush();
+    Some(surface)
+}
+
+/// The full size (pixels) of the picture in `bytes`, if it decodes.
+fn picture_size(bytes: &[u8]) -> Option<(i32, i32)> {
+    use gtk::gdk_pixbuf::PixbufLoader;
+    let size = Rc::new(Cell::new(None));
+    let loader = PixbufLoader::new();
+    {
+        let size = size.clone();
+        // Only the size is wanted: decode as small as the loader allows.
+        loader.connect_size_prepared(move |loader, w, h| {
+            size.set(Some((w, h)));
+            loader.set_size((w / 64).max(1), (h / 64).max(1));
+        });
+    }
+    loader.write(bytes).ok()?;
+    loader.close().ok()?;
+    loader.pixbuf()?;
+    size.get()
 }
 
 fn draw_image(c: &cairo::Context, img: &ImageAnnotation) {
-    let Some(pixbuf) = cached_pixbuf(&img.bytes) else {
+    // The part shown, as fractions of the whole picture.
+    let (cx, cy, cw, ch) = img.crop.unwrap_or((0.0, 0.0, 1.0, 1.0));
+    if cw <= 0.0 || ch <= 0.0 || img.width <= 0.0 || img.height <= 0.0 {
+        return;
+    }
+    // How big the whole picture comes out on the target, in its pixels...
+    let (dw, dh) = c.user_to_device_distance(img.width / cw, img.height / ch).unwrap_or((img.width, img.height));
+    let (dw, dh) = (dw.abs(), dh.abs());
+    // ...except in an exported PDF, which keeps pictures at full size.
+    let vector = matches!(c.target().type_(), cairo::SurfaceType::Pdf | cairo::SurfaceType::Svg | cairo::SurfaceType::Ps);
+    let decoded = PICTURES.with(|pictures| {
+        let mut pictures = pictures.borrow_mut();
+        let size = picture_size_hint(&img.bytes);
+        // The share of its full size the picture is drawn at.
+        let need = if vector {
+            1.0
+        } else {
+            size.map_or(1.0, |(w, h)| (dw / w as f64).max(dh / h as f64))
+        };
+        pictures.get(&img.bytes, need)
+    });
+    let Some((surface, _)) = decoded else {
         // Undecodable bytes: draw a crossed placeholder box instead of nothing,
         // so the annotation stays visible/selectable.
         c.set_source_rgba(0.5, 0.5, 0.5, 0.6);
@@ -6421,13 +6533,8 @@ fn draw_image(c: &cairo::Context, img: &ImageAnnotation) {
         let _ = c.stroke();
         return;
     };
-    let (nw, nh) = (pixbuf.width() as f64, pixbuf.height() as f64);
-    // The part shown, in the picture's pixels.
-    let (cx, cy, cw, ch) = img.crop.unwrap_or((0.0, 0.0, 1.0, 1.0));
+    let (nw, nh) = (surface.width() as f64, surface.height() as f64);
     let (sx, sy, sw, sh) = (cx * nw, cy * nh, cw * nw, ch * nh);
-    if sw <= 0.0 || sh <= 0.0 || img.width <= 0.0 || img.height <= 0.0 {
-        return;
-    }
     let _ = c.save();
     if img.crop.is_some() {
         c.rectangle(img.x, img.y, img.width, img.height);
@@ -6436,10 +6543,30 @@ fn draw_image(c: &cairo::Context, img: &ImageAnnotation) {
     c.translate(img.x, img.y);
     c.scale(img.width / sw, img.height / sh);
     c.translate(-sx, -sy);
-    use gtk::gdk::prelude::GdkCairoContextExt;
-    c.set_source_pixbuf(&pixbuf, 0.0, 0.0);
+    let _ = c.set_source_surface(&surface, 0.0, 0.0);
     let _ = c.paint();
     let _ = c.restore();
+}
+
+/// The full size of the picture in `bytes`, remembered per picture.
+fn picture_size_hint(bytes: &std::sync::Arc<[u8]>) -> Option<(i32, i32)> {
+    thread_local! {
+        static SIZES: RefCell<HashMap<usize, (std::sync::Weak<[u8]>, Option<(i32, i32)>)>> =
+            RefCell::new(HashMap::new());
+    }
+    SIZES.with(|sizes| {
+        let mut sizes = sizes.borrow_mut();
+        let key = bytes.as_ptr() as *const u8 as usize;
+        if let Some((source, size)) = sizes.get(&key)
+            && source.upgrade().is_some_and(|b| std::sync::Arc::ptr_eq(&b, bytes))
+        {
+            return *size;
+        }
+        sizes.retain(|_, (source, _)| source.strong_count() > 0);
+        let size = picture_size(bytes);
+        sizes.insert(key, (std::sync::Arc::downgrade(bytes), size));
+        size
+    })
 }
 
 /// Removes and returns the annotation at `(page, index)`, or `None` if either
@@ -7586,6 +7713,62 @@ mod tests {
         assert_eq!(back.len(), 1);
         assert_eq!(history.peek_opposite(false).map(Vec::len), Some(0));
         assert!(history.can_step(true));
+    }
+
+    /// A PNG `w` x `h` pixels, all one color.
+    fn png(w: i32, h: i32, (r, g, b): (f64, f64, f64)) -> std::sync::Arc<[u8]> {
+        let surface = cairo::ImageSurface::create(cairo::Format::Rgb24, w, h).unwrap();
+        {
+            let c = cairo::Context::new(&surface).unwrap();
+            c.set_source_rgb(r, g, b);
+            c.paint().unwrap();
+        }
+        let mut bytes = Vec::new();
+        surface.write_to_png(&mut bytes).unwrap();
+        bytes.into()
+    }
+
+    #[test]
+    fn pictures_decode_about_as_big_as_they_are_drawn() {
+        let photo = png(1600, 1200, (1.0, 0.0, 0.0));
+        assert_eq!(picture_size(&photo), Some((1600, 1200)));
+        let mut cache = PictureCache::default();
+        // Drawn at a fifth of its size: decoded at a quarter.
+        let (small, shrink) = cache.get(&photo, 0.2).unwrap();
+        assert_eq!((shrink, small.width(), small.height()), (4, 400, 300));
+        // Smaller still: the quarter-size decode serves.
+        assert_eq!(cache.get(&photo, 0.1).unwrap().1, 4);
+        // Bigger: decoded again, at full size.
+        let (full, shrink) = cache.get(&photo, 0.9).unwrap();
+        assert_eq!((shrink, full.width()), (1, 1600));
+        assert_eq!(cache.get(&photo, 0.2).unwrap().1, 1);
+        // Garbage is remembered as undecodable.
+        let junk: std::sync::Arc<[u8]> = std::sync::Arc::from(&b"not a picture"[..]);
+        assert!(cache.get(&junk, 1.0).is_none());
+        assert_eq!(picture_size(&junk), None);
+    }
+
+    #[test]
+    fn a_gone_picture_never_shows_for_another() {
+        let mut cache = PictureCache::default();
+        let red = png(8, 8, (1.0, 0.0, 0.0));
+        cache.get(&red, 1.0).unwrap();
+        let red_key = red.as_ptr() as *const u8 as usize;
+        drop(red);
+        // Held weakly, the gone picture's memory isn't reused meanwhile...
+        let blue = png(8, 8, (0.0, 0.0, 1.0));
+        assert_ne!(blue.as_ptr() as *const u8 as usize, red_key);
+        let (surface, _) = cache.get(&blue, 1.0).unwrap();
+        let mut copy = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).unwrap();
+        {
+            let c = cairo::Context::new(&copy).unwrap();
+            c.set_source_surface(&surface, 0.0, 0.0).unwrap();
+            c.paint().unwrap();
+        }
+        let data = copy.data().unwrap();
+        assert_eq!((data[0], data[2]), (255, 0), "blue (BGRA)");
+        // ...and once trimmed, it is let go.
+        assert!(!cache.pictures.contains_key(&red_key));
     }
 
     #[test]
