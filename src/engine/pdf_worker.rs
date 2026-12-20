@@ -115,6 +115,13 @@ pub fn run_render_worker() -> ! {
                 };
                 let _ = write_message(&mut stdout, &resp, &[]);
             }
+            RenderRequest::PageText { page_index } => {
+                let resp = match page_text(doc.as_ref(), page_index) {
+                    Ok((text, boxes)) => RenderResponse::Text { text, boxes },
+                    Err(e) => RenderResponse::Error(format!("{e:#}")),
+                };
+                let _ = write_message(&mut stdout, &resp, &[]);
+            }
             RenderRequest::RenderPage { page_index, width, height, zoom } => {
                 let resp = render_one_page(doc.as_ref(), page_index, width, height, zoom);
                 let (header, blob) = match resp {
@@ -125,6 +132,37 @@ pub fn run_render_worker() -> ! {
             }
         }
     }
+}
+
+/// The text of page `page_index` and one box per character of it, as
+/// poppler lays them out (top-left origin, page points). The text layout
+/// call isn't wrapped by poppler-rs, so it goes through the C API.
+fn page_text(doc: Option<&poppler::Document>, page_index: usize) -> Result<(String, Vec<(f32, f32, f32, f32)>)> {
+    use gtk::glib::translate::ToGlibPtr;
+    let doc = doc.ok_or_else(|| anyhow::anyhow!("no PDF loaded"))?;
+    let page = doc.page(page_index as i32).ok_or_else(|| anyhow::anyhow!("page index out of range"))?;
+    let text = page.text().map(|t| t.to_string()).unwrap_or_default();
+    let mut rects: *mut poppler::ffi::PopplerRectangle = std::ptr::null_mut();
+    let mut count: std::ffi::c_uint = 0;
+    // SAFETY: `page` is a live PopplerPage; poppler allocates `count`
+    // rectangles into `rects` (or leaves it null), which we copy out and
+    // free with g_free as the API requires.
+    let boxes = unsafe {
+        let ok = poppler::ffi::poppler_page_get_text_layout(page.to_glib_none().0, &mut rects, &mut count);
+        let boxes = if ok != 0 && !rects.is_null() {
+            std::slice::from_raw_parts(rects, count as usize)
+                .iter()
+                .map(|r| (r.x1 as f32, r.y1 as f32, r.x2 as f32, r.y2 as f32))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !rects.is_null() {
+            gtk::glib::ffi::g_free(rects.cast());
+        }
+        boxes
+    };
+    Ok((text, boxes))
 }
 
 fn render_one_page(

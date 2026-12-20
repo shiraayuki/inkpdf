@@ -20,6 +20,8 @@ pub enum RenderRequest {
     /// resolution via `width`/`height`/`zoom`, matching what the on-screen
     /// cache needs).
     RenderPage { page_index: usize, width: i32, height: i32, zoom: f64 },
+    /// The text on one page, with where each character sits.
+    PageText { page_index: usize },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -28,6 +30,9 @@ pub enum RenderResponse {
     /// Premultiplied ARGB32 pixels follow as the raw blob, `stride` bytes
     /// per row (matches `cairo::Format::ARgb32`/`ImageSurface::stride`).
     Rendered { width: i32, height: i32, stride: i32 },
+    /// A page's text and, for each of its characters in order, its box
+    /// `(x1, y1, x2, y2)` in page points from the top-left corner.
+    Text { text: String, boxes: Vec<(f32, f32, f32, f32)> },
     Error(String),
 }
 

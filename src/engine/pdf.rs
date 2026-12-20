@@ -9,6 +9,30 @@ use gtk::cairo;
 use crate::engine::pdf_worker::{RENDER_WORKER_ARG, worker_exe_path};
 use crate::engine::worker_protocol::{RenderRequest, RenderResponse, read_message, write_message};
 
+/// The text of one PDF page: each character with its box `(x1, y1, x2,
+/// y2)` in page points from the top-left corner, in reading order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PageText {
+    pub chars: Vec<(char, (f64, f64, f64, f64))>,
+}
+
+impl PageText {
+    /// Pairs poppler's text with its per-character boxes; characters past
+    /// the end of the boxes (there shouldn't be any) are dropped.
+    pub fn from_layout(text: &str, boxes: &[(f32, f32, f32, f32)]) -> Self {
+        let chars = text
+            .chars()
+            .zip(boxes.iter())
+            .map(|(ch, &(x1, y1, x2, y2))| (ch, (x1 as f64, y1 as f64, x2 as f64, y2 as f64)))
+            .collect();
+        Self { chars }
+    }
+
+    pub fn text(&self) -> String {
+        self.chars.iter().map(|(ch, _)| *ch).collect()
+    }
+}
+
 /// One sandboxed render worker with one PDF loaded (see
 /// `engine::pdf_worker::run_render_worker`): a malicious/malformed PDF
 /// exploiting a bug in poppler's C++ parser can't do anything with the
@@ -66,6 +90,12 @@ impl PdfDocument {
         self.sources.get(source).map(|w| w.page_sizes.as_slice()).unwrap_or(&[])
     }
 
+    /// The text of page `index` of PDF `source`.
+    pub fn page_text(&self, source: usize, index: usize) -> Result<PageText> {
+        let worker = self.sources.get(source).ok_or_else(|| anyhow::anyhow!("no embedded PDF #{source}"))?;
+        worker.page_text(index)
+    }
+
     /// Renders page `index` of PDF `source` at `width x height` device
     /// pixels (the caller controls resolution via `zoom`) and returns it
     /// ready to blit via `Context::set_source_surface`.
@@ -99,10 +129,22 @@ impl Worker {
         let page_sizes = match resp {
             RenderResponse::Loaded { page_sizes } => page_sizes,
             RenderResponse::Error(msg) => bail!("could not open PDF: {msg}"),
-            RenderResponse::Rendered { .. } => bail!("unexpected worker response to Load"),
+            _ => bail!("unexpected worker response to Load"),
         };
 
         Ok(Self { child, io: RefCell::new((stdin, stdout)), page_sizes })
+    }
+
+    fn page_text(&self, index: usize) -> Result<PageText> {
+        let mut io = self.io.borrow_mut();
+        let (stdin, stdout) = &mut *io;
+        write_message(stdin, &RenderRequest::PageText { page_index: index }, &[])?;
+        let (resp, _): (RenderResponse, Vec<u8>) = read_message(stdout)?;
+        match resp {
+            RenderResponse::Text { text, boxes } => Ok(PageText::from_layout(&text, &boxes)),
+            RenderResponse::Error(msg) => bail!("reading page text failed: {msg}"),
+            _ => bail!("unexpected worker response to PageText"),
+        }
     }
 
     fn render_page_argb(&self, index: usize, width: i32, height: i32, zoom: f64) -> Result<cairo::ImageSurface> {
@@ -116,7 +158,7 @@ impl Worker {
                     .map_err(|e| anyhow::anyhow!("building surface from worker output: {e}"))
             }
             RenderResponse::Error(msg) => bail!("render failed: {msg}"),
-            RenderResponse::Loaded { .. } => bail!("unexpected worker response to RenderPage"),
+            _ => bail!("unexpected worker response to RenderPage"),
         }
     }
 }
@@ -154,6 +196,35 @@ mod tests {
         let data = surface.data().expect("surface data readable");
         let non_white = data.iter().filter(|&&b| b != 0xFF).count();
         assert!(non_white > 0, "rendered page is blank");
+    }
+
+    /// A one-page PDF with `text` written at (72, 100), made with cairo.
+    fn pdf_with_text(text: &str) -> Vec<u8> {
+        let path = std::env::temp_dir().join(format!("inkpdf-text-test-{}.pdf", uuid::Uuid::new_v4()));
+        {
+            let surface = cairo::PdfSurface::new(595.0, 842.0, &path).unwrap();
+            let c = cairo::Context::new(&surface).unwrap();
+            c.set_font_size(24.0);
+            c.move_to(72.0, 100.0);
+            c.show_text(text).unwrap();
+            surface.finish();
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        bytes
+    }
+
+    #[test]
+    fn page_text_comes_with_a_box_per_character() {
+        let pdf = PdfDocument::from_bytes(pdf_with_text("Hello PDF").into()).expect("PDF should load");
+        let text = pdf.page_text(0, 0).expect("page text");
+        assert!(text.text().contains("Hello PDF"), "got {:?}", text.text());
+        let (ch, (x1, y1, x2, y2)) = text.chars[0];
+        assert_eq!(ch, 'H');
+        assert!(x2 > x1 && y2 > y1, "boxes have a size");
+        // Written at x 72 on a baseline at y 100, measured from the top.
+        assert!((70.0..80.0).contains(&x1), "x1 {x1}");
+        assert!(y1 < 100.0 && y2 > 90.0, "y counts from the top: {y1}..{y2}");
     }
 
     #[test]
