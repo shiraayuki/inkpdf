@@ -27,6 +27,10 @@ pub struct AppSettings {
     pub text_size: f64,
     pub text_color: Color,
     pub text_font: String,
+    /// The five ink and highlighter swatches, where the user changed them
+    /// (`None`: the presets).
+    pub ink_palette: Option<[Color; 5]>,
+    pub marker_palette: Option<[Color; 5]>,
     pub blank_pattern: PagePattern,
     pub blank_pattern_spacing: f64,
     /// Minutes between crash-recovery autosaves; 0 disables them.
@@ -76,6 +80,8 @@ impl Default for AppSettings {
             text_size: 16.0,
             text_color: text_style.color,
             text_font: text_style.font,
+            ink_palette: None,
+            marker_palette: None,
             blank_pattern: PagePattern::Plain,
             blank_pattern_spacing: DEFAULT_PATTERN_SPACING,
             autosave_minutes: 2,

@@ -18,7 +18,7 @@ use crate::ui::style;
 use crate::ui::widgets::{
     caption, check, color_of, hint, icon_button, mono, outline_button, rgba_of, same_rgb, segmented, separator,
 };
-use crate::ui::window::insert_image_dialog;
+use crate::ui::window::{MenuItem, add_secondary_click, insert_image_dialog, show_menu};
 
 pub const RAIL_LEFT: i32 = 12;
 const RAIL_TOP: i32 = 16;
@@ -59,6 +59,109 @@ const MARKER_COLORS: [(&str, Color); 5] = [
     ("Sky", rgb(0x7CC4FF, MARKER_ALPHA)),
     ("Orange", rgb(0xFFAE57, MARKER_ALPHA)),
 ];
+
+/// Which of the two palettes a color row offers: the ink colors (pen,
+/// shapes, text and restyling a selection share them) or the highlighter's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Swatches {
+    Ink,
+    Marker,
+}
+
+impl Swatches {
+    fn presets(self) -> &'static [(&'static str, Color); 5] {
+        match self {
+            Swatches::Ink => &INK_COLORS,
+            Swatches::Marker => &MARKER_COLORS,
+        }
+    }
+
+    fn defaults(self) -> [Color; 5] {
+        self.presets().map(|(_, color)| color)
+    }
+}
+
+/// The five colors of each palette, as the user set them (each swatch can
+/// be given another color; the presets are where they start), and the color
+/// rows to tell when one changes.
+pub struct Palettes {
+    ink: [Color; 5],
+    marker: [Color; 5],
+    listeners: Vec<Rc<dyn Fn()>>,
+}
+
+/// The palettes, shared by every color row and kept by the window (they
+/// are saved with the settings).
+pub type SharedPalettes = Rc<RefCell<Palettes>>;
+
+impl Palettes {
+    /// The palettes as saved: `None` for one left at its presets.
+    pub fn new(ink: Option<[Color; 5]>, marker: Option<[Color; 5]>) -> SharedPalettes {
+        Rc::new(RefCell::new(Palettes {
+            ink: ink.unwrap_or(Swatches::Ink.defaults()),
+            marker: marker.unwrap_or(Swatches::Marker.defaults()),
+            listeners: Vec::new(),
+        }))
+    }
+
+    /// The palettes to save: `None` for one still at its presets, so it
+    /// follows them if they change.
+    pub fn saved(&self) -> (Option<[Color; 5]>, Option<[Color; 5]>) {
+        let changed = |which| (*self.colors(which) != which.defaults()).then(|| *self.colors(which));
+        (changed(Swatches::Ink), changed(Swatches::Marker))
+    }
+
+    fn colors(&self, which: Swatches) -> &[Color; 5] {
+        match which {
+            Swatches::Ink => &self.ink,
+            Swatches::Marker => &self.marker,
+        }
+    }
+
+    fn colors_mut(&mut self, which: Swatches) -> &mut [Color; 5] {
+        match which {
+            Swatches::Ink => &mut self.ink,
+            Swatches::Marker => &mut self.marker,
+        }
+    }
+
+    fn is_default(&self, which: Swatches) -> bool {
+        *self.colors(which) == which.defaults()
+    }
+
+    /// What swatch `i` is called: its preset's name while it has the
+    /// preset's color, else the color's hex code.
+    fn name(&self, which: Swatches, i: usize) -> String {
+        let color = self.colors(which)[i];
+        let (name, preset) = which.presets()[i];
+        if same_rgb(color, preset) {
+            return name.to_string();
+        }
+        let byte = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        format!("#{:02X}{:02X}{:02X}", byte(color.r), byte(color.g), byte(color.b))
+    }
+
+    /// Gives swatch `i` the color `rgb` (its opacity stays the palette's:
+    /// opaque ink, see-through highlighter).
+    fn set(&mut self, which: Swatches, i: usize, rgb: Color) {
+        let a = which.presets()[i].1.a;
+        self.colors_mut(which)[i] = Color { a, ..rgb };
+    }
+
+    fn reset(&mut self, which: Swatches) {
+        *self.colors_mut(which) = which.defaults();
+    }
+}
+
+/// Changes the palettes with `f`, then tells every color row.
+fn change_palettes(palettes: &SharedPalettes, f: impl FnOnce(&mut Palettes)) {
+    let listeners = {
+        let mut p = palettes.borrow_mut();
+        f(&mut p);
+        p.listeners.clone()
+    };
+    listeners.iter().for_each(|listener| listener());
+}
 
 /// Background painted behind selected text by the Text tool's highlight button.
 const TEXT_HIGHLIGHT: Color = rgb(0xFFE633, 0.4);
@@ -119,7 +222,7 @@ fn with_keys(name: &str, keymap: &Keymap, command: Command) -> String {
 
 /// Builds the rail and the options card and adds both to `overlay`, which must
 /// be the overlay whose main child is the canvas.
-pub fn build(canvas: &Canvas, overlay: &gtk::Overlay) -> ToolUi {
+pub fn build(canvas: &Canvas, overlay: &gtk::Overlay, palettes: &SharedPalettes) -> ToolUi {
     let active = Rc::new(Cell::new(0usize));
     let open = Rc::new(Cell::new(false));
     let text_mode = Rc::new(Cell::new(0usize));
@@ -240,12 +343,12 @@ pub fn build(canvas: &Canvas, overlay: &gtk::Overlay) -> ToolUi {
         });
     }
 
-    pages.add_named(&select_page(canvas, &refreshers), Some("select"));
-    pages.add_named(&pen_page(canvas, &redraw_dots), Some("pen"));
-    pages.add_named(&marker_page(canvas, &redraw_dots), Some("marker"));
+    pages.add_named(&select_page(canvas, palettes, &refreshers), Some("select"));
+    pages.add_named(&pen_page(canvas, palettes, &redraw_dots), Some("pen"));
+    pages.add_named(&marker_page(canvas, palettes, &redraw_dots), Some("marker"));
     pages.add_named(&eraser_page(canvas), Some("eraser"));
-    pages.add_named(&shape_page(canvas, &redraw_dots, &refreshers), Some("shape"));
-    pages.add_named(&text_page(canvas, &text_mode, &apply, &redraw_dots), Some("text"));
+    pages.add_named(&shape_page(canvas, palettes, &redraw_dots, &refreshers), Some("shape"));
+    pages.add_named(&text_page(canvas, palettes, &text_mode, &apply, &redraw_dots), Some("text"));
     pages.add_named(&image_page(canvas), Some("image"));
 
     // --- undo / redo under the tools
@@ -395,11 +498,14 @@ fn page_box() -> gtk::Box {
     gtk::Box::new(gtk::Orientation::Vertical, 12)
 }
 
-/// "Color" caption over five preset swatches and a custom-color button.
-/// `current` is the color to mark as picked (`None`: mark nothing - the row
-/// then works as a set of one-shot actions). `pick` receives every choice.
+/// "Color" caption over the five swatches of a palette and a custom-color
+/// button. `current` is the color to mark as picked (`None`: mark nothing -
+/// the row then works as a set of one-shot actions). `pick` receives every
+/// choice. A right-click (or long press) on a swatch gives it another color
+/// or puts the palette back to its presets.
 fn color_row(
-    palette: &'static [(&'static str, Color); 5],
+    palettes: &SharedPalettes,
+    which: Swatches,
     current: impl Fn() -> Option<Color> + 'static,
     pick: impl Fn(Color) + 'static,
 ) -> gtk::Box {
@@ -434,29 +540,93 @@ fn color_row(
         }
     };
 
-    for (name, color) in palette.iter().copied() {
+    let mut buttons: Vec<gtk::Button> = Vec::new();
+    for i in 0..5 {
         let area = swatch_area();
         {
             let current = current.clone();
+            let palettes = palettes.clone();
             area.set_draw_func(move |_, c, w, h| {
+                let color = palettes.borrow().colors(which)[i];
                 let picked = current().is_some_and(|cur| same_rgb(cur, color));
                 disc(c, w, h, color, picked);
             });
         }
-        let button = gtk::Button::builder().tooltip_text(name).focus_on_click(false).child(&area).build();
+        let button = gtk::Button::builder().focus_on_click(false).child(&area).build();
         button.add_css_class("rl-btn");
         button.add_css_class("rl-swatch");
-        button.update_property(&[gtk::accessible::Property::Label(name)]);
         {
+            let palettes = palettes.clone();
             let pick = pick.clone();
             let redraw = redraw.clone();
             button.connect_clicked(move |_| {
+                let color = palettes.borrow().colors(which)[i];
                 pick(color);
                 redraw();
             });
         }
+        let menu = {
+            let palettes = palettes.clone();
+            let current = current.clone();
+            let pick = pick.clone();
+            let button = button.downgrade();
+            move || {
+                let Some(button) = button.upgrade() else {
+                    return;
+                };
+                let change = {
+                    let palettes = palettes.clone();
+                    let current = current.clone();
+                    let pick = pick.clone();
+                    let button = button.clone();
+                    move || change_swatch(&button, &palettes, which, i, current.clone(), pick.clone())
+                };
+                let reset = {
+                    let palettes = palettes.clone();
+                    move || change_palettes(&palettes, |p| p.reset(which))
+                };
+                let items: Vec<MenuItem> = vec![
+                    ("Change color…", true, Box::new(change)),
+                    ("Reset palette", !palettes.borrow().is_default(which), Box::new(reset)),
+                ];
+                show_menu(&button, items);
+            }
+        };
+        let menu: Rc<dyn Fn()> = Rc::new(menu);
+        {
+            let menu = menu.clone();
+            add_secondary_click(&button, move || menu());
+        }
+        // A long press (finger or pen) opens the menu too, instead of picking.
+        let hold = gtk::GestureLongPress::new();
+        hold.connect_pressed(move |gesture, _, _| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            menu();
+        });
+        button.add_controller(hold);
         row.append(&button);
+        buttons.push(button);
         areas.borrow_mut().push(area);
+    }
+    // Names each swatch after its color, now and whenever the palette changes.
+    let name_swatches = {
+        let palettes = palettes.clone();
+        move || {
+            let p = palettes.borrow();
+            for (i, button) in buttons.iter().enumerate() {
+                let name = p.name(which, i);
+                button.set_tooltip_text(Some(&name));
+                button.update_property(&[gtk::accessible::Property::Label(&name)]);
+            }
+        }
+    };
+    name_swatches();
+    {
+        let redraw = redraw.clone();
+        palettes.borrow_mut().listeners.push(Rc::new(move || {
+            name_swatches();
+            redraw();
+        }));
     }
 
     // Custom color: shows the color itself once one outside the presets is in
@@ -464,8 +634,10 @@ fn color_row(
     let area = swatch_area();
     {
         let current = current.clone();
+        let palettes = palettes.clone();
         area.set_draw_func(move |area, c, w, h| {
-            let custom = current().filter(|cur| !palette.iter().any(|(_, preset)| same_rgb(*cur, *preset)));
+            let colors = *palettes.borrow().colors(which);
+            let custom = current().filter(|cur| !colors.iter().any(|color| same_rgb(*cur, *color)));
             match custom {
                 Some(color) => disc(c, w, h, color, true),
                 None => {
@@ -512,6 +684,32 @@ fn color_row(
     column.append(&caption("Color"));
     column.append(&row);
     column
+}
+
+/// Asks for a new color for swatch `i` of `which`. The tool goes along with
+/// it if it was using the swatch's old color.
+fn change_swatch(
+    button: &gtk::Button,
+    palettes: &SharedPalettes,
+    which: Swatches,
+    i: usize,
+    current: Rc<dyn Fn() -> Option<Color>>,
+    pick: Rc<dyn Fn(Color)>,
+) {
+    let old = palettes.borrow().colors(which)[i];
+    let dialog = gtk::ColorDialog::builder().title("Swatch color").modal(true).with_alpha(false).build();
+    let parent = button.root().and_downcast::<gtk::Window>();
+    let palettes = palettes.clone();
+    dialog.choose_rgba(parent.as_ref(), Some(&rgba_of(old)), gio::Cancellable::NONE, move |result| {
+        let Ok(rgba) = result else {
+            return;
+        };
+        let was_in_use = current().is_some_and(|cur| same_rgb(cur, old));
+        change_palettes(&palettes, |p| p.set(which, i, color_of(&rgba)));
+        if was_in_use {
+            pick(palettes.borrow().colors(which)[i]);
+        }
+    });
 }
 
 /// A captioned slider with its value shown at the right. Values snap to
@@ -583,7 +781,7 @@ fn stroke_preview(look: impl Fn() -> (Color, f64) + 'static) -> gtk::DrawingArea
 }
 
 /// Select: how a drag builds a selection, plus actions on what is selected.
-fn select_page(canvas: &Canvas, refreshers: &Refreshers) -> gtk::Box {
+fn select_page(canvas: &Canvas, palettes: &SharedPalettes, refreshers: &Refreshers) -> gtk::Box {
     let page = page_box();
 
     // Text: a drag picks out PDF text to copy (Ctrl+C) instead of objects.
@@ -605,7 +803,7 @@ fn select_page(canvas: &Canvas, refreshers: &Refreshers) -> gtk::Box {
     let restyle = gtk::Box::new(gtk::Orientation::Vertical, 12);
     {
         let canvas = canvas.clone();
-        restyle.append(&color_row(&INK_COLORS, || None, move |color| {
+        restyle.append(&color_row(palettes, Swatches::Ink, || None, move |color| {
             canvas.restyle_selection(Some(color), None);
         }));
     }
@@ -659,7 +857,7 @@ fn select_page(canvas: &Canvas, refreshers: &Refreshers) -> gtk::Box {
     page
 }
 
-fn pen_page(canvas: &Canvas, redraw_dots: &Rc<dyn Fn()>) -> gtk::Box {
+fn pen_page(canvas: &Canvas, palettes: &SharedPalettes, redraw_dots: &Rc<dyn Fn()>) -> gtk::Box {
     let page = page_box();
     let preview = {
         let canvas = canvas.clone();
@@ -670,7 +868,7 @@ fn pen_page(canvas: &Canvas, redraw_dots: &Rc<dyn Fn()>) -> gtk::Box {
         let set = canvas.clone();
         let preview = preview.clone();
         let redraw_dots = redraw_dots.clone();
-        page.append(&color_row(&INK_COLORS, move || Some(get.pen_color()), move |color| {
+        page.append(&color_row(palettes, Swatches::Ink, move || Some(get.pen_color()), move |color| {
             set.set_pen_color(color);
             preview.queue_draw();
             redraw_dots();
@@ -689,7 +887,7 @@ fn pen_page(canvas: &Canvas, redraw_dots: &Rc<dyn Fn()>) -> gtk::Box {
     page
 }
 
-fn marker_page(canvas: &Canvas, redraw_dots: &Rc<dyn Fn()>) -> gtk::Box {
+fn marker_page(canvas: &Canvas, palettes: &SharedPalettes, redraw_dots: &Rc<dyn Fn()>) -> gtk::Box {
     let page = page_box();
     let preview = {
         let canvas = canvas.clone();
@@ -700,7 +898,7 @@ fn marker_page(canvas: &Canvas, redraw_dots: &Rc<dyn Fn()>) -> gtk::Box {
         let set = canvas.clone();
         let preview = preview.clone();
         let redraw_dots = redraw_dots.clone();
-        page.append(&color_row(&MARKER_COLORS, move || Some(get.marker_color()), move |color| {
+        page.append(&color_row(palettes, Swatches::Marker, move || Some(get.marker_color()), move |color| {
             set.set_marker_color(color);
             preview.queue_draw();
             redraw_dots();
@@ -728,7 +926,12 @@ fn eraser_page(canvas: &Canvas) -> gtk::Box {
     page
 }
 
-fn shape_page(canvas: &Canvas, redraw_dots: &Rc<dyn Fn()>, refreshers: &Refreshers) -> gtk::Box {
+fn shape_page(
+    canvas: &Canvas,
+    palettes: &SharedPalettes,
+    redraw_dots: &Rc<dyn Fn()>,
+    refreshers: &Refreshers,
+) -> gtk::Box {
     let page = page_box();
 
     let kinds = [ShapeKind::Rectangle, ShapeKind::Ellipse, ShapeKind::Line];
@@ -764,7 +967,7 @@ fn shape_page(canvas: &Canvas, redraw_dots: &Rc<dyn Fn()>, refreshers: &Refreshe
         let set = canvas.clone();
         let preview = preview.clone();
         let redraw_dots = redraw_dots.clone();
-        page.append(&color_row(&INK_COLORS, move || Some(get.shape_color()), move |color| {
+        page.append(&color_row(palettes, Swatches::Ink, move || Some(get.shape_color()), move |color| {
             set.set_shape_color(color);
             preview.queue_draw();
             redraw_dots();
@@ -788,6 +991,7 @@ fn shape_page(canvas: &Canvas, redraw_dots: &Rc<dyn Fn()>, refreshers: &Refreshe
 /// other two render from their source).
 fn text_page(
     canvas: &Canvas,
+    palettes: &SharedPalettes,
     text_mode: &Rc<Cell<usize>>,
     apply: &Rc<dyn Fn()>,
     redraw_dots: &Rc<dyn Fn()>,
@@ -798,7 +1002,7 @@ fn text_page(
         let get = canvas.clone();
         let set = canvas.clone();
         let redraw_dots = redraw_dots.clone();
-        color_row(&INK_COLORS, move || Some(get.text_color()), move |color| {
+        color_row(palettes, Swatches::Ink, move || Some(get.text_color()), move |color| {
             set.set_text_color(color);
             redraw_dots();
         })
@@ -928,4 +1132,44 @@ fn image_page(canvas: &Canvas) -> gtk::Box {
     }
     page.append(&choose);
     page
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_changed_swatch_is_named_by_its_color_and_saved_until_reset() {
+        let palettes = Palettes::new(None, None);
+        assert_eq!(palettes.borrow().saved(), (None, None), "presets are not saved");
+        assert_eq!(palettes.borrow().name(Swatches::Ink, 1), "Blue");
+
+        let told = Rc::new(Cell::new(0));
+        {
+            let told = told.clone();
+            palettes.borrow_mut().listeners.push(Rc::new(move || told.set(told.get() + 1)));
+        }
+        let teal = Color { r: 0.0, g: 0.5, b: 0.5, a: 1.0 };
+        change_palettes(&palettes, |p| p.set(Swatches::Ink, 1, teal));
+        change_palettes(&palettes, |p| p.set(Swatches::Marker, 0, teal));
+        assert_eq!(told.get(), 2);
+
+        let p = palettes.borrow();
+        assert_eq!(p.name(Swatches::Ink, 1), "#008080");
+        assert!(!p.is_default(Swatches::Ink));
+        // The highlighter keeps its see-through opacity.
+        assert_eq!(p.colors(Swatches::Marker)[0].a, MARKER_ALPHA);
+        let (ink, marker) = p.saved();
+        assert_eq!(ink.map(|c| c[1]), Some(teal));
+        assert_eq!(ink.map(|c| c[0]), Some(INK_COLORS[0].1));
+        drop(p);
+
+        // Loaded back as saved.
+        let again = Palettes::new(ink, marker);
+        assert_eq!(again.borrow().colors(Swatches::Ink)[1], teal);
+
+        change_palettes(&palettes, |p| p.reset(Swatches::Ink));
+        assert_eq!(palettes.borrow().saved().0, None);
+        assert!(palettes.borrow().saved().1.is_some(), "only the one palette is reset");
+    }
 }

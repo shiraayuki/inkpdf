@@ -122,6 +122,8 @@ pub struct WindowUi {
     autosave_timer: Rc<RefCell<Option<glib::SourceId>>>,
     /// Folders pinned in the file browser.
     places: Rc<RefCell<Vec<PathBuf>>>,
+    /// The tools' color swatches, as the user set them.
+    palettes: tools::SharedPalettes,
     /// Whether the file browser lists hidden folders and files, and how to
     /// make it list them again once that changes (set by the browser).
     show_hidden: Rc<Cell<bool>>,
@@ -492,7 +494,10 @@ impl WindowUi {
     /// Snapshot of everything that is kept across restarts.
     fn current_settings(&self) -> AppSettings {
         let grid = self.canvas.snap_grid();
+        let (ink_palette, marker_palette) = self.palettes.borrow().saved();
         AppSettings {
+            ink_palette,
+            marker_palette,
             dark_mode: adw::StyleManager::default().is_dark(),
             autosave_minutes: self.autosave_minutes.get(),
             select_touching: self.canvas.select_touching(),
@@ -936,7 +941,8 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
     overlay.set_child(Some(&canvas.root));
     overlay.set_hexpand(true);
     overlay.set_vexpand(true);
-    let tool_ui = tools::build(&canvas, &overlay);
+    let palettes = tools::Palettes::new(saved.ink_palette, saved.marker_palette);
+    let tool_ui = tools::build(&canvas, &overlay, &palettes);
     let (pick_tool, picked_tool) = (tool_ui.pick.clone(), tool_ui.picked.clone());
     let status = build_status_chip(&canvas);
     overlay.add_overlay(&status.widget);
@@ -1053,6 +1059,7 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
         autosave_minutes: Rc::new(Cell::new(saved.autosave_minutes.min(AUTOSAVE_MAX_MINUTES))),
         autosave_timer: Rc::new(RefCell::new(None)),
         places: Rc::new(RefCell::new(saved.places.clone())),
+        palettes,
         show_hidden: Rc::new(Cell::new(saved.show_hidden)),
         browser_refresh: Rc::new(RefCell::new(None)),
         settings_opener: Rc::new(RefCell::new(None)),
