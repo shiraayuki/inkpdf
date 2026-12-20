@@ -1090,6 +1090,8 @@ struct State {
     live_zoom: Option<LiveZoom>,
     /// Set while presenting: one page at a time, fitted to the view.
     presenting: Option<Presenting>,
+    /// The laser pointer, while it is on (only while presenting).
+    laser: Option<Laser>,
     /// Whether the next redraw may render one page sharp that is still
     /// shown from before a zoom change.
     refine_ready: bool,
@@ -1224,6 +1226,24 @@ struct Presenting {
     view: (f64, f64),
 }
 
+/// The laser pointer: a red dot where the pointer is, and while it is
+/// pressed a glowing trail that fades away (`LASER_FADE`). Points are in
+/// the drawing area's coordinates. Nothing of it goes into the document.
+#[derive(Default, Debug)]
+struct Laser {
+    at: Option<(f64, f64)>,
+    /// Where the pointer was pressed down, while it is.
+    pressed: Option<(f64, f64)>,
+    /// The trail, oldest first, each point with when it was made; `None`
+    /// between two strokes of it.
+    trail: Vec<Option<((f64, f64), std::time::Instant)>>,
+    /// Whether a tick callback is fading the trail.
+    fading: bool,
+}
+
+/// How long the laser pointer's trail takes to fade away.
+const LASER_FADE: Duration = Duration::from_millis(1000);
+
 /// Callbacks run (debounced) after the canvas redraws - see `connect_changed`.
 type Listeners = Rc<RefCell<Vec<Rc<dyn Fn()>>>>;
 
@@ -1310,6 +1330,7 @@ impl Canvas {
             touch_draws: false,
             live_zoom: None,
             presenting: None,
+            laser: None,
             refine_ready: false,
             rendering: HashMap::new(),
             scale: 1.0,
@@ -1346,7 +1367,12 @@ impl Canvas {
                 // Only what is in view is drawn: the drawing area is as big as
                 // the whole document, and so is the cairo context's clip.
                 let view = (hadj.value(), vadj.value(), hadj.page_size(), vadj.page_size());
+                let _ = ctx.save();
                 let frame = draw(&state, ctx, width, view);
+                let _ = ctx.restore();
+                if let Some(laser) = state.borrow().laser.as_ref() {
+                    draw_laser(ctx, laser);
+                }
                 // Pages still shown from before a zoom change are rendered
                 // sharp one per frame, after this one is on screen.
                 if frame.unsharp {
@@ -1381,6 +1407,10 @@ impl Canvas {
         {
             let this = self.clone();
             click.connect_pressed(move |gesture, n_press, x, y| {
+                // The laser pointer only points.
+                if this.laser_on() {
+                    return;
+                }
                 let ctrl = gesture.current_event_state().contains(gdk::ModifierType::CONTROL_MASK);
                 this.note_modifiers(gesture.current_event_state());
                 this.on_click(n_press, x, y, ctrl);
@@ -1405,6 +1435,13 @@ impl Canvas {
                     gesture.set_state(gtk::EventSequenceState::Denied);
                     return;
                 }
+                if let Some(laser) = this.state.borrow_mut().laser.as_mut() {
+                    laser.pressed = Some((x, y));
+                    laser.at = Some((x, y));
+                    laser.trail.push(None);
+                    laser.trail.push(Some(((x, y), std::time::Instant::now())));
+                    return;
+                }
                 this.note_modifiers(gesture.current_event_state());
                 this.note_pressure(gesture.current_event());
                 this.on_drag_begin(x, y);
@@ -1413,6 +1450,16 @@ impl Canvas {
         {
             let this = self.clone();
             drag.connect_drag_update(move |gesture, ox, oy| {
+                let pointed = this.state.borrow_mut().laser.as_mut().map(|laser| {
+                    if let Some((x, y)) = laser.pressed {
+                        laser.at = Some((x + ox, y + oy));
+                        laser.trail.push(Some(((x + ox, y + oy), std::time::Instant::now())));
+                    }
+                });
+                if pointed.is_some() {
+                    this.fade_laser();
+                    return;
+                }
                 this.note_modifiers(gesture.current_event_state());
                 this.note_pressure(gesture.current_event());
                 this.on_drag_update(ox, oy);
@@ -1420,7 +1467,13 @@ impl Canvas {
         }
         {
             let this = self.clone();
-            drag.connect_drag_end(move |_, _, _| this.on_drag_end());
+            drag.connect_drag_end(move |_, _, _| {
+                if let Some(laser) = this.state.borrow_mut().laser.as_mut() {
+                    laser.pressed = None;
+                    return;
+                }
+                this.on_drag_end()
+            });
         }
         self.area.add_controller(drag);
 
@@ -1430,6 +1483,11 @@ impl Canvas {
             let this = self.clone();
             motion.connect_motion(move |_, x, y| {
                 this.state.borrow_mut().pointer = Some((x, y));
+                if let Some(laser) = this.state.borrow_mut().laser.as_mut() {
+                    laser.at = Some((x, y));
+                    this.area.queue_draw();
+                    return;
+                }
                 this.on_hover(x, y);
             });
         }
@@ -1439,7 +1497,14 @@ impl Canvas {
         }
         {
             let this = self.clone();
-            motion.connect_leave(move |_| this.state.borrow_mut().pointer = None);
+            motion.connect_leave(move |_| {
+                let mut st = this.state.borrow_mut();
+                st.pointer = None;
+                if let Some(laser) = st.laser.as_mut() {
+                    laser.at = None;
+                    this.area.queue_draw();
+                }
+            });
         }
         self.area.add_controller(motion);
 
@@ -2633,6 +2698,9 @@ impl Canvas {
         let Some(presenting) = self.state.borrow_mut().presenting.take() else {
             return;
         };
+        if self.laser_on() {
+            self.toggle_laser();
+        }
         self.root.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
         self.set_layout_zoom(presenting.zoom_before);
         self.update_layout();
@@ -2701,10 +2769,60 @@ impl Canvas {
         self.area.queue_draw();
     }
 
+    pub fn laser_on(&self) -> bool {
+        self.state.borrow().laser.is_some()
+    }
+
+    /// Turns the laser pointer on or off; it only exists while presenting.
+    pub fn toggle_laser(&self) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.laser = match (st.laser.take(), st.presenting) {
+                (None, Some(_)) => Some(Laser { at: st.pointer, ..Laser::default() }),
+                _ => None,
+            };
+        }
+        self.update_cursor();
+        self.area.queue_draw();
+    }
+
+    /// Fades the laser pointer's trail away, frame by frame, until it is gone.
+    fn fade_laser(&self) {
+        {
+            let mut st = self.state.borrow_mut();
+            let Some(laser) = st.laser.as_mut() else {
+                return;
+            };
+            if std::mem::replace(&mut laser.fading, true) {
+                return;
+            }
+        }
+        let state = self.state.clone();
+        self.area.add_tick_callback(move |area, _| {
+            area.queue_draw();
+            let mut st = state.borrow_mut();
+            let Some(laser) = st.laser.as_mut() else {
+                return glib::ControlFlow::Break;
+            };
+            let now = std::time::Instant::now();
+            let gone = laser.trail.iter().take_while(|p| p.is_none_or(|(_, at)| now - at > LASER_FADE)).count();
+            laser.trail.drain(..gone);
+            if laser.trail.is_empty() && laser.pressed.is_none() {
+                laser.fading = false;
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
     /// Shows page `index` (kept in range) while presenting.
     pub fn present_page(&self, index: usize) {
         {
             let mut st = self.state.borrow_mut();
+            // A trail belongs to the page it was drawn on.
+            if let Some(laser) = st.laser.as_mut() {
+                laser.trail.clear();
+            }
             let count = st.doc.as_ref().map_or(0, |d| d.pages.len());
             let Some(presenting) = st.presenting.as_mut() else {
                 return;
@@ -5185,6 +5303,11 @@ impl Canvas {
             let st = self.state.borrow();
             (st.tool, st.zoom, st.text_size, st.eraser_width)
         };
+        // The laser pointer's dot is the pointer.
+        if self.laser_on() {
+            self.area.set_cursor_from_name(Some("none"));
+            return;
+        }
         let cursor = match tool {
             Tool::Text => text_cursor((text_line_height(text_size) * z).round() as i32),
             Tool::Eraser => circle_cursor((eraser_width * z).round() as i32),
@@ -8000,6 +8123,36 @@ fn circle_cursor(diameter: i32) -> Option<gdk::Cursor> {
 }
 
 /// Pen/shape cursor: a small, fixed-size "+".
+/// Draws the laser pointer: its trail, fading with age, and its dot.
+fn draw_laser(c: &cairo::Context, laser: &Laser) {
+    const RED: (f64, f64, f64) = (1.0, 0.13, 0.1);
+    let now = std::time::Instant::now();
+    let life = |at: std::time::Instant| 1.0 - ((now - at).as_secs_f64() / LASER_FADE.as_secs_f64()).min(1.0);
+    c.set_line_cap(cairo::LineCap::Round);
+    c.set_line_join(cairo::LineJoin::Round);
+    // A wide faint glow under a narrow bright core.
+    for (width, strength) in [(14.0, 0.25), (5.0, 0.95)] {
+        c.set_line_width(width);
+        for pair in laser.trail.windows(2) {
+            let [Some((from, _)), Some((to, at))] = pair else {
+                continue;
+            };
+            c.set_source_rgba(RED.0, RED.1, RED.2, strength * life(*at));
+            c.move_to(from.0, from.1);
+            c.line_to(to.0, to.1);
+            let _ = c.stroke();
+        }
+    }
+    if let Some((x, y)) = laser.at {
+        c.set_source_rgba(RED.0, RED.1, RED.2, 0.3);
+        c.arc(x, y, 11.0, 0.0, std::f64::consts::TAU);
+        let _ = c.fill();
+        c.set_source_rgb(RED.0, RED.1, RED.2);
+        c.arc(x, y, 5.0, 0.0, std::f64::consts::TAU);
+        let _ = c.fill();
+    }
+}
+
 fn plus_cursor() -> Option<gdk::Cursor> {
     let size = 17;
     let m = size as f64 / 2.0;
@@ -8554,6 +8707,40 @@ mod tests {
         let z = presenting_zoom(&slides, (1280.0, 800.0));
         assert!((z - 0.8).abs() < 1e-9);
         assert_eq!(presenting_tops(&slides, z, 800.0), vec![40.0, 800.0]);
+    }
+
+    #[test]
+    fn the_laser_shows_its_dot_and_a_trail_only_while_it_is_fresh() {
+        let now = std::time::Instant::now();
+        let old = now - LASER_FADE * 2;
+        let laser = Laser {
+            at: Some((10.0, 10.0)),
+            pressed: None,
+            trail: vec![
+                Some(((20.0, 30.0), now)),
+                Some(((80.0, 30.0), now)),
+                None,
+                Some(((20.0, 60.0), old)),
+                Some(((80.0, 60.0), old)),
+            ],
+            fading: false,
+        };
+        let mut surface = cairo::ImageSurface::create(cairo::Format::Rgb24, 100, 100).unwrap();
+        let stride = surface.stride() as usize;
+        {
+            let c = cairo::Context::new(&surface).unwrap();
+            c.set_source_rgb(1.0, 1.0, 1.0);
+            let _ = c.paint();
+            draw_laser(&c, &laser);
+        }
+        surface.flush();
+        let data = surface.data().unwrap();
+        // Rgb24 is stored B, G, R, x: red where the green channel is low.
+        let red = |x: usize, y: usize| data[y * stride + x * 4 + 1] < 100;
+        assert!(red(10, 10), "the dot");
+        assert!(red(50, 30), "a fresh trail");
+        assert!(!red(50, 60), "a faded one is gone");
+        assert!(!red(50, 45), "nothing joins two strokes of it");
     }
 
     #[test]

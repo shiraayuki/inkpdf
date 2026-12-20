@@ -1606,8 +1606,9 @@ struct Hidden {
 /// Sets up presenting and returns what starts or stops it. Presenting
 /// fills the screen with the page on show: `bars` (above the canvas), the
 /// sidebar of `split_view` and every control floating over the canvas in
-/// `overlay` go away. Keys and the scroll wheel turn the pages, Escape
-/// stops; the page number shows for a moment after each turn.
+/// `overlay` go away. Keys and the scroll wheel turn the pages, L turns the
+/// laser pointer on and off, Escape stops; the page number shows for a
+/// moment after each turn.
 fn presentation(ui: &WindowUi, bars: &[&gtk::Widget], split_view: &adw::OverlaySplitView, overlay: &gtk::Overlay) -> Action {
     let hint = gtk::Label::new(None);
     hint.add_css_class("rl-present-hint");
@@ -1626,7 +1627,8 @@ fn presentation(ui: &WindowUi, bars: &[&gtk::Widget], split_view: &adw::OverlayS
             let Some((page, count)) = canvas.presenting_page() else {
                 return;
             };
-            hint.set_text(&format!("{} / {count}  ·  Esc", page + 1));
+            let laser = if canvas.laser_on() { "  ·  Laser" } else { "" };
+            hint.set_text(&format!("{} / {count}{laser}  ·  Esc", page + 1));
             hint.set_visible(true);
             if let Some(id) = hide_later.borrow_mut().take() {
                 id.remove();
@@ -1703,6 +1705,7 @@ fn presentation(ui: &WindowUi, bars: &[&gtk::Widget], split_view: &adw::OverlayS
                 gdk::Key::Left | gdk::Key::Up | gdk::Key::Page_Up | gdk::Key::BackSpace => canvas.present_step(-1),
                 gdk::Key::Home => canvas.present_page(0),
                 gdk::Key::End => canvas.present_page(count.saturating_sub(1)),
+                gdk::Key::l | gdk::Key::L => canvas.toggle_laser(),
                 _ => return glib::Propagation::Proceed,
             }
             show_hint();
