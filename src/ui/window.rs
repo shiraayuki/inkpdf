@@ -23,6 +23,9 @@ const DEFAULT_WIDTH: i32 = 1200;
 const DEFAULT_HEIGHT: i32 = 800;
 /// Fixed width of the sidebar (files / pages / settings).
 const SIDEBAR_WIDTH: f64 = 472.0;
+/// Distance of the sidebar button from the window's left edge: the same as
+/// the tool buttons' from the canvas's (rail offset + border + padding).
+const TOGGLE_LEFT: i32 = crate::ui::tools::RAIL_LEFT + 1 + 6;
 /// Longest crash-recovery autosave interval that can be set, in minutes.
 const AUTOSAVE_MAX_MINUTES: u32 = 60;
 /// Label of a document that has no file yet.
@@ -818,14 +821,20 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
 
     // --- top bar: sidebar toggle, tabs, menu. Wrapped in a WindowHandle so the
     // window can be dragged by any empty part of it.
+    // Sized and placed like a button of the tool rail below it, so the two
+    // read as one column.
+    let toggle_icon = gtk::Image::from_icon_name("sidebar-show-symbolic");
+    toggle_icon.set_pixel_size(20);
     let sidebar_toggle = gtk::ToggleButton::builder()
-        .icon_name("sidebar-show-symbolic")
+        .child(&toggle_icon)
         .tooltip_text("Sidebar: files, pages, settings")
         .focus_on_click(false)
         .valign(gtk::Align::Center)
+        .margin_start(TOGGLE_LEFT)
         .build();
     sidebar_toggle.add_css_class("rl-btn");
     sidebar_toggle.add_css_class("rl-quiet");
+    sidebar_toggle.add_css_class("rl-sidebar-toggle");
     sidebar_toggle.update_property(&[gtk::accessible::Property::Label("Sidebar")]);
 
     // The tabs sit on the bar's bottom edge, so the active one runs
@@ -846,7 +855,7 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
 
     // Two parts: over the sidebar (as wide as it while it is open), and
     // over the canvas - the tabs belong to the canvas, so they start there.
-    let topbar_side = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let topbar_side = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     topbar_side.add_css_class("rl-topbar-side");
     topbar_side.append(&gtk::WindowControls::new(gtk::PackType::Start));
     topbar_side.append(&sidebar_toggle);

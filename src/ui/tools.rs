@@ -19,7 +19,7 @@ use crate::ui::widgets::{
 };
 use crate::ui::window::insert_image_dialog;
 
-const RAIL_LEFT: i32 = 12;
+pub const RAIL_LEFT: i32 = 12;
 const RAIL_TOP: i32 = 16;
 /// Left edge of the options card: past the rail (58 px wide) plus a gap.
 const CARD_LEFT: i32 = RAIL_LEFT + 58 + 8;
