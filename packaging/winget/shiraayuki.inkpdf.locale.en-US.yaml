@@ -1,0 +1,27 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: shiraayuki.inkpdf
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: shiraayuki
+PublisherUrl: https://github.com/shiraayuki
+PublisherSupportUrl: https://github.com/shiraayuki/inkpdf/issues
+PackageName: inkpdf
+PackageUrl: https://shiraayuki.github.io/inkpdf/
+License: GPL-3.0 (inkpdf's own code is MIT; the build includes poppler, GPL)
+LicenseUrl: https://github.com/shiraayuki/inkpdf/blob/main/LICENSE
+ShortDescription: Write on PDFs with a pen.
+Description: |-
+  inkpdf is a PDF viewer and annotator. Write, highlight and sketch on any PDF with a pen,
+  add text, Markdown and LaTeX math, rearrange pages, and export a real PDF when you're done.
+  PDFs are read in a sandboxed process.
+Moniker: inkpdf
+Tags:
+  - pdf
+  - annotation
+  - pen
+  - stylus
+  - latex
+  - notes
+ReleaseNotesUrl: https://github.com/shiraayuki/inkpdf/releases/tag/v0.1.0
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0
