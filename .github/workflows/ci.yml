@@ -1,0 +1,38 @@
+# Builds inkpdf on Linux, runs the tests and clippy, and checks the desktop
+# entry and metainfo.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Build and test (Arch Linux)
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install dependencies
+        run: >
+          pacman -Syu --noconfirm --needed base-devel git rust
+          gtk4 libadwaita poppler-glib appstream desktop-file-utils
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: arch-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: arch-cargo-
+      - run: cargo build --locked
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets
+      - name: Check the desktop entry and metainfo
+        run: |
+          desktop-file-validate data/io.github.shiraayuki.inkpdf.desktop
+          appstreamcli validate --no-net data/io.github.shiraayuki.inkpdf.metainfo.xml

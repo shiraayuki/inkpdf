@@ -1,0 +1,29 @@
+# Builds the Flatpak (offline, from cargo-sources.json, so this also
+# catches a cargo-sources.json that no longer matches Cargo.lock) and keeps
+# the bundle as an artifact, inkpdf-x86_64.flatpak.
+name: Flatpak
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  flatpak:
+    name: Build the Flatpak
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v7
+      - uses: flathub-infra/flatpak-github-actions/flatpak-builder@933e9e8ca36e85046ebca8e211f0785c6becac40
+        with:
+          bundle: inkpdf.flatpak
+          manifest-path: io.github.shiraayuki.inkpdf.json
+          cache-key: flatpak-builder-${{ github.sha }}

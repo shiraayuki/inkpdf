@@ -1,0 +1,47 @@
+# On a version tag (v0.1.0): builds the Windows zip and installer, the
+# libraries' source packages and the Flatpak bundle, and puts them, with
+# their SHA-256 sums and the tag's CHANGELOG section, into a draft release.
+# The draft is published by hand, after a look.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    uses: ./.github/workflows/windows.yml
+    with:
+      release: true
+
+  flatpak:
+    uses: ./.github/workflows/flatpak.yml
+
+  draft:
+    name: Draft the release
+    needs: [windows, flatpak]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: inkpdf-*
+          path: dist
+          merge-multiple: true
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=${TAG#v}
+          mv dist/inkpdf.flatpak "dist/inkpdf-$version-x86_64.flatpak"
+          (cd dist && sha256sum -- * > SHA256SUMS.txt)
+          # The CHANGELOG section of this version: from its heading to the next.
+          awk -v v="$version" '/^## /{p = index($0, "[" v "]") > 0; next} p' CHANGELOG.md > notes.md
+          gh release create "$TAG" --draft --verify-tag --title "inkpdf $version" \
+            --notes-file notes.md dist/*

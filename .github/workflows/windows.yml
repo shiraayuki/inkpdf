@@ -1,0 +1,48 @@
+# Builds the Windows bundle and installer the way packaging/windows/build.sh
+# does on a developer's machine (in a podman container), starts the bundle
+# once under Wine, and keeps the zip and installer as an artifact,
+# inkpdf-windows. For a release, it also gathers the libraries' source
+# packages (fetch-sources.sh) into it.
+name: Windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      release:
+        description: Also gather the libraries' source packages
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Build for Windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the bundle and the installer
+        run: packaging/windows/build.sh --smoke
+      - name: Gather the source packages
+        if: inputs.release
+        run: packaging/windows/fetch-sources.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: inkpdf-windows
+          if-no-files-found: error
+          path: |
+            target/windows/inkpdf-windows-x86_64.zip
+            target/windows/inkpdf-setup-x86_64.exe
+            target/windows/inkpdf-*-windows-sources.tar
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-smoke-test
+          path: |
+            target/windows/smoke.png
+            target/windows/smoke.log
