@@ -17,7 +17,7 @@ makedepends=('cargo')
 # Rust release builds have no debug symbols to split off.
 options=('!debug')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('9e057a045f1313f3042b23b6e17bab041dae41621cedb1261e801c39c3a8f574')
 
 prepare() {
   cd "$pkgname-$pkgver"

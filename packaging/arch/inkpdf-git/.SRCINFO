@@ -1,0 +1,27 @@
+pkgbase = inkpdf-git
+	pkgdesc = Write on PDFs with a pen: a PDF viewer and annotator (latest code)
+	pkgver = 0.1.0.r0.g0000000
+	pkgrel = 1
+	url = https://github.com/shiraayuki/inkpdf
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	makedepends = cargo
+	makedepends = git
+	depends = gtk4
+	depends = libadwaita
+	depends = poppler-glib
+	depends = glib2
+	depends = cairo
+	depends = pango
+	depends = gdk-pixbuf2
+	depends = hicolor-icon-theme
+	depends = libgcc
+	depends = glibc
+	provides = inkpdf
+	conflicts = inkpdf
+	options = !debug
+	source = inkpdf::git+https://github.com/shiraayuki/inkpdf.git
+	sha256sums = SKIP
+
+pkgname = inkpdf-git
