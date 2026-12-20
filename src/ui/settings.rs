@@ -43,6 +43,8 @@ pub struct AppSettings {
     pub straighten_lines: bool,
     /// Whether pen strokes follow the stylus pressure.
     pub pressure_enabled: bool,
+    /// Whether a finger on a touchscreen draws (else it scrolls).
+    pub touch_draws: bool,
     /// Whether the snap grid is drawn over the pages.
     pub show_grid: bool,
     /// Rectangles and ellipses are drawn as squares and circles.
@@ -79,6 +81,7 @@ impl Default for AppSettings {
             snap_offset: 0.0,
             straighten_lines: true,
             pressure_enabled: false,
+            touch_draws: false,
             show_grid: false,
             shape_regular: false,
             places: Vec::new(),

@@ -566,6 +566,11 @@ struct State {
     straighten: bool,
     /// Whether pen strokes follow the stylus pressure (off: even width).
     pressure_enabled: bool,
+    /// Whether a finger on a touchscreen draws like the stylus (true) or
+    /// scrolls the pages (false - then only the stylus and mouse draw).
+    touch_draws: bool,
+    /// The zoom when a pinch began.
+    pinch_base: f64,
     /// The stylus pressure of the latest pointer event (1 for a mouse).
     pressure: f64,
     /// Whether the snap grid is drawn over the pages (on screen only).
@@ -739,6 +744,8 @@ impl Canvas {
             straighten: true,
             pressure_enabled: false,
             pressure: 1.0,
+            touch_draws: false,
+            pinch_base: 1.0,
             show_grid: false,
             shape_regular: false,
             shift: false,
@@ -798,6 +805,12 @@ impl Canvas {
         {
             let this = self.clone();
             drag.connect_drag_begin(move |gesture, x, y| {
+                // A finger scrolls instead of drawing, unless set otherwise:
+                // letting go of the sequence hands it to the scrolled window.
+                if !this.state.borrow().touch_draws && is_touchscreen(gesture.current_event()) {
+                    gesture.set_state(gtk::EventSequenceState::Denied);
+                    return;
+                }
                 this.note_modifiers(gesture.current_event_state());
                 this.note_pressure(gesture.current_event());
                 this.on_drag_begin(x, y);
@@ -851,6 +864,27 @@ impl Canvas {
         // Repaint the backdrop when the light/dark theme changes.
         let area = self.area.clone();
         adw::StyleManager::default().connect_dark_notify(move |_| area.queue_draw());
+
+        // Two fingers zoom, on a touchscreen or a touchpad, around the point
+        // between them.
+        let pinch = gtk::GestureZoom::new();
+        pinch.set_propagation_phase(gtk::PropagationPhase::Capture);
+        {
+            let this = self.clone();
+            pinch.connect_begin(move |_, _| {
+                let zoom = this.zoom();
+                this.state.borrow_mut().pinch_base = zoom;
+            });
+        }
+        {
+            let this = self.clone();
+            pinch.connect_scale_changed(move |gesture, scale| {
+                let base = this.state.borrow().pinch_base;
+                let (x, y) = gesture.bounding_box_center().unwrap_or((0.0, 0.0));
+                this.zoom_around(base * scale, x, y);
+            });
+        }
+        self.root.add_controller(pinch);
 
         // Ctrl + mouse wheel zooms instead of scrolling. Capture phase so we claim
         // the event before the ScrolledWindow scrolls it.
@@ -1338,6 +1372,15 @@ impl Canvas {
         self.area.queue_draw();
     }
 
+    pub fn touch_draws(&self) -> bool {
+        self.state.borrow().touch_draws
+    }
+
+    /// Whether a finger draws (true) or scrolls (false).
+    pub fn set_touch_draws(&self, draws: bool) {
+        self.state.borrow_mut().touch_draws = draws;
+    }
+
     pub fn pressure_enabled(&self) -> bool {
         self.state.borrow().pressure_enabled
     }
@@ -1538,6 +1581,24 @@ impl Canvas {
         }
         self.update_cursor();
         self.update_layout();
+    }
+
+    /// Zooms to `zoom` keeping the content under (`x`, `y`) - a point in the
+    /// visible area - where it is.
+    pub fn zoom_around(&self, zoom: f64, x: f64, y: f64) {
+        let old = self.zoom();
+        let (hadj, vadj) = (self.root.hadjustment(), self.root.vadjustment());
+        let (cx, cy) = (hadj.value() + x, vadj.value() + y);
+        self.set_zoom(zoom);
+        let ratio = self.zoom() / old;
+        if (ratio - 1.0).abs() < f64::EPSILON {
+            return;
+        }
+        // The scroll range only grows once the new size is laid out.
+        glib::idle_add_local_once(move || {
+            hadj.set_value(cx * ratio - x);
+            vadj.set_value(cy * ratio - y);
+        });
     }
 
     pub fn zoom_in(&self) {
@@ -4873,6 +4934,11 @@ fn point_in_polygon(p: (f64, f64), poly: &[(f64, f64)]) -> bool {
         j = i;
     }
     inside
+}
+
+/// Whether `event` comes from a finger on a touchscreen.
+fn is_touchscreen(event: Option<gdk::Event>) -> bool {
+    event.and_then(|event| event.device()).is_some_and(|device| device.source() == gdk::InputSource::Touchscreen)
 }
 
 /// Draws a freehand stroke as a Catmull-Rom spline through the sampled points

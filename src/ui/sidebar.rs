@@ -320,6 +320,17 @@ impl SettingsTab {
             switch_row("Pressure sensitivity", canvas.pressure_enabled(), move |on| canvas.set_pressure_enabled(on))
         };
         pen.add(&pressure);
+        // What a finger on a touchscreen does: scroll (and pinch to zoom),
+        // leaving drawing to the stylus, or draw like it.
+        let (touch_choice, _) = {
+            let canvas = canvas.clone();
+            segmented(&["Scroll", "Draw"], usize::from(canvas.touch_draws()), move |i| canvas.set_touch_draws(i == 1))
+        };
+        touch_choice.set_size_request(140, -1);
+        touch_choice.set_valign(gtk::Align::Center);
+        let touch = adw::ActionRow::builder().title("Touch").build();
+        touch.add_suffix(&touch_choice);
+        pen.add(&touch);
         page.add(&pen);
 
         // --- Selection
