@@ -1658,6 +1658,7 @@ fn build_main_menu() -> gtk::MenuButton {
     list.append(&line());
     list.append(&item("Present", "win.present"));
     list.append(&item("Settings", "win.settings"));
+    list.append(&item("About inkpdf", "win.about"));
     popover.connect_show(move |popover| {
         let app = popover.root().and_downcast::<gtk::Window>().and_then(|w| w.application());
         let Some(app) = app else {
@@ -1955,7 +1956,7 @@ pub(crate) fn insert_image_dialog(anchor: &gtk::Button, canvas: &Canvas) {
 fn register_actions(window: &adw::ApplicationWindow, ui: &WindowUi) {
     type Handler = Box<dyn Fn(&WindowUi)>;
     // Their keys come from the keymap (`apply_shortcuts`).
-    let actions: [(&str, Handler); 8] = [
+    let actions: [(&str, Handler); 9] = [
         ("open", Box::new(open_entry)),
         ("save", Box::new(|ui: &WindowUi| ui.save())),
         ("save-as", Box::new(save_dialog)),
@@ -1964,6 +1965,7 @@ fn register_actions(window: &adw::ApplicationWindow, ui: &WindowUi) {
         ("settings", Box::new(|ui: &WindowUi| ui.show_settings())),
         ("find", Box::new(|ui: &WindowUi| ui.search_bar.open())),
         ("present", Box::new(|ui: &WindowUi| ui.toggle_presenting())),
+        ("about", Box::new(show_about)),
     ];
     for (name, handler) in actions {
         let action = gio::SimpleAction::new(name, None);
@@ -1972,6 +1974,35 @@ fn register_actions(window: &adw::ApplicationWindow, ui: &WindowUi) {
         window.add_action(&action);
     }
     ui.apply_shortcuts();
+}
+
+/// The About dialog: version, links, license - and poppler's, since every
+/// build of inkpdf includes it.
+fn show_about(ui: &WindowUi) {
+    let about = adw::AboutDialog::builder()
+        .application_name("inkpdf")
+        .application_icon(crate::APP_ID)
+        .version(env!("CARGO_PKG_VERSION"))
+        .comments("Write on PDFs with a pen.")
+        .website("https://shiraayuki.github.io/inkpdf/")
+        .issue_url("https://github.com/shiraayuki/inkpdf/issues")
+        .support_url("https://github.com/shiraayuki/inkpdf")
+        .developer_name("shiraayuki")
+        .license_type(gtk::License::MitX11)
+        .build();
+    about.add_legal_section(
+        "poppler",
+        Some("Copyright © the poppler developers"),
+        gtk::License::Custom,
+        Some(
+            "inkpdf reads and renders PDFs with poppler, which is licensed under the \
+             <a href=\"https://www.gnu.org/licenses/old-licenses/gpl-2.0.html\">GNU General Public License</a>. \
+             inkpdf's own code is MIT licensed; a build of it, which includes poppler, is \
+             distributed under the terms of the GPL.",
+        ),
+    );
+    about.add_legal_section("GTK and libadwaita", None, gtk::License::Lgpl21, None);
+    about.present(Some(&ui.window));
 }
 
 /// How long the page number shows while presenting, after a page turn.

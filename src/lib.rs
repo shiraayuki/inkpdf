@@ -4,7 +4,7 @@ pub mod ui;
 use adw::prelude::*;
 use gtk::gio;
 
-const APP_ID: &str = "io.github.shiraayuki.inkpdf";
+pub const APP_ID: &str = "io.github.shiraayuki.inkpdf";
 
 pub fn run() -> gtk::glib::ExitCode {
     // Sandboxed subprocess entry points (see engine::pdf_worker) - re-
