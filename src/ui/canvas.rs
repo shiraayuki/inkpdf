@@ -505,6 +505,24 @@ struct Search {
 /// An (x, y, width, height) box in page points.
 type Rect = (f64, f64, f64, f64);
 
+/// A run of PDF text picked out on `page`, from character `anchor` (where
+/// the drag began) to `head` (where it is now), indexes into the page's
+/// `PageText`. `highlight`: made with the highlighter, so it becomes
+/// highlighter strokes when the drag ends.
+#[derive(Clone, Copy)]
+struct PdfSelection {
+    page: usize,
+    anchor: usize,
+    head: usize,
+    highlight: bool,
+}
+
+impl PdfSelection {
+    fn range(&self) -> std::ops::RangeInclusive<usize> {
+        self.anchor.min(self.head)..=self.anchor.max(self.head)
+    }
+}
+
 struct State {
     doc: Option<Document>,
     pdf: Option<PdfDocument>,
@@ -512,6 +530,10 @@ struct State {
     /// document.
     page_texts: HashMap<usize, Rc<PageText>>,
     search: Option<Search>,
+    /// PDF text picked out with the Select tool (or being highlighted), and
+    /// whether a drag is extending it right now.
+    pdf_selection: Option<PdfSelection>,
+    pdf_selecting: bool,
     /// Told (current hit, number of hits) whenever the search changes.
     search_listener: Option<Rc<dyn Fn(Option<(usize, usize)>)>>,
     zoom: f64,
@@ -688,11 +710,13 @@ enum LassoOp {
     },
 }
 
-/// Which shape a Lasso-tool drag draws to build a new selection.
+/// Which shape a Lasso-tool drag draws to build a new selection - or, for
+/// `Text`, that the drag picks out PDF text instead of objects.
 #[derive(Clone, Copy, PartialEq)]
 pub enum LassoShape {
     Rect,
     Freeform,
+    Text,
 }
 
 /// Callbacks run (debounced) after the canvas redraws - see `connect_changed`.
@@ -728,6 +752,8 @@ impl Canvas {
             cache: HashMap::new(),
             page_texts: HashMap::new(),
             search: None,
+            pdf_selection: None,
+            pdf_selecting: false,
             search_listener: None,
             place_kind: None,
             editing: None,
@@ -949,6 +975,8 @@ impl Canvas {
             st.doc = Some(open.model);
             st.pdf = open.pdf;
             st.page_texts.clear();
+            st.pdf_selection = None;
+            st.pdf_selecting = false;
             st.zoom = zoom;
             st.cache.clear();
             st.doc_epoch += 1;
@@ -1825,6 +1853,9 @@ impl Canvas {
 
     fn on_click(&self, n_press: i32, x: f64, y: f64, ctrl: bool) {
         self.area.grab_focus();
+        if !self.state.borrow().pdf_selecting {
+            self.clear_pdf_selection();
+        }
 
         // Drawing/erasing tools act via the drag gesture, not clicks.
         if matches!(self.state.borrow().tool, Tool::Pen | Tool::Marker | Tool::Shape | Tool::Eraser) {
@@ -2162,6 +2193,20 @@ impl Canvas {
                     return glib::Propagation::Stop;
                 }
             }
+            // Ctrl+C copies PDF text picked out with the Select tool; Escape
+            // lets it go.
+            if self.state.borrow().pdf_selection.is_some() {
+                if state.contains(gdk::ModifierType::CONTROL_MASK) && matches!(keyval, gdk::Key::c | gdk::Key::C) {
+                    if let Some(text) = self.pdf_selection_text() {
+                        self.area.clipboard().set_text(&text);
+                    }
+                    return glib::Propagation::Stop;
+                }
+                if keyval == gdk::Key::Escape {
+                    self.clear_pdf_selection();
+                    return glib::Propagation::Stop;
+                }
+            }
             // Ctrl+V with no text edit open pastes a clipboard image.
             if state.contains(gdk::ModifierType::CONTROL_MASK) && matches!(keyval, gdk::Key::v | gdk::Key::V) {
                 self.paste_from_clipboard();
@@ -2282,14 +2327,25 @@ impl Canvas {
     fn on_drag_begin(&self, x: f64, y: f64) {
         self.state.borrow_mut().drag_start = None;
 
-        // Drawing/erasing tools start their gesture here.
+        // The highlighter started on PDF text highlights that text, line by
+        // line (Alt draws freely instead).
         let tool = self.state.borrow().tool;
+        if tool == Tool::Marker && !self.state.borrow().alt && self.begin_pdf_selection(x, y, true) {
+            return;
+        }
+
+        // Drawing/erasing tools start their gesture here.
         if matches!(tool, Tool::Pen | Tool::Marker | Tool::Shape | Tool::Eraser) {
             self.begin_draw(tool, x, y);
             return;
         }
 
         if tool == Tool::Lasso && self.state.borrow().editing.is_none() {
+            // In Text mode the drag picks out PDF text.
+            if self.state.borrow().lasso_shape == LassoShape::Text {
+                self.begin_pdf_selection(x, y, false);
+                return;
+            }
             self.begin_lasso(x, y);
             return;
         }
@@ -2354,6 +2410,16 @@ impl Canvas {
     }
 
     fn on_drag_update(&self, offset_x: f64, offset_y: f64) {
+        // Picking out PDF text: extend it to the pointer.
+        if self.state.borrow().pdf_selecting {
+            let (x, y) = {
+                let st = self.state.borrow();
+                (st.draw_origin.0 + offset_x, st.draw_origin.1 + offset_y)
+            };
+            self.extend_pdf_selection(x, y);
+            return;
+        }
+
         // Drawing/erasing: the gesture owns the pointer while draw_op is active.
         if self.state.borrow().draw_op.is_some() {
             self.update_draw(offset_x, offset_y);
@@ -2549,7 +2615,7 @@ impl Canvas {
             let mut st = self.state.borrow_mut();
             st.lasso_selected = None;
             st.lasso_op = Some(match st.lasso_shape {
-                LassoShape::Rect => LassoOp::Rect { page, start: (lx, ly), current: (lx, ly) },
+                LassoShape::Rect | LassoShape::Text => LassoOp::Rect { page, start: (lx, ly), current: (lx, ly) },
                 LassoShape::Freeform => LassoOp::Freeform { page, points: vec![(lx, ly)] },
             });
         }
@@ -2962,6 +3028,97 @@ impl Canvas {
         self.state.borrow().search.as_ref().map(|s| s.query.clone())
     }
 
+    /// Starts picking out PDF text if (`x`, `y`) is on a character of a PDF
+    /// page; `highlight` for the highlighter. Returns whether it did.
+    fn begin_pdf_selection(&self, x: f64, y: f64, highlight: bool) -> bool {
+        let Some((page, lx, ly)) = self.page_hit(x, y) else {
+            return false;
+        };
+        let Some(text) = self.page_text(page) else {
+            return false;
+        };
+        let Some(at) = char_at(&text, lx, ly, true) else {
+            return false;
+        };
+        let mut st = self.state.borrow_mut();
+        st.pdf_selection = Some(PdfSelection { page, anchor: at, head: at, highlight });
+        st.pdf_selecting = true;
+        st.draw_origin = (x, y);
+        st.selected = None;
+        drop(st);
+        self.area.queue_draw();
+        true
+    }
+
+    /// Extends the PDF text being picked out to the character nearest
+    /// (`x`, `y`) on its page.
+    fn extend_pdf_selection(&self, x: f64, y: f64) {
+        let Some(selection) = self.state.borrow().pdf_selection else {
+            return;
+        };
+        let Some(text) = self.page_text(selection.page) else {
+            return;
+        };
+        let Some((lx, ly)) = self.clamped_local(selection.page, x, y) else {
+            return;
+        };
+        if let Some(head) = char_at(&text, lx, ly, false)
+            && let Some(sel) = self.state.borrow_mut().pdf_selection.as_mut()
+        {
+            sel.head = head;
+        }
+        self.area.queue_draw();
+    }
+
+    /// Ends the drag that picks out PDF text. A highlight turns into
+    /// highlighter strokes, one per line, and the text is let go; a plain
+    /// selection stays for copying.
+    fn end_pdf_selection(&self) {
+        let selection = {
+            let mut st = self.state.borrow_mut();
+            st.pdf_selecting = false;
+            st.pdf_selection
+        };
+        let Some(selection) = selection else {
+            return;
+        };
+        if !selection.highlight {
+            return;
+        }
+        self.state.borrow_mut().pdf_selection = None;
+        let Some(text) = self.page_text(selection.page) else {
+            return;
+        };
+        let (color, _) = {
+            let st = self.state.borrow();
+            (st.marker_color, st.marker_width)
+        };
+        let lines = line_boxes(&text.chars[selection.range()]);
+        if lines.is_empty() {
+            self.area.queue_draw();
+            return;
+        }
+        self.record_change();
+        for rect in lines {
+            self.push_annotation(selection.page, AnnotationKind::Stroke(highlight_stroke(rect, color)));
+        }
+        self.area.queue_draw();
+    }
+
+    /// The PDF text picked out with the Select tool, if any.
+    fn pdf_selection_text(&self) -> Option<String> {
+        let selection = self.state.borrow().pdf_selection?;
+        let text = self.page_text(selection.page)?;
+        let picked: String = text.chars.get(selection.range())?.iter().map(|(ch, _)| *ch).collect();
+        (!picked.trim().is_empty()).then_some(picked)
+    }
+
+    fn clear_pdf_selection(&self) {
+        if self.state.borrow_mut().pdf_selection.take().is_some() {
+            self.area.queue_draw();
+        }
+    }
+
     /// Gives the keyboard focus to the pages.
     pub fn focus(&self) {
         self.area.grab_focus();
@@ -3045,6 +3202,10 @@ impl Canvas {
 
 
     fn on_drag_end(&self) {
+        if self.state.borrow().pdf_selecting {
+            self.end_pdf_selection();
+            return;
+        }
         if self.state.borrow().draw_op.is_some() {
             self.finish_draw();
             return;
@@ -3805,6 +3966,9 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) {
         doc,
         pdf,
         search,
+        page_texts,
+        pdf_selection,
+        marker_color,
         zoom,
         cache,
         place_kind,
@@ -3864,6 +4028,11 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) {
             if let Some(search) = search.as_ref() {
                 draw_search_hits(ctx, search, i, z);
             }
+            if let Some(selection) = pdf_selection.filter(|s| s.page == i)
+                && let Some(text) = page_texts.get(&i)
+            {
+                draw_pdf_selection(ctx, text, &selection, *marker_color);
+            }
             let _ = ctx.restore();
         }
 
@@ -3893,6 +4062,48 @@ fn draw_search_hits(c: &cairo::Context, search: &Search, page: usize, zoom: f64)
             }
         }
     }
+}
+
+/// Shows PDF text being picked out: a highlight in the highlighter's
+/// color, a plain selection in a light blue.
+fn draw_pdf_selection(c: &cairo::Context, text: &PageText, selection: &PdfSelection, marker: Color) {
+    let Some(chars) = text.chars.get(selection.range()) else {
+        return;
+    };
+    if selection.highlight {
+        c.set_source_rgba(marker.r, marker.g, marker.b, marker.a);
+    } else {
+        c.set_source_rgba(0.22, 0.47, 0.95, 0.30);
+    }
+    for (x, y, w, h) in line_boxes(chars) {
+        c.rectangle(x, y, w, h);
+    }
+    let _ = c.fill();
+}
+
+/// The character of `text` at (`x`, `y`) on its page: with `exact`, only
+/// one whose box (give or take a point) holds the point; else the nearest,
+/// counting vertical distance three times so it keeps to the line.
+fn char_at(text: &PageText, x: f64, y: f64, exact: bool) -> Option<usize> {
+    let distance = |(x1, y1, x2, y2): (f64, f64, f64, f64)| {
+        let dx = (x1 - x).max(0.0).max(x - x2);
+        let dy = (y1 - y).max(0.0).max(y - y2);
+        dx + dy * 3.0
+    };
+    let real = text.chars.iter().enumerate().filter(|(_, (ch, (x1, y1, x2, y2)))| !ch.is_whitespace() && x2 > x1 && y2 > y1);
+    if exact {
+        real.filter(|(_, (_, b))| distance(*b) <= 1.0).min_by(|a, b| distance(a.1.1).total_cmp(&distance(b.1.1))).map(|(i, _)| i)
+    } else {
+        real.min_by(|a, b| distance(a.1.1).total_cmp(&distance(b.1.1))).map(|(i, _)| i)
+    }
+}
+
+/// A straight highlighter stroke over one line of text (`rect`): as tall
+/// as the line, its round ends reaching just past the text.
+fn highlight_stroke((x, y, w, h): Rect, color: Color) -> StrokeAnnotation {
+    let cy = y + h / 2.0;
+    let inset = (h / 4.0).min(w / 2.0);
+    StrokeAnnotation { points: vec![(x + inset, cy), (x + w - inset, cy)], color, width: h, pressures: Vec::new() }
 }
 
 /// Where `query` occurs in `text`, ignoring case and treating any run of
@@ -5686,6 +5897,26 @@ mod tests {
         assert_eq!(hits[0][1].1, 120.0);
         assert!(find_in_page_text(&text, "laplace").is_empty());
         assert!(find_in_page_text(&text, "   ").is_empty());
+    }
+
+    #[test]
+    fn characters_are_found_under_and_near_the_pointer() {
+        let text = page_text(&[("abc", 100.0), ("def", 120.0)]);
+        // Inside 'b' (x 20..30, y 100..112).
+        assert_eq!(char_at(&text, 25.0, 105.0, true), Some(1));
+        // Off to the right of the first line: nothing exact, but the
+        // nearest is the line's last character rather than the line below.
+        assert_eq!(char_at(&text, 80.0, 106.0, true), None);
+        assert_eq!(char_at(&text, 80.0, 106.0, false), Some(2));
+        // The line break between the lines is never picked.
+        assert_eq!(char_at(&text, 0.0, 0.0, false), Some(0));
+    }
+
+    #[test]
+    fn a_highlight_is_a_straight_stroke_as_tall_as_the_line() {
+        let stroke = highlight_stroke((10.0, 100.0, 60.0, 12.0), MARKER_COLOR);
+        assert_eq!(stroke.width, 12.0);
+        assert_eq!(stroke.points, vec![(13.0, 106.0), (67.0, 106.0)]);
     }
 
     #[test]

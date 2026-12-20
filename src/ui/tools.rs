@@ -547,12 +547,12 @@ fn stroke_preview(look: impl Fn() -> (Color, f64) + 'static) -> gtk::DrawingArea
 fn select_page(canvas: &Canvas, refreshers: &Refreshers) -> gtk::Box {
     let page = page_box();
 
-    let initial = if canvas.lasso_shape() == LassoShape::Freeform { 1 } else { 0 };
+    // Text: a drag picks out PDF text to copy (Ctrl+C) instead of objects.
+    const SHAPES: [LassoShape; 3] = [LassoShape::Rect, LassoShape::Freeform, LassoShape::Text];
+    let initial = SHAPES.iter().position(|s| *s == canvas.lasso_shape()).unwrap_or(0);
     let (modes, _) = {
         let canvas = canvas.clone();
-        segmented(&["Rectangle", "Freeform"], initial, move |i| {
-            canvas.set_lasso_shape(if i == 1 { LassoShape::Freeform } else { LassoShape::Rect });
-        })
+        segmented(&["Rectangle", "Freeform", "Text"], initial, move |i| canvas.set_lasso_shape(SHAPES[i]))
     };
     page.append(&modes);
 
