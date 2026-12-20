@@ -3603,7 +3603,7 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) {
 }
 
 /// Draws the snap grid over a page (page-point coordinates, context scaled
-/// to `zoom`): hairlines in a cool tone that reads apart from a page's own
+/// to `zoom`): faint red hairlines that read apart from a page's own
 /// ruling. Left out where its lines would be packed too tightly to see.
 fn draw_snap_grid(c: &cairo::Context, grid: &SnapGrid, pw: f64, ph: f64, zoom: f64) {
     let size = grid.size.clamp(SnapGrid::MIN_SIZE, SnapGrid::MAX_SIZE);
@@ -3611,7 +3611,7 @@ fn draw_snap_grid(c: &cairo::Context, grid: &SnapGrid, pw: f64, ph: f64, zoom: f
         return;
     }
     let first = grid.offset.rem_euclid(size);
-    c.set_source_rgba(0.26, 0.47, 0.86, 0.28);
+    c.set_source_rgba(0.88, 0.18, 0.18, 0.32);
     c.set_line_width(1.0 / zoom);
     let mut x = first;
     while x <= pw {
