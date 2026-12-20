@@ -57,6 +57,7 @@ mod tests {
                     kind: PageKind::Pdf { page_index: 0, source: 0, turns: 0 },
                     width: 595.0,
                     height: 842.0,
+                    margins: Margins::default(),
                     annotations: vec![Annotation {
                         id: Uuid::new_v4(),
                         kind: AnnotationKind::Text(TextAnnotation {
@@ -78,6 +79,7 @@ mod tests {
                     },
                     width: 595.0,
                     height: 842.0,
+                    margins: Margins::default(),
                     annotations: vec![],
                 },
             ],

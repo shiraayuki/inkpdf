@@ -45,6 +45,8 @@ pub struct AppSettings {
     pub pressure_enabled: bool,
     /// Whether a finger on a touchscreen draws (else it scrolls).
     pub touch_draws: bool,
+    /// Whether a page grows to take strokes written past its edge.
+    pub grow_pages: bool,
     /// Whether the snap grid is drawn over the pages.
     pub show_grid: bool,
     /// Rectangles and ellipses are drawn as squares and circles.
@@ -81,6 +83,7 @@ impl Default for AppSettings {
             snap_offset: 0.0,
             straighten_lines: true,
             pressure_enabled: false,
+            grow_pages: true,
             touch_draws: false,
             show_grid: false,
             shape_regular: false,

@@ -538,6 +538,11 @@ impl SettingsTab {
         let touch = adw::ActionRow::builder().title("Touch").build();
         touch.add_suffix(&touch_choice);
         pen.add(&touch);
+        let grow = {
+            let canvas = canvas.clone();
+            switch_row("Grow pages while writing", canvas.grow_pages(), move |on| canvas.set_grow_pages(on))
+        };
+        pen.add(&grow);
         page.add(&pen);
 
         // --- Selection
@@ -615,6 +620,7 @@ impl SettingsTab {
                 let grid = canvas.snap_grid();
                 touching.set_active(canvas.select_touching());
                 pressure.set_active(canvas.pressure_enabled());
+                grow.set_active(canvas.grow_pages());
                 snap.set_active(grid.enabled);
                 show.set_active(canvas.show_grid());
                 size.set_value(grid.size);
@@ -932,6 +938,7 @@ fn show_page_menu(canvas: &Canvas, anchor: &gtk::Button, index: usize) {
             ("Duplicate", true, action(|c, i| c.duplicate_page(i))),
             ("Rotate clockwise", true, action(|c, i| c.rotate_page(i, true))),
             ("Rotate counterclockwise", true, action(|c, i| c.rotate_page(i, false))),
+            ("Remove extra space", canvas.page_has_margins(index), action(|c, i| c.trim_margins(i))),
             ("Delete", count > 1, action(|c, i| c.remove_page(i))),
         ],
     );

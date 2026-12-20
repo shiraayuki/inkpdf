@@ -41,6 +41,7 @@ impl OpenDocument {
                     kind: PageKind::Pdf { page_index: i, source: 0, turns: 0 },
                     width: w,
                     height: h,
+                    margins: document::Margins::default(),
                     annotations: Vec::new(),
                 }
             })

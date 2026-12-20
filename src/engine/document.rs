@@ -228,13 +228,50 @@ pub struct Annotation {
     pub kind: AnnotationKind,
 }
 
+/// Room added around a page's background (its PDF page, or its paper as
+/// first sized), in points, to write beside or below it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct Margins {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+
+impl Margins {
+    pub fn is_zero(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The margins of the page turned a quarter turn.
+    pub fn turned(self, clockwise: bool) -> Self {
+        let Self { left, top, right, bottom } = self;
+        if clockwise {
+            Self { left: bottom, top: left, right: top, bottom: right }
+        } else {
+            Self { left: top, top: right, right: bottom, bottom: left }
+        }
+    }
+}
+
 /// A page in the document. Coordinates/sizes are in PDF points.
+/// `width`/`height` are the whole page, margins included.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Page {
     pub kind: PageKind,
     pub width: f64,
     pub height: f64,
     pub annotations: Vec<Annotation>,
+    #[serde(default, skip_serializing_if = "Margins::is_zero")]
+    pub margins: Margins,
+}
+
+impl Page {
+    /// Where the background sits on the page: (x, y, width, height).
+    pub fn background_rect(&self) -> (f64, f64, f64, f64) {
+        let Margins { left, top, right, bottom } = self.margins;
+        (left, top, (self.width - left - right).max(1.0), (self.height - top - bottom).max(1.0))
+    }
 }
 
 /// The imported PDF, embedded so a saved document stays self-contained.
@@ -292,6 +329,7 @@ impl Document {
             kind: PageKind::Pdf { page_index, source, turns: 0 },
             width,
             height,
+            margins: Margins::default(),
             annotations: Vec::new(),
         });
         self.pages.splice(at..at, pages);
@@ -310,6 +348,7 @@ impl Document {
             kind: PageKind::Blank { color, pattern, pattern_spacing },
             width,
             height,
+            margins: Margins::default(),
             annotations: Vec::new(),
         };
         self.pages.insert(at.min(self.pages.len()), page);
@@ -386,6 +425,18 @@ mod tests {
         let loaded: Document = serde_json::from_str(old).unwrap();
         assert_eq!(loaded.pages[0].kind, PageKind::Pdf { page_index: 3, source: 0, turns: 0 });
         assert!(loaded.extra_sources.is_empty());
+        assert!(loaded.pages[0].margins.is_zero());
+    }
+
+    #[test]
+    fn margins_turn_with_the_page_and_are_left_out_when_none() {
+        let m = Margins { left: 1.0, top: 2.0, right: 3.0, bottom: 4.0 };
+        // Turned clockwise, the bottom margin ends up on the left.
+        assert_eq!(m.turned(true), Margins { left: 4.0, top: 1.0, right: 2.0, bottom: 3.0 });
+        assert_eq!(m.turned(true).turned(false), m);
+        let mut doc = Document::new();
+        doc.insert_blank_page(0, 100.0, 100.0, Color::WHITE, PagePattern::Plain, 20.0);
+        assert!(!serde_json::to_string(&doc).unwrap().contains("margins"));
     }
 }
 

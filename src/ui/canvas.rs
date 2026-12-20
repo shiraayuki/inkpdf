@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::engine::OpenDocument;
 use crate::engine::document::{
-    A4, Annotation, AnnotationKind, Color, DEFAULT_PATTERN_SPACING, Document, ImageAnnotation,
+    A4, Annotation, AnnotationKind, Color, DEFAULT_PATTERN_SPACING, Document, ImageAnnotation, Margins,
     LatexAnnotation, MarkdownAnnotation, Page, PageKind, PagePattern, PdfSource, ShapeAnnotation,
     ShapeKind, StrokeAnnotation, TextAnnotation, TextRun, TextStyle,
 };
@@ -505,6 +505,59 @@ struct Search {
 /// An (x, y, width, height) box in page points.
 type Rect = (f64, f64, f64, f64);
 
+/// What a page's text boxes depend on: its PDF (source, page index), how
+/// it is turned, and where its background sits (left and top margin, as
+/// bits).
+type TextKey = (usize, usize, usize, u64, u64);
+
+fn text_key(page: &Page) -> Option<TextKey> {
+    let PageKind::Pdf { page_index, source, turns } = page.kind else {
+        return None;
+    };
+    Some((source, page_index, turns, page.margins.left.to_bits(), page.margins.top.to_bits()))
+}
+
+/// Gives `page` the margins `margins`, keeping its background's size.
+fn set_margins(page: &mut Page, margins: Margins) {
+    let (_, _, bw, bh) = page.background_rect();
+    page.width = bw + margins.left + margins.right;
+    page.height = bh + margins.top + margins.bottom;
+    page.margins = margins;
+}
+
+/// The margins `page` needs to reach (`right`, `bottom`) in page points,
+/// growing its right and bottom margins; `None` if it already does.
+fn grown_margins(page: &Page, (right, bottom): (f64, f64)) -> Option<Margins> {
+    let mut margins = page.margins;
+    if right > page.width {
+        margins.right += right - page.width;
+    }
+    if bottom > page.height {
+        margins.bottom += bottom - page.height;
+    }
+    (margins != page.margins).then_some(margins)
+}
+
+/// The smallest margins `page` can have with all its annotations still on
+/// it: the right and bottom ones shrink only as far as its content allows
+/// (left and top stay).
+fn least_margins(page: &Page) -> Margins {
+    let (bx, by, bw, bh) = page.background_rect();
+    let (mut right, mut bottom) = (bx + bw, by + bh);
+    for annotation in &page.annotations {
+        let (x, y, w, h) = annotation_bounds(&annotation.kind);
+        // A line's bounds run along its middle; its ink reaches further.
+        let ink = match &annotation.kind {
+            AnnotationKind::Stroke(s) => s.width / 2.0,
+            AnnotationKind::Shape(s) => s.width / 2.0,
+            _ => 0.0,
+        };
+        right = right.max(x + w + ink);
+        bottom = bottom.max(y + h + ink);
+    }
+    Margins { right: (right - bx - bw).min(page.margins.right).max(0.0), bottom: (bottom - by - bh).min(page.margins.bottom).max(0.0), ..page.margins }
+}
+
 /// An entry of the document's table of contents: how deep it is nested,
 /// its title, the page of the document it leads to if any, and where on
 /// that page (points from its top) if known.
@@ -532,6 +585,25 @@ struct CropOp {
     /// when it began.
     drag: Option<(usize, Rect)>,
 }
+
+/// A drag on a page's edge: which page and edges, the margins when it
+/// began, how far they may shrink (the page's content must still fit),
+/// and the pages before it (for the undo step).
+struct EdgeDrag {
+    page: usize,
+    right: bool,
+    bottom: bool,
+    start: Margins,
+    least: (f64, f64),
+    before: Vec<Page>,
+}
+
+/// How far past a page's right or bottom edge a press grabs it (pixels).
+const EDGE_GRAB: f64 = 10.0;
+/// How far past a page's edge a stroke may run, to grow the page (points).
+const GROW_REACH: f64 = 400.0;
+/// Room left beyond a stroke that grew a page (points).
+const GROW_PAD: f64 = 24.0;
 
 /// `CropOp::drag` moving the whole kept box.
 const CROP_MOVE: usize = 8;
@@ -564,7 +636,7 @@ struct State {
     pdf: Option<PdfDocument>,
     /// The text of PDF pages read so far, by (source, page index, quarter
     /// turns), the boxes turned with the page; cleared with the document.
-    page_texts: HashMap<(usize, usize, usize), Rc<PageText>>,
+    page_texts: HashMap<TextKey, Rc<PageText>>,
     search: Option<Search>,
     crop: Option<CropOp>,
     /// The tables of contents of the embedded PDFs read so far, by source.
@@ -644,6 +716,13 @@ struct State {
     straighten: bool,
     /// Whether pen strokes follow the stylus pressure (off: even width).
     pressure_enabled: bool,
+    /// Whether a page grows to take strokes written past its edge.
+    grow_pages: bool,
+    /// Whether the pointer is just past a page's edge (showing a resize
+    /// cursor).
+    hover_edge: bool,
+    /// A drag on a page's right or bottom edge that changes its margins.
+    edge_drag: Option<EdgeDrag>,
     /// Whether a finger on a touchscreen draws like the stylus (true) or
     /// scrolls the pages (false - then only the stylus and mouse draw).
     touch_draws: bool,
@@ -830,6 +909,9 @@ impl Canvas {
             snap: SnapGrid::default(),
             straighten: true,
             pressure_enabled: false,
+            grow_pages: true,
+            hover_edge: false,
+            edge_drag: None,
             pressure: 1.0,
             touch_draws: false,
             pinch_base: 1.0,
@@ -1502,6 +1584,120 @@ impl Canvas {
         self.state.borrow().show_grid
     }
 
+    pub fn grow_pages(&self) -> bool {
+        self.state.borrow().grow_pages
+    }
+
+    /// Whether a page grows (to the right and down) to take a stroke
+    /// written past its edge.
+    pub fn set_grow_pages(&self, grow: bool) {
+        self.state.borrow_mut().grow_pages = grow;
+    }
+
+    /// Whether page `index` has room added around its background.
+    pub fn page_has_margins(&self, index: usize) -> bool {
+        self.state.borrow().doc.as_ref().and_then(|d| d.pages.get(index)).is_some_and(|p| !p.margins.is_zero())
+    }
+
+    /// Takes the room added around page `index` back in, as far as its
+    /// content allows (one undo step).
+    pub fn trim_margins(&self, index: usize) {
+        let Some(page) = self.page_snapshot(index) else {
+            return;
+        };
+        if page.margins.is_zero() {
+            return;
+        }
+        let trimmed = least_margins(&page);
+        if trimmed == page.margins {
+            return;
+        }
+        self.cancel_editing();
+        self.record_change();
+        if let Some(p) = self.state.borrow_mut().doc.as_mut().and_then(|d| d.pages.get_mut(index)) {
+            set_margins(p, trimmed);
+        }
+        self.state.borrow_mut().cache.clear();
+        self.update_layout();
+        self.pages_rearranged();
+    }
+
+    /// The page edge (right, bottom or their corner) a press at (`x`, `y`)
+    /// would grab: within `EDGE_GRAB` pixels outside it.
+    fn edge_at(&self, x: f64, y: f64) -> Option<(usize, bool, bool)> {
+        let st = self.state.borrow();
+        let doc = st.doc.as_ref()?;
+        let (z, width) = (st.zoom, self.area.width() as f64);
+        let mut top = PAGE_GAP;
+        for (i, page) in doc.pages.iter().enumerate() {
+            let (pw, ph) = (page.width * z, page.height * z);
+            let left = (width - pw) / 2.0;
+            let (right, bottom) = (left + pw, top + ph);
+            let near_right = x >= right && x <= right + EDGE_GRAB && y >= top && y <= bottom + EDGE_GRAB;
+            let near_bottom = y >= bottom && y <= bottom + EDGE_GRAB && x >= left && x <= right + EDGE_GRAB;
+            if near_right || near_bottom {
+                return Some((i, near_right, near_bottom));
+            }
+            top = bottom + PAGE_GAP;
+        }
+        None
+    }
+
+    /// Starts dragging a page's edge, if (`x`, `y`) grabs one.
+    fn begin_edge_drag(&self, x: f64, y: f64) -> bool {
+        let Some((page, right, bottom)) = self.edge_at(x, y) else {
+            return false;
+        };
+        let mut st = self.state.borrow_mut();
+        let Some(doc) = st.doc.as_ref() else {
+            return false;
+        };
+        let p = &doc.pages[page];
+        let least = least_margins(p);
+        let drag = EdgeDrag { page, right, bottom, start: p.margins, least: (least.right, least.bottom), before: doc.pages.clone() };
+        st.edge_drag = Some(drag);
+        st.draw_origin = (x, y);
+        true
+    }
+
+    /// Follows a page-edge drag: the right edge stays under the pointer
+    /// (pages are centered, so it moves half as far as the page widens).
+    fn update_edge_drag(&self, offset_x: f64, offset_y: f64) {
+        {
+            let mut st = self.state.borrow_mut();
+            let z = st.zoom;
+            let State { edge_drag, doc, cache, .. } = &mut *st;
+            let (Some(drag), Some(doc)) = (edge_drag.as_ref(), doc.as_mut()) else {
+                return;
+            };
+            let mut margins = drag.start;
+            if drag.right {
+                margins.right = (drag.start.right + 2.0 * offset_x / z).max(drag.least.0);
+            }
+            if drag.bottom {
+                margins.bottom = (drag.start.bottom + offset_y / z).max(drag.least.1);
+            }
+            if let Some(page) = doc.pages.get_mut(drag.page) {
+                set_margins(page, margins);
+            }
+            cache.remove(&drag.page);
+        }
+        self.update_layout();
+    }
+
+    /// Ends a page-edge drag (one undo step, if anything changed).
+    fn end_edge_drag(&self) {
+        let Some(drag) = self.state.borrow_mut().edge_drag.take() else {
+            return;
+        };
+        let changed = self.state.borrow().doc.as_ref().is_some_and(|d| d.pages != drag.before);
+        if changed {
+            self.state.borrow_mut().history.record(drag.before);
+            self.pages_rearranged();
+        }
+        self.area.queue_draw();
+    }
+
     /// Whether the snap grid is drawn over the pages. Only on screen: it is
     /// never part of thumbnails, saved files or exports.
     pub fn set_show_grid(&self, show: bool) {
@@ -1741,6 +1937,7 @@ impl Canvas {
                     *turns = (*turns + if clockwise { 1 } else { 3 }) % 4;
                 }
                 (page.width, page.height) = (h, w);
+                page.margins = page.margins.turned(clockwise);
             }
             st.selected = None;
             st.lasso_selected = None;
@@ -2504,6 +2701,12 @@ impl Canvas {
             return;
         }
 
+        // Just past a page's right or bottom edge, a drag resizes the room
+        // around it.
+        if self.state.borrow().editing.is_none() && self.begin_edge_drag(x, y) {
+            return;
+        }
+
         // The highlighter started on PDF text highlights that text, line by
         // line (Alt draws freely instead).
         let tool = self.state.borrow().tool;
@@ -2587,6 +2790,10 @@ impl Canvas {
     }
 
     fn on_drag_update(&self, offset_x: f64, offset_y: f64) {
+        if self.state.borrow().edge_drag.is_some() {
+            self.update_edge_drag(offset_x, offset_y);
+            return;
+        }
         if self.state.borrow().crop.as_ref().is_some_and(|op| op.drag.is_some()) {
             self.update_crop_drag(offset_x, offset_y);
             return;
@@ -2830,6 +3037,26 @@ impl Canvas {
     /// Shows what a drag starting under the pointer would do to the
     /// selection: resize it (on a corner handle) or move it.
     fn on_hover(&self, x: f64, y: f64) {
+        // Just past a page's right or bottom edge: it can be dragged.
+        if self.state.borrow().edge_drag.is_none() && self.state.borrow().draw_op.is_none() {
+            let edge = self.edge_at(x, y).map(|(_, right, bottom)| match (right, bottom) {
+                (true, true) => "nwse-resize",
+                (true, false) => "ew-resize",
+                _ => "ns-resize",
+            });
+            let on_edge = edge.is_some();
+            if on_edge != self.state.borrow().hover_edge {
+                self.state.borrow_mut().hover_edge = on_edge;
+                if on_edge {
+                    self.area.set_cursor_from_name(edge);
+                } else {
+                    self.update_cursor();
+                }
+            }
+            if on_edge {
+                return;
+            }
+        }
         {
             let st = self.state.borrow();
             if st.tool != Tool::Lasso || st.lasso_op.is_some() || st.editing.is_some() {
@@ -3132,25 +3359,23 @@ impl Canvas {
 
     /// The text of page `index` if it is a PDF page (read once, then kept).
     pub fn page_text(&self, index: usize) -> Option<Rc<PageText>> {
-        let (key, size) = {
+        let (key, (bx, by, bw, bh)) = {
             let st = self.state.borrow();
             let page = st.doc.as_ref()?.pages.get(index)?;
-            let PageKind::Pdf { page_index, source, turns } = page.kind else {
-                return None;
-            };
-            ((source, page_index, turns), (page.width, page.height))
+            (text_key(page)?, page.background_rect())
         };
         if let Some(text) = self.state.borrow().page_texts.get(&key) {
             return Some(text.clone());
         }
-        let (source, page_index, turns) = key;
+        let (source, page_index, turns, ..) = key;
         let mut text = self.state.borrow().pdf.as_ref()?.page_text(source, page_index).ok()?;
-        // The boxes come in the unturned page's points.
-        let unturned = if turns % 2 == 1 { (size.1, size.0) } else { size };
+        // The boxes come in the unturned PDF page's points; it sits inside
+        // the page's margins.
+        let unturned = if turns % 2 == 1 { (bh, bw) } else { (bw, bh) };
         for (_, (x1, y1, x2, y2)) in &mut text.chars {
             let a = turn_point(turns, unturned, (*x1, *y1));
             let b = turn_point(turns, unturned, (*x2, *y2));
-            (*x1, *y1, *x2, *y2) = (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
+            (*x1, *y1, *x2, *y2) = (a.0.min(b.0) + bx, a.1.min(b.1) + by, a.0.max(b.0) + bx, a.1.max(b.1) + by);
         }
         let text = Rc::new(text);
         self.state.borrow_mut().page_texts.insert(key, text.clone());
@@ -3187,11 +3412,13 @@ impl Canvas {
             let Some(doc) = st.doc.as_ref() else {
                 return Vec::new();
             };
-            // Where each PDF page is shown first, and whether turned.
-            let mut where_shown: HashMap<(usize, usize), (usize, bool)> = HashMap::new();
+            // Where each PDF page is shown first, and where its top is on
+            // that page (none when turned: its top edge is elsewhere).
+            let mut where_shown: HashMap<(usize, usize), (usize, Option<f64>)> = HashMap::new();
             for (i, page) in doc.pages.iter().enumerate() {
                 if let PageKind::Pdf { page_index, source, turns } = page.kind {
-                    where_shown.entry((source, page_index)).or_insert((i, turns != 0));
+                    let top = (turns == 0).then_some(page.margins.top);
+                    where_shown.entry((source, page_index)).or_insert((i, top));
                 }
             }
             let names: Vec<String> = doc.sources().map(|s| s.name.clone()).collect();
@@ -3215,8 +3442,7 @@ impl Canvas {
                     depth: entry.depth + usize::from(nest),
                     title: entry.title.clone(),
                     page: shown.map(|(i, _)| i),
-                    // On a turned page the PDF's top edge is somewhere else.
-                    top: entry.top.filter(|_| shown.is_some_and(|(_, turned)| !turned)),
+                    top: entry.top.zip(shown.and_then(|(_, top)| top)).map(|(y, top)| y + top),
                 }
             }));
         }
@@ -3630,6 +3856,10 @@ impl Canvas {
 
 
     fn on_drag_end(&self) {
+        if self.state.borrow().edge_drag.is_some() {
+            self.end_edge_drag();
+            return;
+        }
         if let Some(op) = self.state.borrow_mut().crop.as_mut() {
             op.drag = None;
             return;
@@ -3775,7 +4005,7 @@ impl Canvas {
         match act {
             Act::Stroke(page) => {
                 let pressure = self.state.borrow().pressure;
-                if let Some((lx, ly)) = self.clamped_local(page, wx, wy)
+                if let Some((lx, ly)) = self.stroke_local(page, wx, wy)
                     && let Some(Draw::Stroke { points, pressures, model, .. }) =
                         self.state.borrow_mut().draw_op.as_mut()
                 {
@@ -3820,6 +4050,18 @@ impl Canvas {
         let (lx, ly) = self.page_local(page, wx, wy)?;
         let (pw, ph) = self.page_size(page)?;
         Some((lx.clamp(0.0, pw), ly.clamp(0.0, ph)))
+    }
+
+    /// Where a stroke on `page` goes at widget point (`wx`, `wy`): kept on
+    /// the page, except that with growing pages on it may run a way past
+    /// the right and bottom edges (the page grows to take it).
+    fn stroke_local(&self, page: usize, wx: f64, wy: f64) -> Option<(f64, f64)> {
+        if !self.state.borrow().grow_pages {
+            return self.clamped_local(page, wx, wy);
+        }
+        let (lx, ly) = self.page_local(page, wx, wy)?;
+        let (pw, ph) = self.page_size(page)?;
+        Some((lx.clamp(0.0, pw + GROW_REACH), ly.clamp(0.0, ph + GROW_REACH)))
     }
 
     /// Removes strokes/shapes on `page` within the eraser radius of the point.
@@ -3879,6 +4121,21 @@ impl Canvas {
                     pressures.clear();
                 }
                 self.record_change();
+                // A stroke written past the page's right or bottom edge
+                // makes room for itself (the same undo step).
+                if self.state.borrow().grow_pages {
+                    let (x, y, w, h) = bounds_of_points(&points);
+                    let reach = width / 2.0 + GROW_PAD;
+                    let mut st = self.state.borrow_mut();
+                    if let Some(p) = st.doc.as_mut().and_then(|d| d.pages.get_mut(page))
+                        && let Some(margins) = grown_margins(p, (x + w + reach, y + h + reach))
+                    {
+                        set_margins(p, margins);
+                        st.cache.remove(&page);
+                        drop(st);
+                        self.update_layout();
+                    }
+                }
                 self.push_annotation(page, AnnotationKind::Stroke(StrokeAnnotation { points, color, width, pressures }));
             }
             Draw::Shape { page, shape, start, end, color, width, .. } => {
@@ -4465,8 +4722,8 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) {
                 draw_crop(ctx, op, z);
             }
             if let Some(selection) = pdf_selection.filter(|s| s.page == i)
-                && let PageKind::Pdf { page_index, source, turns } = page.kind
-                && let Some(text) = page_texts.get(&(source, page_index, turns))
+                && let Some(key) = text_key(page)
+                && let Some(text) = page_texts.get(&key)
             {
                 draw_pdf_selection(ctx, text, &selection, *marker_color);
             }
@@ -4811,16 +5068,42 @@ fn page_surface(
                 // for any reason - e.g. a malformed page).
                 c.set_source_rgb(1.0, 1.0, 1.0);
                 let _ = c.paint();
-                // A turned page is rendered unturned, then painted turned.
-                let (rw, rh) = if turns % 2 == 1 { (ph, pw) } else { (pw, ph) };
+                // The PDF page sits inside the margins. A turned page is
+                // rendered unturned, then painted turned.
+                let (bx, by, bw, bh) = page.background_rect();
+                let (bw_px, bh_px) = ((bw * zoom).round() as i32, (bh * zoom).round() as i32);
+                let (rw, rh) = if turns % 2 == 1 { (bh_px, bw_px) } else { (bw_px, bh_px) };
                 if let Some(pdf) = pdf
                     && let Ok(rendered) = pdf.render_page_argb(*source, *page_index, rw, rh, zoom)
                 {
                     let _ = c.save();
-                    turn_context(&c, *turns, pw as f64, ph as f64);
+                    c.translate((bx * zoom).round(), (by * zoom).round());
+                    turn_context(&c, *turns, bw_px as f64, bh_px as f64);
                     let _ = c.set_source_surface(&rendered, 0.0, 0.0);
                     let _ = c.paint();
                     let _ = c.restore();
+                }
+                // Where the PDF page ends and the added room begins: a
+                // dashed line along each edge that has room beyond it.
+                if !page.margins.is_zero() {
+                    let (x0, y0) = ((bx * zoom).round() + 0.5, (by * zoom).round() + 0.5);
+                    let (x1, y1) = (x0 + bw_px as f64 - 1.0, y0 + bh_px as f64 - 1.0);
+                    let m = page.margins;
+                    let edges = [
+                        (m.left > 0.0, (x0, y0), (x0, y1)),
+                        (m.top > 0.0, (x0, y0), (x1, y0)),
+                        (m.right > 0.0, (x1, y0), (x1, y1)),
+                        (m.bottom > 0.0, (x0, y1), (x1, y1)),
+                    ];
+                    for (_, (ax, ay), (ex, ey)) in edges.into_iter().filter(|(on, ..)| *on) {
+                        c.move_to(ax, ay);
+                        c.line_to(ex, ey);
+                    }
+                    c.set_source_rgba(0.0, 0.0, 0.0, 0.18);
+                    c.set_line_width(1.0);
+                    c.set_dash(&[4.0, 4.0], 0.0);
+                    let _ = c.stroke();
+                    c.set_dash(&[], 0.0);
                 }
                 // The worker's raster is already at pixel size; everything
                 // drawn after it (the annotations) is in page points.
@@ -4877,8 +5160,10 @@ pub(crate) fn render_document_to_pdf_local(doc: &Document, path: &std::path::Pat
                 c.set_source_rgb(1.0, 1.0, 1.0);
                 c.paint()?;
                 if let Some(poppler_page) = poppler_docs.get(*source).and_then(|d| d.page(*page_index as i32)) {
+                    let (bx, by, bw, bh) = page.background_rect();
                     c.save()?;
-                    turn_context(&c, *turns, page.width, page.height);
+                    c.translate(bx, by);
+                    turn_context(&c, *turns, bw, bh);
                     poppler_page.render(&c);
                     c.restore()?;
                 }
@@ -6665,6 +6950,73 @@ mod tests {
     }
 
     #[test]
+    fn a_page_grows_for_a_stroke_and_shrinks_back_only_to_its_content() {
+        let mut page = a4_page();
+        // Reaching 100 pt past the right edge and 50 below the bottom.
+        let grown = grown_margins(&page, (A4.0 + 100.0, A4.1 + 50.0)).unwrap();
+        assert_eq!((grown.right, grown.bottom), (100.0, 50.0));
+        set_margins(&mut page, grown);
+        assert_eq!((page.width, page.height), (A4.0 + 100.0, A4.1 + 50.0));
+        assert_eq!(page.background_rect(), (0.0, 0.0, A4.0, A4.1));
+        // Already big enough: no change.
+        assert_eq!(grown_margins(&page, (10.0, 10.0)), None);
+        // With a stroke out to 60 pt past the old edge, it can shrink to
+        // there but no further; with nothing out there, all the way.
+        assert_eq!(least_margins(&page).right, 0.0);
+        page.annotations.push(Annotation {
+            id: Uuid::new_v4(),
+            kind: AnnotationKind::Stroke(StrokeAnnotation {
+                points: vec![(A4.0 - 10.0, 100.0), (A4.0 + 60.0, 100.0)],
+                color: Color::BLACK,
+                width: 2.0,
+                pressures: Vec::new(),
+            }),
+        });
+        // (and the line's ink, a point beyond its middle).
+        let least = least_margins(&page);
+        assert_eq!((least.right, least.bottom), (61.0, 0.0));
+    }
+
+    #[test]
+    fn a_pdf_page_with_margins_exports_with_its_pdf_inside_them() {
+        // A 100 x 100 pt PDF page, black all over, with 50 pt of room to the
+        // right and below.
+        let path = std::env::temp_dir().join(format!("inkpdf-margin-test-{}.pdf", Uuid::new_v4()));
+        {
+            let surface = cairo::PdfSurface::new(100.0, 100.0, &path).unwrap();
+            let c = cairo::Context::new(&surface).unwrap();
+            c.paint().unwrap();
+            c.show_page().unwrap();
+            surface.finish();
+        }
+        let source: std::sync::Arc<[u8]> = std::fs::read(&path).unwrap().into();
+        let mut doc = Document::new();
+        doc.add_source(PdfSource { name: "margin.pdf".into(), bytes: source });
+        let mut page = Page {
+            kind: PageKind::Pdf { page_index: 0, source: 0, turns: 0 },
+            width: 100.0,
+            height: 100.0,
+            annotations: Vec::new(),
+            margins: Margins::default(),
+        };
+        set_margins(&mut page, Margins { left: 0.0, top: 0.0, right: 50.0, bottom: 50.0 });
+        doc.pages.push(page);
+        render_document_to_pdf_local(&doc, &path).expect("export should succeed");
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+
+        let pdf = PdfDocument::from_bytes(bytes.into()).unwrap();
+        assert_eq!(pdf.page_size(0), (150.0, 150.0));
+        let mut surface = pdf.render_page_argb(0, 0, 150, 150, 1.0).unwrap();
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let dark = |x: usize, y: usize| data[y * stride + x * 4] < 0x80;
+        assert!(dark(50, 50), "the PDF page keeps its place");
+        assert!(!dark(125, 50) && !dark(50, 125), "the room around it is blank");
+    }
+
+    #[test]
     fn search_finds_every_occurrence() {
         let text = page_text(&[("abab ab", 10.0)]);
         assert_eq!(find_in_page_text(&text, "ab").len(), 3);
@@ -6749,6 +7101,7 @@ mod tests {
             },
             width: A4.0,
             height: A4.1,
+            margins: Margins::default(),
             annotations: vec![],
         }
     }
@@ -6963,6 +7316,7 @@ mod tests {
             kind: PageKind::Pdf { page_index: 0, source: 0, turns: 0 },
             width: 200.0,
             height: 200.0,
+            margins: Margins::default(),
             annotations: vec![Annotation {
                 id: Uuid::new_v4(),
                 kind: AnnotationKind::Shape(ShapeAnnotation {
@@ -7380,6 +7734,7 @@ mod tests {
             kind: PageKind::Pdf { page_index: 0, source: 0, turns: 1 },
             width: 200.0,
             height: 100.0,
+            margins: Margins::default(),
             annotations: Vec::new(),
         });
         render_document_to_pdf_local(&doc, &path).expect("export should succeed");

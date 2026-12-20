@@ -400,6 +400,7 @@ impl WindowUi {
             snap_offset: grid.offset,
             straighten_lines: self.canvas.straighten(),
             pressure_enabled: self.canvas.pressure_enabled(),
+            grow_pages: self.canvas.grow_pages(),
             touch_draws: self.canvas.touch_draws(),
             show_grid: self.canvas.show_grid(),
             shape_regular: self.canvas.shape_regular(),
@@ -810,6 +811,7 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
     canvas.set_snap_grid(SnapGrid { enabled: saved.snap_enabled, size: saved.snap_size, offset: saved.snap_offset });
     canvas.set_straighten(saved.straighten_lines);
     canvas.set_pressure_enabled(saved.pressure_enabled);
+    canvas.set_grow_pages(saved.grow_pages);
     canvas.set_touch_draws(saved.touch_draws);
     canvas.set_show_grid(saved.show_grid);
     canvas.set_shape_regular(saved.shape_regular);
