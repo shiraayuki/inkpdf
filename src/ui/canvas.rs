@@ -18,7 +18,7 @@ use crate::engine::document::{
     LatexAnnotation, MarkdownAnnotation, Page, PageKind, PagePattern, PdfSource, ShapeAnnotation,
     ShapeKind, StrokeAnnotation, TextAnnotation, TextRun, TextStyle,
 };
-use crate::engine::pdf::PdfDocument;
+use crate::engine::pdf::{PageText, PdfDocument};
 
 const PAGE_GAP: f64 = 16.0;
 const MIN_ZOOM: f64 = 0.1;
@@ -494,9 +494,26 @@ struct Overlay<'a> {
     lasso_op: Option<&'a LassoOp>,
 }
 
+/// A search through the document's PDF text: every hit (its page and the
+/// boxes it covers, one per line it runs over) and which one is current.
+struct Search {
+    query: String,
+    hits: Vec<(usize, Vec<Rect>)>,
+    current: usize,
+}
+
+/// An (x, y, width, height) box in page points.
+type Rect = (f64, f64, f64, f64);
+
 struct State {
     doc: Option<Document>,
     pdf: Option<PdfDocument>,
+    /// The text of PDF pages read so far, by page index; cleared with the
+    /// document.
+    page_texts: HashMap<usize, Rc<PageText>>,
+    search: Option<Search>,
+    /// Told (current hit, number of hits) whenever the search changes.
+    search_listener: Option<Rc<dyn Fn(Option<(usize, usize)>)>>,
     zoom: f64,
     /// Rendered pages keyed by index; cleared on zoom or structure change.
     cache: HashMap<usize, cairo::ImageSurface>,
@@ -709,6 +726,9 @@ impl Canvas {
             pdf: None,
             zoom: 1.0,
             cache: HashMap::new(),
+            page_texts: HashMap::new(),
+            search: None,
+            search_listener: None,
             place_kind: None,
             editing: None,
             current: 0,
@@ -928,11 +948,16 @@ impl Canvas {
             st.lasso_op = None;
             st.doc = Some(open.model);
             st.pdf = open.pdf;
+            st.page_texts.clear();
             st.zoom = zoom;
             st.cache.clear();
             st.doc_epoch += 1;
         }
         self.update_layout();
+        // A search that is on carries over to the document now shown.
+        if let Some(query) = self.search_query() {
+            self.search(&query);
+        }
     }
 
     /// Runs `f` shortly after the canvas has redrawn - that is, after anything
@@ -2857,6 +2882,119 @@ impl Canvas {
         self.area.queue_draw();
     }
 
+    /// The text of page `index` if it is a PDF page (read once, then kept).
+    pub fn page_text(&self, index: usize) -> Option<Rc<PageText>> {
+        if let Some(text) = self.state.borrow().page_texts.get(&index) {
+            return Some(text.clone());
+        }
+        let text = {
+            let st = self.state.borrow();
+            let page = st.doc.as_ref()?.pages.get(index)?;
+            let PageKind::Pdf { page_index, source } = page.kind else {
+                return None;
+            };
+            Rc::new(st.pdf.as_ref()?.page_text(source, page_index).ok()?)
+        };
+        self.state.borrow_mut().page_texts.insert(index, text.clone());
+        Some(text)
+    }
+
+    /// Searches the PDF text of every page for `query` (ignoring case),
+    /// makes the first hit at or after the current page current, and
+    /// scrolls to it. Returns (current hit, number of hits); an empty query
+    /// ends the search.
+    pub fn search(&self, query: &str) -> Option<(usize, usize)> {
+        if query.trim().is_empty() {
+            self.clear_search();
+            return None;
+        }
+        let pages = self.state.borrow().doc.as_ref().map_or(0, |d| d.pages.len());
+        let mut hits = Vec::new();
+        for page in 0..pages {
+            if let Some(text) = self.page_text(page) {
+                hits.extend(find_in_page_text(&text, query).into_iter().map(|rects| (page, rects)));
+            }
+        }
+        let from = self.current_index();
+        let current = hits.iter().position(|(page, _)| *page >= from).unwrap_or(0);
+        let found = (!hits.is_empty()).then(|| (current, hits.len()));
+        self.state.borrow_mut().search = Some(Search { query: query.to_string(), hits, current });
+        self.reveal_search_hit();
+        self.area.queue_draw();
+        self.notify_search(found);
+        found
+    }
+
+    /// Lets `listener` know (current hit, number of hits) whenever the
+    /// search changes; `None` when nothing is found or the search ended.
+    pub fn set_search_listener(&self, listener: impl Fn(Option<(usize, usize)>) + 'static) {
+        self.state.borrow_mut().search_listener = Some(Rc::new(listener));
+    }
+
+    fn notify_search(&self, found: Option<(usize, usize)>) {
+        let listener = self.state.borrow().search_listener.clone();
+        if let Some(listener) = listener {
+            listener(found);
+        }
+    }
+
+    /// Moves to the next (or previous) hit, wrapping around, and scrolls to
+    /// it. Returns (current hit, number of hits).
+    pub fn search_step(&self, forward: bool) -> Option<(usize, usize)> {
+        let found = {
+            let mut st = self.state.borrow_mut();
+            let search = st.search.as_mut()?;
+            let n = search.hits.len();
+            if n == 0 {
+                return None;
+            }
+            search.current = if forward { (search.current + 1) % n } else { (search.current + n - 1) % n };
+            (search.current, n)
+        };
+        self.reveal_search_hit();
+        self.area.queue_draw();
+        self.notify_search(Some(found));
+        Some(found)
+    }
+
+    /// The current search's query, if a search is on.
+    pub fn search_query(&self) -> Option<String> {
+        self.state.borrow().search.as_ref().map(|s| s.query.clone())
+    }
+
+    /// Gives the keyboard focus to the pages.
+    pub fn focus(&self) {
+        self.area.grab_focus();
+    }
+
+    pub fn clear_search(&self) {
+        self.state.borrow_mut().search = None;
+        self.area.queue_draw();
+        self.notify_search(None);
+    }
+
+    /// Scrolls the current search hit into view, a third of the way down.
+    fn reveal_search_hit(&self) {
+        let target = {
+            let st = self.state.borrow();
+            let (Some(doc), Some(search)) = (st.doc.as_ref(), st.search.as_ref()) else {
+                return;
+            };
+            let Some((page, rects)) = search.hits.get(search.current) else {
+                return;
+            };
+            let z = st.zoom;
+            let top = PAGE_GAP + doc.pages.iter().take(*page).map(|p| p.height * z + PAGE_GAP).sum::<f64>();
+            let y = rects.first().map_or(0.0, |r| r.1);
+            top + y * z
+        };
+        let vadj = self.root.vadjustment();
+        let (value, view) = (vadj.value(), vadj.page_size());
+        if target < value + view * 0.1 || target > value + view * 0.8 {
+            vadj.set_value(target - view / 3.0);
+        }
+    }
+
     /// Scrolls so that page `index` sits at the top of the viewport.
     pub fn scroll_to_page(&self, index: usize) {
         let top = {
@@ -3666,6 +3804,7 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) {
     let State {
         doc,
         pdf,
+        search,
         zoom,
         cache,
         place_kind,
@@ -3722,11 +3861,92 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) {
                 draw_snap_grid(ctx, &grid, page.width, page.height, z);
             }
             draw_overlay(ctx, page, i, z, &overlay);
+            if let Some(search) = search.as_ref() {
+                draw_search_hits(ctx, search, i, z);
+            }
             let _ = ctx.restore();
         }
 
         y += ph + PAGE_GAP;
     }
+}
+
+/// Marks the search hits on page `page`: all of them in a light yellow,
+/// the current one stronger and outlined.
+fn draw_search_hits(c: &cairo::Context, search: &Search, page: usize, zoom: f64) {
+    for (i, (hit_page, rects)) in search.hits.iter().enumerate() {
+        if *hit_page != page {
+            continue;
+        }
+        let current = i == search.current;
+        for &(x, y, w, h) in rects {
+            c.rectangle(x - 1.0, y - 1.0, w + 2.0, h + 2.0);
+            if current {
+                c.set_source_rgba(1.0, 0.55, 0.0, 0.40);
+                let _ = c.fill_preserve();
+                c.set_source_rgba(0.85, 0.40, 0.0, 0.9);
+                c.set_line_width(1.5 / zoom);
+                let _ = c.stroke();
+            } else {
+                c.set_source_rgba(1.0, 0.85, 0.0, 0.35);
+                let _ = c.fill();
+            }
+        }
+    }
+}
+
+/// Where `query` occurs in `text`, ignoring case and treating any run of
+/// whitespace (line breaks included) as one space: per occurrence, the
+/// boxes it covers, one per line.
+fn find_in_page_text(text: &PageText, query: &str) -> Vec<Vec<Rect>> {
+    let fold = |ch: char| if ch.is_whitespace() { ' ' } else { ch.to_lowercase().next().unwrap_or(ch) };
+    let needle: Vec<char> = query.split_whitespace().collect::<Vec<_>>().join(" ").chars().map(fold).collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    // Collapse whitespace runs in the page text, remembering which original
+    // character each folded one stands for.
+    let mut hay: Vec<(char, usize)> = Vec::new();
+    for (i, (ch, _)) in text.chars.iter().enumerate() {
+        let ch = fold(*ch);
+        if ch == ' ' && hay.last().is_some_and(|(prev, _)| *prev == ' ') {
+            continue;
+        }
+        hay.push((ch, i));
+    }
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at + needle.len() <= hay.len() {
+        if hay[at..at + needle.len()].iter().map(|(ch, _)| *ch).eq(needle.iter().copied()) {
+            let (first, last) = (hay[at].1, hay[at + needle.len() - 1].1);
+            found.push(line_boxes(&text.chars[first..=last]));
+            at += needle.len();
+        } else {
+            at += 1;
+        }
+    }
+    found
+}
+
+/// The boxes covering `chars`, one per line: characters whose boxes share
+/// most of their height belong to the same line. Whitespace adds nothing.
+fn line_boxes(chars: &[(char, (f64, f64, f64, f64))]) -> Vec<Rect> {
+    let mut lines: Vec<(f64, f64, f64, f64)> = Vec::new();
+    for &(ch, (x1, y1, x2, y2)) in chars {
+        if ch.is_whitespace() || x2 <= x1 || y2 <= y1 {
+            continue;
+        }
+        match lines.last_mut() {
+            Some(line) if (y1 + y2) / 2.0 > line.1 && (y1 + y2) / 2.0 < line.3 && x1 >= line.0 - 1.0 => {
+                line.0 = line.0.min(x1);
+                line.1 = line.1.min(y1);
+                line.2 = line.2.max(x2);
+                line.3 = line.3.max(y2);
+            }
+            _ => lines.push((x1, y1, x2, y2)),
+        }
+    }
+    lines.into_iter().map(|(x1, y1, x2, y2)| (x1, y1, x2 - x1, y2 - y1)).collect()
 }
 
 /// Draws the snap grid over a page (page-point coordinates, context scaled
@@ -5440,6 +5660,39 @@ fn draw_caret(c: &cairo::Context, ed: &TextEdit, l: &TextLayout, zoom: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn page_text(lines: &[(&str, f64)]) -> PageText {
+        // Monospaced 10 pt characters, each line 12 pt tall at height y.
+        let mut chars = Vec::new();
+        for (text, y) in lines {
+            for (i, ch) in text.chars().enumerate() {
+                let x = 10.0 + i as f64 * 10.0;
+                chars.push((ch, (x, *y, x + 10.0, y + 12.0)));
+            }
+            chars.push(('\n', (0.0, 0.0, 0.0, 0.0)));
+        }
+        PageText { chars }
+    }
+
+    #[test]
+    fn search_ignores_case_and_line_breaks() {
+        let text = page_text(&[("The Fourier", 100.0), ("transform of f", 120.0)]);
+        assert_eq!(find_in_page_text(&text, "fourier").len(), 1);
+        // A hit over a line break covers both lines with a box each.
+        let hits = find_in_page_text(&text, "fourier  TRANSFORM");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].len(), 2);
+        assert_eq!(hits[0][0], (50.0, 100.0, 70.0, 12.0));
+        assert_eq!(hits[0][1].1, 120.0);
+        assert!(find_in_page_text(&text, "laplace").is_empty());
+        assert!(find_in_page_text(&text, "   ").is_empty());
+    }
+
+    #[test]
+    fn search_finds_every_occurrence() {
+        let text = page_text(&[("abab ab", 10.0)]);
+        assert_eq!(find_in_page_text(&text, "ab").len(), 3);
+    }
 
     #[test]
     fn pressure_widths_stay_between_a_fifth_and_the_full_width() {

@@ -77,6 +77,8 @@ button.rl-btn.rl-quiet.rl-sidebar-toggle:checked { min-width: 44px; min-height: 
   box-shadow: 0 6px 20px @rl_shadow;
 }
 .rl-rail { border-radius: 16px; padding: 6px; }
+.rl-search { border-radius: 14px; padding: 6px 6px 6px 8px; }
+.rl-search entry { min-height: 34px; border-radius: 9px; }
 .rl-card { border-radius: 14px; padding: 12px 14px 14px 14px; }
 .rl-chip { border-radius: 15px; padding: 4px; }
 

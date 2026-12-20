@@ -102,6 +102,7 @@ pub struct WindowUi {
     browser_refresh: Rc<RefCell<Option<Action>>>,
     /// Opens the sidebar on its Settings tab; set once the sidebar exists.
     settings_opener: Rc<RefCell<Option<Action>>>,
+    search_bar: SearchBar,
 }
 
 impl WindowUi {
@@ -822,6 +823,8 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
     let tool_ui = tools::build(&canvas, &overlay);
     let status = build_status_chip(&canvas);
     overlay.add_overlay(&status.widget);
+    let search_bar = build_search_bar(&canvas);
+    overlay.add_overlay(&search_bar.widget);
 
     // --- top bar: sidebar toggle, tabs, menu. Wrapped in a WindowHandle so the
     // window can be dragged by any empty part of it.
@@ -936,6 +939,7 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
         show_hidden: Rc::new(Cell::new(saved.show_hidden)),
         browser_refresh: Rc::new(RefCell::new(None)),
         settings_opener: Rc::new(RefCell::new(None)),
+        search_bar,
     };
 
     // Start on the first (blank) tab.
@@ -1175,6 +1179,119 @@ struct StatusChip {
     refresh: Rc<dyn Fn()>,
 }
 
+/// The search field over the top right of the canvas (Ctrl+F): finds
+/// text in the document's PDF pages; Enter and Shift+Enter step through
+/// the hits, Escape closes it.
+#[derive(Clone)]
+struct SearchBar {
+    widget: gtk::Box,
+    entry: gtk::SearchEntry,
+}
+
+impl SearchBar {
+    /// Shows the bar and puts the cursor in it, the text selected.
+    fn open(&self) {
+        self.widget.set_visible(true);
+        self.entry.grab_focus();
+        self.entry.select_region(0, -1);
+    }
+}
+
+fn build_search_bar(canvas: &Canvas) -> SearchBar {
+    let entry = gtk::SearchEntry::builder().placeholder_text("Find in document").width_chars(22).build();
+    entry.add_css_class("rl-search-entry");
+    let count = gtk::Label::new(None);
+    count.add_css_class("rl-hint");
+    count.set_width_chars(7);
+    let previous = icon_button("go-up-symbolic", "Previous match");
+    let next = icon_button("go-down-symbolic", "Next match");
+    let close = icon_button("window-close-symbolic", "Close search");
+    for button in [&previous, &next, &close] {
+        button.add_css_class("rl-small");
+        button.set_valign(gtk::Align::Center);
+    }
+
+    let widget = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    widget.add_css_class("rl-float");
+    widget.add_css_class("rl-search");
+    widget.set_halign(gtk::Align::End);
+    widget.set_valign(gtk::Align::Start);
+    widget.set_margin_top(12);
+    widget.set_margin_end(12);
+    widget.append(&entry);
+    widget.append(&count);
+    widget.append(&previous);
+    widget.append(&next);
+    widget.append(&close);
+    widget.set_visible(false);
+
+    {
+        let count = count.clone();
+        let entry = entry.clone();
+        canvas.set_search_listener(move |found| {
+            count.set_text(&match found {
+                Some((current, total)) => format!("{} / {}", current + 1, total),
+                None if entry.text().trim().is_empty() => String::new(),
+                None => "No match".to_string(),
+            });
+        });
+    }
+    {
+        let canvas = canvas.clone();
+        entry.connect_search_changed(move |entry| {
+            canvas.search(&entry.text());
+        });
+    }
+    {
+        let canvas = canvas.clone();
+        entry.connect_activate(move |_| {
+            canvas.search_step(true);
+        });
+    }
+    {
+        // Shift+Enter goes back.
+        let canvas = canvas.clone();
+        let keys = gtk::EventControllerKey::new();
+        keys.connect_key_pressed(move |_, key, _, state| {
+            let enter = matches!(key, gdk::Key::Return | gdk::Key::KP_Enter);
+            if enter && state.contains(gdk::ModifierType::SHIFT_MASK) {
+                canvas.search_step(false);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        entry.add_controller(keys);
+    }
+    {
+        let canvas = canvas.clone();
+        previous.connect_clicked(move |_| {
+            canvas.search_step(false);
+        });
+    }
+    {
+        let canvas = canvas.clone();
+        next.connect_clicked(move |_| {
+            canvas.search_step(true);
+        });
+    }
+    let hide = {
+        let (canvas, widget, entry) = (canvas.clone(), widget.clone(), entry.clone());
+        move || {
+            entry.set_text("");
+            canvas.clear_search();
+            widget.set_visible(false);
+            canvas.focus();
+        }
+    };
+    {
+        let hide = hide.clone();
+        entry.connect_stop_search(move |_| hide());
+    }
+    close.connect_clicked(move |_| hide());
+
+    SearchBar { widget, entry }
+}
+
 fn build_status_chip(canvas: &Canvas) -> StatusChip {
     let page_label = mono("");
     let icon = gtk::Image::from_icon_name("inkpdf-pagestack-symbolic");
@@ -1304,13 +1421,14 @@ pub(crate) fn insert_image_dialog(anchor: &gtk::Button, canvas: &Canvas) {
 /// and their keyboard shortcuts, where they have one.
 fn register_actions(app: &adw::Application, window: &adw::ApplicationWindow, ui: &WindowUi) {
     type Handler = Box<dyn Fn(&WindowUi)>;
-    let actions: [(&str, Option<&str>, Handler); 6] = [
+    let actions: [(&str, Option<&str>, Handler); 7] = [
         ("open", Some("<Control>o"), Box::new(open_entry)),
         ("save", Some("<Control>s"), Box::new(|ui: &WindowUi| ui.save())),
         ("save-as", Some("<Control><Shift>s"), Box::new(save_dialog)),
         ("export-pdf", None, Box::new(export_pdf_dialog)),
         ("insert-pdf", None, Box::new(insert_pdf_dialog)),
         ("settings", Some("<Control>comma"), Box::new(|ui: &WindowUi| ui.show_settings())),
+        ("find", Some("<Control>f"), Box::new(|ui: &WindowUi| ui.search_bar.open())),
     ];
     for (name, accel, handler) in actions {
         let action = gio::SimpleAction::new(name, None);
