@@ -11,7 +11,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{cairo, gdk, gio};
 
-use crate::engine::document::{Color, ShapeKind};
+use crate::engine::document::{Color, ShapeFill, ShapeKind};
 use crate::ui::canvas::{Canvas, LassoShape, Tool};
 use crate::ui::shortcuts::{self, Command, Keymap};
 use crate::ui::style;
@@ -804,14 +804,29 @@ fn select_page(canvas: &Canvas, palettes: &SharedPalettes, refreshers: &Refreshe
     {
         let canvas = canvas.clone();
         restyle.append(&color_row(palettes, Swatches::Ink, || None, move |color| {
-            canvas.restyle_selection(Some(color), None);
+            canvas.restyle_selection(Some(color), None, None);
         }));
     }
     {
         let canvas = canvas.clone();
         restyle.append(&slider("Width", (1.0, 20.0, 1.0), 3.0, move |width| {
-            canvas.restyle_selection(None, Some(width));
+            canvas.restyle_selection(None, Some(width), None);
         }));
+    }
+    // Fills selected rectangles and ellipses (shown only when there are some).
+    let fill_row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    {
+        fill_row.append(&caption("Fill"));
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        buttons.set_homogeneous(true);
+        for (label, fill) in [("None", ShapeFill::None), ("Light", ShapeFill::Light), ("Solid", ShapeFill::Solid)] {
+            let button = outline_button(label);
+            let canvas = canvas.clone();
+            button.connect_clicked(move |_| canvas.restyle_selection(None, None, Some(fill)));
+            buttons.append(&button);
+        }
+        fill_row.append(&buttons);
+        restyle.append(&fill_row);
     }
     page.append(&restyle);
 
@@ -847,6 +862,7 @@ fn select_page(canvas: &Canvas, palettes: &SharedPalettes, refreshers: &Refreshe
             n => format!("{n} objects selected"),
         });
         restyle.set_sensitive(n > 0);
+        fill_row.set_visible(canvas.selection_can_fill());
         delete.set_sensitive(n > 0);
         crop.set_visible(canvas.can_crop_selection());
         // The same setting also lives in the sidebar's Settings tab.
@@ -934,11 +950,28 @@ fn shape_page(
 ) -> gtk::Box {
     let page = page_box();
 
+    // How rectangles and ellipses are filled; a line has nothing to fill.
+    const FILLS: [ShapeFill; 3] = [ShapeFill::None, ShapeFill::Light, ShapeFill::Solid];
+    let initial = FILLS.iter().position(|fill| *fill == canvas.shape_fill()).unwrap_or(0);
+    let (fills, _) = {
+        let canvas = canvas.clone();
+        segmented(&["None", "Light", "Solid"], initial, move |i| canvas.set_shape_fill(FILLS[i]))
+    };
+    fills.set_tooltip_text(Some("Light fills with the shape's color, faintly enough to read what is under it"));
+    let fill_row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    fill_row.append(&caption("Fill"));
+    fill_row.append(&fills);
+    fill_row.set_sensitive(canvas.shape_kind() != ShapeKind::Line);
+
     let kinds = [ShapeKind::Rectangle, ShapeKind::Ellipse, ShapeKind::Line];
     let initial = kinds.iter().position(|kind| *kind == canvas.shape_kind()).unwrap_or(0);
     let (modes, _) = {
         let canvas = canvas.clone();
-        segmented(&["Rectangle", "Ellipse", "Line"], initial, move |i| canvas.set_shape_kind(kinds[i]))
+        let fill_row = fill_row.clone();
+        segmented(&["Rectangle", "Ellipse", "Line"], initial, move |i| {
+            canvas.set_shape_kind(kinds[i]);
+            fill_row.set_sensitive(kinds[i] != ShapeKind::Line);
+        })
     };
     page.append(&modes);
 
@@ -983,6 +1016,7 @@ fn shape_page(
         width.append(&preview);
         page.append(&width);
     }
+    page.append(&fill_row);
     page
 }
 

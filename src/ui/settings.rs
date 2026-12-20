@@ -8,7 +8,7 @@ use anyhow::Result;
 use gtk::glib;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::document::{Color, DEFAULT_PATTERN_SPACING, PagePattern, ShapeKind, TextStyle};
+use crate::engine::document::{Color, DEFAULT_PATTERN_SPACING, PagePattern, ShapeFill, ShapeKind, TextStyle};
 
 const FILE_NAME: &str = "settings.json";
 
@@ -23,6 +23,7 @@ pub struct AppSettings {
     pub shape_kind: ShapeKind,
     pub shape_color: Color,
     pub shape_width: f64,
+    pub shape_fill: ShapeFill,
     pub eraser_width: f64,
     pub text_size: f64,
     pub text_color: Color,
@@ -76,6 +77,7 @@ impl Default for AppSettings {
             shape_kind: ShapeKind::Rectangle,
             shape_color: Color::BLACK,
             shape_width: 3.0,
+            shape_fill: ShapeFill::None,
             eraser_width: 10.0,
             text_size: 16.0,
             text_color: text_style.color,

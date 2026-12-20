@@ -188,6 +188,31 @@ pub enum ShapeKind {
     Line,
 }
 
+/// How a closed shape (rectangle, ellipse) is filled: not at all, lightly
+/// with its outline color (so what is under it still reads), or solidly.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ShapeFill {
+    #[default]
+    None,
+    Light,
+    Solid,
+}
+
+impl ShapeFill {
+    /// The fill's opacity, as a share of the outline color's.
+    pub fn opacity(self) -> f64 {
+        match self {
+            ShapeFill::None => 0.0,
+            ShapeFill::Light => 0.2,
+            ShapeFill::Solid => 1.0,
+        }
+    }
+}
+
+fn is_unfilled(fill: &ShapeFill) -> bool {
+    *fill == ShapeFill::None
+}
+
 /// A shape defined by two corner points (page points).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ShapeAnnotation {
@@ -198,6 +223,16 @@ pub struct ShapeAnnotation {
     pub y1: f64,
     pub color: Color,
     pub width: f64,
+    /// Lines are never filled. Missing in files from before fills existed.
+    #[serde(default, skip_serializing_if = "is_unfilled")]
+    pub fill: ShapeFill,
+}
+
+impl ShapeAnnotation {
+    /// Whether the shape is drawn with a fill: a closed one with a fill set.
+    pub fn filled(&self) -> bool {
+        self.fill != ShapeFill::None && self.shape != ShapeKind::Line
+    }
 }
 
 /// A Markdown (+ a basic LaTeX-math subset) box: `source` is the raw text
@@ -485,6 +520,17 @@ impl Default for Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shape_without_a_fill_loads_and_saves_unfilled() {
+        let old = r#"{"shape":"Rectangle","x0":1.0,"y0":2.0,"x1":3.0,"y1":4.0,"color":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"width":2.0}"#;
+        let shape: ShapeAnnotation = serde_json::from_str(old).unwrap();
+        assert_eq!(shape.fill, ShapeFill::None);
+        assert!(!serde_json::to_string(&shape).unwrap().contains("fill"), "files stay as they were");
+        let filled = ShapeAnnotation { fill: ShapeFill::Light, ..shape };
+        let back: ShapeAnnotation = serde_json::from_str(&serde_json::to_string(&filled).unwrap()).unwrap();
+        assert_eq!(back.fill, ShapeFill::Light);
+    }
 
     #[test]
     fn shared_parts_compare_equal_at_once_and_copies_by_content() {

@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::engine::OpenDocument;
 use crate::engine::document::{
     A4, Annotation, AnnotationKind, Color, DEFAULT_PATTERN_SPACING, Document, ImageAnnotation, Margins,
-    LatexAnnotation, MarkdownAnnotation, Page, PageKind, PagePattern, PdfSource, ShapeAnnotation,
+    LatexAnnotation, MarkdownAnnotation, Page, PageKind, PagePattern, PdfSource, ShapeAnnotation, ShapeFill,
     ShapeKind, StrokeAnnotation, TextAnnotation, TextRun, TextStyle,
 };
 use crate::engine::pdf::{CharBox, OutlineEntry, PageText, PdfDocument, RenderTicket, Urgency};
@@ -458,6 +458,7 @@ enum Draw {
         end: (f64, f64),
         color: Color,
         width: f64,
+        fill: ShapeFill,
     },
     /// Erasing: `baseline` is the page snapshot before this drag, recorded on commit
     /// if anything was actually removed.
@@ -1029,6 +1030,7 @@ struct State {
     shape_kind: ShapeKind,
     shape_color: Color,
     shape_width: f64,
+    shape_fill: ShapeFill,
     eraser_width: f64,
     /// Ruling applied to newly inserted blank pages (and, when changed via
     /// `set_blank_pattern`/`set_pattern_spacing`, retroactively to the current
@@ -1264,6 +1266,7 @@ impl Canvas {
             shape_kind: ShapeKind::Rectangle,
             shape_color: Color::BLACK,
             shape_width: SHAPE_WIDTH,
+            shape_fill: ShapeFill::None,
             eraser_width: ERASER_WIDTH,
             blank_pattern: PagePattern::Plain,
             blank_pattern_spacing: DEFAULT_PATTERN_SPACING,
@@ -1915,6 +1918,23 @@ impl Canvas {
 
     pub fn shape_width(&self) -> f64 {
         self.state.borrow().shape_width
+    }
+
+    /// How new rectangles and ellipses are filled (and selected ones).
+    pub fn set_shape_fill(&self, fill: ShapeFill) {
+        self.state.borrow_mut().shape_fill = fill;
+        self.apply_to_selected_if(
+            |k| matches!(k, AnnotationKind::Shape(_)),
+            move |k| {
+                if let AnnotationKind::Shape(s) = k {
+                    s.fill = fill;
+                }
+            },
+        );
+    }
+
+    pub fn shape_fill(&self) -> ShapeFill {
+        self.state.borrow().shape_fill
     }
 
     pub fn set_eraser_width(&self, width: f64) {
@@ -3888,10 +3908,24 @@ impl Canvas {
         }
     }
 
-    /// Recolors and/or re-widths the selection (one undo entry): strokes and
-    /// shapes take both, text boxes the color. Markdown, LaTeX and image
-    /// boxes have neither and are left alone.
-    pub fn restyle_selection(&self, color: Option<Color>, width: Option<f64>) {
+    /// Whether the selection holds a rectangle or ellipse, which can be filled.
+    pub fn selection_can_fill(&self) -> bool {
+        let Some((page, ids)) = self.selection() else {
+            return false;
+        };
+        let st = self.state.borrow();
+        st.doc.as_ref().and_then(|d| d.pages.get(page)).is_some_and(|p| {
+            p.annotations.iter().any(|a| {
+                ids.contains(&a.id) && matches!(&a.kind, AnnotationKind::Shape(s) if s.shape != ShapeKind::Line)
+            })
+        })
+    }
+
+    /// Recolors, re-widths and/or refills the selection (one undo entry):
+    /// strokes and shapes take color and width, rectangles and ellipses the
+    /// fill, text boxes the color. Markdown, LaTeX and image boxes have none
+    /// of these and are left alone.
+    pub fn restyle_selection(&self, color: Option<Color>, width: Option<f64>, fill: Option<ShapeFill>) {
         let Some((page, ids)) = self.selection() else {
             return;
         };
@@ -3905,7 +3939,7 @@ impl Canvas {
                         .iter()
                         .filter(|a| ids.contains(&a.id))
                         .filter_map(|a| {
-                            let kind = restyle_kind(&a.kind, color, width);
+                            let kind = restyle_kind(&a.kind, color, width, fill);
                             (kind != a.kind).then_some((a.id, kind))
                         })
                         .collect()
@@ -4673,6 +4707,7 @@ impl Canvas {
                         end: start,
                         color: st.shape_color,
                         width: st.shape_width,
+                        fill: st.shape_fill,
                     }
                 }
                 _ => Draw::Erase {
@@ -4846,7 +4881,7 @@ impl Canvas {
                     pressures: pressures.into(),
                 }));
             }
-            Draw::Shape { page, shape, start, end, color, width, .. } => {
+            Draw::Shape { page, shape, start, end, color, width, fill, .. } => {
                 // Ignore accidental zero-size shapes.
                 if (start.0 - end.0).abs() < 1.0 && (start.1 - end.1).abs() < 1.0 {
                     return;
@@ -4862,6 +4897,7 @@ impl Canvas {
                         y1: end.1,
                         color,
                         width,
+                        fill,
                     }),
                 );
             }
@@ -5187,10 +5223,15 @@ fn straighten_stroke(points: &[(f64, f64)], grid: Option<SnapGrid>, page: (f64, 
     }
 }
 
-/// `kind` with a new color and/or stroke width where the kind has one. Each
-/// stroke and shape keeps its own opacity, so recoloring a highlighter stroke
-/// leaves it translucent.
-fn restyle_kind(kind: &AnnotationKind, color: Option<Color>, width: Option<f64>) -> AnnotationKind {
+/// `kind` with a new color, stroke width and/or fill where the kind has
+/// one. Each stroke and shape keeps its own opacity, so recoloring a
+/// highlighter stroke leaves it translucent.
+fn restyle_kind(
+    kind: &AnnotationKind,
+    color: Option<Color>,
+    width: Option<f64>,
+    fill: Option<ShapeFill>,
+) -> AnnotationKind {
     let tint = |old: Color| color.map_or(old, |new| Color { a: old.a, ..new });
     match kind {
         AnnotationKind::Stroke(s) => AnnotationKind::Stroke(StrokeAnnotation {
@@ -5201,6 +5242,8 @@ fn restyle_kind(kind: &AnnotationKind, color: Option<Color>, width: Option<f64>)
         AnnotationKind::Shape(s) => AnnotationKind::Shape(ShapeAnnotation {
             color: tint(s.color),
             width: width.unwrap_or(s.width),
+            // A line has nothing to fill.
+            fill: fill.filter(|_| s.shape != ShapeKind::Line).unwrap_or(s.fill),
             ..s.clone()
         }),
         AnnotationKind::Text(t) => {
@@ -7581,7 +7624,31 @@ fn draw_shape(c: &cairo::Context, s: &ShapeAnnotation) {
             c.line_to(x1, y1);
         }
     }
+    if s.filled() {
+        // Under the outline, which is drawn over its inner half.
+        c.set_source_rgba(s.color.r, s.color.g, s.color.b, s.color.a * s.fill.opacity());
+        let _ = c.fill_preserve();
+        c.set_source_rgba(s.color.r, s.color.g, s.color.b, s.color.a);
+    }
     let _ = c.stroke();
+}
+
+/// Whether the page point (px, py) lies inside a closed shape's outline.
+fn inside_shape(s: &ShapeAnnotation, px: f64, py: f64) -> bool {
+    let (left, right) = (s.x0.min(s.x1), s.x0.max(s.x1));
+    let (top, bottom) = (s.y0.min(s.y1), s.y0.max(s.y1));
+    match s.shape {
+        ShapeKind::Rectangle => (left..=right).contains(&px) && (top..=bottom).contains(&py),
+        ShapeKind::Ellipse => {
+            let (rx, ry) = ((right - left) / 2.0, (bottom - top) / 2.0);
+            if rx <= 0.0 || ry <= 0.0 {
+                return false;
+            }
+            let (dx, dy) = ((px - (left + rx)) / rx, (py - (top + ry)) / ry);
+            dx * dx + dy * dy <= 1.0
+        }
+        ShapeKind::Line => false,
+    }
 }
 
 /// Whether the eraser (a disc of `radius` at px,py) touches this annotation's
@@ -7597,7 +7664,9 @@ fn eraser_hits(kind: &AnnotationKind, px: f64, py: f64, radius: f64) -> bool {
         }
         AnnotationKind::Shape(s) => {
             let closed = !matches!(s.shape, ShapeKind::Line);
-            point_near_polyline(&shape_polyline(s), closed, px, py, radius + s.width / 2.0)
+            // A filled shape is erased from inside too, as it is seen.
+            (s.filled() && inside_shape(s, px, py))
+                || point_near_polyline(&shape_polyline(s), closed, px, py, radius + s.width / 2.0)
         }
     }
 }
@@ -7848,7 +7917,7 @@ fn draw_overlay(c: &cairo::Context, page: &Page, index: usize, zoom: f64, overla
                     *width,
                 );
             }
-            Draw::Shape { page, shape, start, end, color, width, .. } if *page == index => {
+            Draw::Shape { page, shape, start, end, color, width, fill, .. } if *page == index => {
                 draw_shape(
                     c,
                     &ShapeAnnotation {
@@ -7859,6 +7928,7 @@ fn draw_overlay(c: &cairo::Context, page: &Page, index: usize, zoom: f64, overla
                         y1: end.1,
                         color: *color,
                         width: *width,
+                        fill: *fill,
                     },
                 );
             }
@@ -8621,7 +8691,8 @@ mod tests {
                 y1: 150.0,
                 color: Color::BLACK,
                 width: 1.0,
-            }),
+            fill: ShapeFill::None,
+        }),
         });
         assert_eq!(annotation_at(&page, 30.0, 10.0), Some(0), "inside the stroke's bounds");
         assert_eq!(annotation_at(&page, 120.0, 120.0), Some(1), "inside the shape");
@@ -8758,7 +8829,8 @@ mod tests {
                     y1: 120.0,
                     color: Color::BLACK,
                     width: 6.0,
-                }),
+            fill: ShapeFill::None,
+        }),
             }],
         };
         let mut cache = PageCache::default();
@@ -9469,6 +9541,7 @@ mod tests {
             y1: 4.0,
             color: Color::BLACK,
             width: 1.0,
+            fill: ShapeFill::None,
         });
         assert_eq!(annotation_bounds(&shape), (3.0, 4.0, 7.0, 6.0));
 
@@ -9512,6 +9585,7 @@ mod tests {
             y1: 5.0,
             color: Color::BLACK,
             width: 1.0,
+            fill: ShapeFill::None,
         });
         let AnnotationKind::Shape(s) = translate_annotation(&shape, 2.0, 3.0) else {
             unreachable!()
@@ -9539,6 +9613,7 @@ mod tests {
             y1: 5.0,
             color: Color::BLACK,
             width: 1.0,
+            fill: ShapeFill::None,
         });
         let b = AnnotationKind::Stroke(StrokeAnnotation {
             points: Arc::from([(10.0, 10.0), (20.0, 15.0)]),
@@ -9587,6 +9662,7 @@ mod tests {
             y1: 10.0,
             color: Color::BLACK,
             width: 1.0,
+            fill: ShapeFill::None,
         });
         assert!(eraser_hits(&rect, 0.0, 5.0, 1.0), "on the left edge");
         assert!(!eraser_hits(&rect, 5.0, 5.0, 1.0), "interior, not on the outline");
@@ -9624,6 +9700,71 @@ mod tests {
     }
 
     #[test]
+    fn a_filled_shape_is_painted_and_erased_inside_a_line_never() {
+        let red = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let rect = ShapeAnnotation {
+            shape: ShapeKind::Rectangle,
+            x0: 10.0,
+            y0: 10.0,
+            x1: 110.0,
+            y1: 110.0,
+            color: red,
+            width: 2.0,
+            fill: ShapeFill::None,
+        };
+        // The green channel at the middle, over white: 255 unfilled.
+        let middle_green = |s: &ShapeAnnotation| {
+            let mut surface = cairo::ImageSurface::create(cairo::Format::Rgb24, 120, 120).unwrap();
+            let stride = surface.stride() as usize;
+            {
+                let c = cairo::Context::new(&surface).unwrap();
+                c.set_source_rgb(1.0, 1.0, 1.0);
+                let _ = c.paint();
+                draw_shape(&c, s);
+            }
+            surface.flush();
+            let data = surface.data().unwrap();
+            data[60 * stride + 60 * 4 + 1]
+        };
+        let light = ShapeAnnotation { fill: ShapeFill::Light, ..rect };
+        let solid = ShapeAnnotation { fill: ShapeFill::Solid, ..rect };
+        let ellipse = ShapeAnnotation { shape: ShapeKind::Ellipse, ..solid };
+        assert_eq!(middle_green(&rect), 255);
+        assert!((195..=210).contains(&middle_green(&light)), "light: faint, {}", middle_green(&light));
+        assert_eq!(middle_green(&solid), 0);
+        assert_eq!(middle_green(&ellipse), 0);
+
+        let erased_at_middle = |s: &ShapeAnnotation| eraser_hits(&AnnotationKind::Shape(s.clone()), 60.0, 60.0, 3.0);
+        assert!(!erased_at_middle(&rect));
+        assert!(erased_at_middle(&light) && erased_at_middle(&ellipse));
+        // Near the ellipse's bounding box corner is outside it.
+        assert!(!eraser_hits(&AnnotationKind::Shape(ellipse.clone()), 14.0, 14.0, 1.0));
+        let line = ShapeAnnotation { shape: ShapeKind::Line, x1: 110.0, y1: 10.0, ..solid };
+        assert!(!line.filled());
+    }
+
+    #[test]
+    fn restyling_fills_rectangles_and_ellipses_but_not_lines() {
+        let rect = ShapeAnnotation {
+            shape: ShapeKind::Rectangle,
+            x0: 0.0,
+            y0: 0.0,
+            x1: 10.0,
+            y1: 10.0,
+            color: Color::BLACK,
+            width: 2.0,
+            fill: ShapeFill::None,
+        };
+        let line = ShapeAnnotation { shape: ShapeKind::Line, ..rect };
+        let fill_of = |s: &ShapeAnnotation| match restyle_kind(&AnnotationKind::Shape(s.clone()), None, None, Some(ShapeFill::Solid)) {
+            AnnotationKind::Shape(s) => s.fill,
+            _ => unreachable!(),
+        };
+        assert_eq!(fill_of(&rect), ShapeFill::Solid);
+        assert_eq!(fill_of(&line), ShapeFill::None, "an unchanged line is no undo step");
+    }
+
+    #[test]
     fn ellipse_shape_does_not_touch_its_bounding_box_corner() {
         // A rectangle's outline passes through every corner of its own bounding
         // box; an ellipse's outline never does. If both render identically
@@ -9636,6 +9777,7 @@ mod tests {
             y1: 110.0,
             color: Color::BLACK,
             width: 2.0,
+            fill: ShapeFill::None,
         };
         let ellipse = ShapeAnnotation { shape: ShapeKind::Ellipse, ..rect };
 
