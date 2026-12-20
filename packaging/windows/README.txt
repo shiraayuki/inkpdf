@@ -4,6 +4,15 @@ inkpdf for Windows (x86-64)
 Start bin\inkpdf.exe. Nothing needs installing: the folder holds the app
 and everything it needs, and can live anywhere.
 
+Drawing
+-------
+
+inkpdf draws its window with OpenGL (through Direct Composition), and
+falls back to drawing in software where OpenGL can't start. Should the
+window show black borders or other drawing faults, start it with the
+environment variable GSK_RENDERER=cairo to draw in software throughout;
+the first line of inkpdf-perf.log says which renderer was used.
+
 Timings
 -------
 

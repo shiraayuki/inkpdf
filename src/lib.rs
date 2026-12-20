@@ -23,6 +23,8 @@ pub fn run() -> gtk::glib::ExitCode {
     }
 
     engine::perf::start();
+    #[cfg(windows)]
+    draw_with_the_gpu();
     adw::init().expect("failed to initialize libadwaita");
 
     let app = adw::Application::builder()
@@ -44,4 +46,27 @@ pub fn run() -> gtk::glib::ExitCode {
     });
 
     app.run()
+}
+
+/// Lets GTK draw the window with OpenGL on Windows. GTK 4 does that there
+/// only through Direct Composition, which it leaves off unless GDK_DEBUG
+/// asks for it ("dcomp"), and so draws in software instead - slow on a
+/// tablet's high-resolution screen. Asked for here, GTK picks OpenGL and
+/// still falls back to software if OpenGL can't start. Whoever sets
+/// GSK_RENDERER chooses for themselves and is left alone.
+///
+/// Runs before GTK starts and before any other thread does, as changing
+/// the environment needs.
+#[cfg(windows)]
+fn draw_with_the_gpu() {
+    if std::env::var_os("GSK_RENDERER").is_some() {
+        return;
+    }
+    let debug = std::env::var("GDK_DEBUG").unwrap_or_default();
+    if debug.split([',', ':', ';', ' ']).any(|flag| flag.eq_ignore_ascii_case("dcomp")) {
+        return;
+    }
+    let debug = if debug.is_empty() { "dcomp".to_string() } else { format!("{debug},dcomp") };
+    // SAFETY: no other thread is running yet (see above).
+    unsafe { std::env::set_var("GDK_DEBUG", debug) };
 }
