@@ -116,6 +116,24 @@ pub fn stepper(what: &str) -> (gtk::Box, gtk::Label, gtk::Button, gtk::Button) {
     (row, label, minus, plus)
 }
 
+/// Size of the rounded flares where an active tab runs into the area
+/// below or beside it (logical pixels); matches the tabs' corner radius.
+pub const FLARE: i32 = 10;
+
+/// One rounded flare: a `FLARE`-sized square filled with the active tab's
+/// color except for a quarter circle, so the tab's edge curves outwards
+/// into the edge it stands on. `class` picks the corner - see the
+/// `rl-flare-*` rules in `ui/style.rs`.
+pub fn flare(class: &str) -> gtk::Box {
+    let flare = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    flare.add_css_class("rl-flare");
+    flare.add_css_class(class);
+    flare.set_size_request(FLARE, FLARE);
+    flare.set_valign(gtk::Align::End);
+    flare.set_can_target(false);
+    flare
+}
+
 /// A labelled checkbox. `on_toggle` runs with the new state on every change.
 pub fn check(label: &str, active: bool, on_toggle: impl Fn(bool) + 'static) -> gtk::CheckButton {
     let button = gtk::CheckButton::builder().label(label).active(active).focus_on_click(false).build();

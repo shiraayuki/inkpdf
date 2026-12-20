@@ -16,7 +16,7 @@ use crate::engine::storage;
 use crate::ui::canvas::{Canvas, Relative, SnapGrid};
 use crate::ui::settings::{self, AppSettings};
 use crate::ui::tab_strip::TabStripLayout;
-use crate::ui::widgets::{icon_button, mono, outline_button, separator, text_button};
+use crate::ui::widgets::{flare, icon_button, mono, outline_button, separator, text_button};
 use crate::ui::{sidebar, style, tools};
 
 const DEFAULT_WIDTH: i32 = 1200;
@@ -593,9 +593,17 @@ impl WindowUi {
                 select.connect_clicked(move |_| ui.switch_to_tab(i));
             }
 
+            // The tab's face, with a rounded flare on either side where the
+            // active one meets the bar's bottom edge.
+            let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            body.add_css_class("rl-tab-body");
+            body.set_hexpand(true);
+            body.append(&select);
             let chip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             chip.add_css_class("rl-tab");
-            chip.append(&select);
+            chip.append(&flare("rl-flare-bl"));
+            chip.append(&body);
+            chip.append(&flare("rl-flare-br"));
             if i == active {
                 chip.add_css_class("on");
                 *self.active_dot.borrow_mut() = Some(dot);
@@ -607,7 +615,7 @@ impl WindowUi {
                 close.set_valign(gtk::Align::Center);
                 let ui = self.clone();
                 close.connect_clicked(move |_| ui.close_tab(i));
-                chip.append(&close);
+                body.append(&close);
             }
             {
                 let ui = self.clone();
