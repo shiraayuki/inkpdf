@@ -63,6 +63,8 @@ pub struct AppSettings {
     /// Whether the file browser lists hidden folders and files (names
     /// starting with a dot).
     pub show_hidden: bool,
+    /// The left half's share of the window's width in a split view.
+    pub beside_share: f64,
 }
 
 impl Default for AppSettings {
@@ -100,6 +102,7 @@ impl Default for AppSettings {
             shortcuts: Default::default(),
             places: Vec::new(),
             show_hidden: false,
+            beside_share: 0.5,
         }
     }
 }

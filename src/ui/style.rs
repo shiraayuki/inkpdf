@@ -81,6 +81,12 @@ button.rl-btn.rl-quiet.rl-sidebar-toggle:checked { min-width: 44px; min-height: 
 .rl-search entry { min-height: 34px; border-radius: 9px; }
 .rl-card { border-radius: 14px; padding: 12px 14px 14px 14px; }
 .rl-chip { border-radius: 15px; padding: 4px; }
+/* The split view's reading half, and its tab. */
+.rl-beside { border-left: 1px solid @rl_line; background-color: @rl_desk; }
+.rl-beside-head { background-color: @rl_chrome; border-bottom: 1px solid @rl_line; padding: 4px 6px 4px 14px; min-height: 36px; }
+.rl-beside-title { font-weight: 600; }
+.rl-tab.beside button.rl-btn.rl-tab-label { color: @rl_ink; font-style: italic; }
+
 /* The page number shown for a moment while presenting, over any slide. */
 .rl-present-hint {
   background: rgba(20, 20, 20, 0.72); color: #f2f2f2;

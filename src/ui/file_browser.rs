@@ -308,7 +308,13 @@ impl Browser {
             let path = path.to_path_buf();
             move || ui.open_from_browser(&path, true)
         };
-        let mut items: Vec<MenuItem> = vec![("Open in new tab", true, Box::new(open))];
+        let beside = {
+            let ui = self.ui.clone();
+            let path = path.to_path_buf();
+            move || ui.open_beside(&path)
+        };
+        let mut items: Vec<MenuItem> =
+            vec![("Open in new tab", true, Box::new(open)), ("Open beside", true, Box::new(beside))];
         if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")) {
             for (label, rel) in
                 [("Insert above current page", Relative::Before), ("Insert below current page", Relative::After)]

@@ -1092,6 +1092,8 @@ struct State {
     presenting: Option<Presenting>,
     /// The laser pointer, while it is on (only while presenting).
     laser: Option<Laser>,
+    /// A canvas only to read in (see `Canvas::new_reader`).
+    read_only: bool,
     /// Whether the next redraw may render one page sharp that is still
     /// shown from before a zoom change.
     refine_ready: bool,
@@ -1256,6 +1258,20 @@ pub struct Canvas {
 }
 
 impl Canvas {
+    /// A canvas only to read in: pages scroll and zoom, and a drag picks
+    /// out PDF text to copy, but nothing on them can be changed.
+    pub fn new_reader() -> Self {
+        let canvas = Canvas::new();
+        {
+            let mut st = canvas.state.borrow_mut();
+            st.read_only = true;
+            st.tool = Tool::Lasso;
+            st.lasso_shape = LassoShape::Text;
+        }
+        canvas.update_cursor();
+        canvas
+    }
+
     pub fn new() -> Self {
         let area = gtk::DrawingArea::builder().focusable(true).build();
         let root = gtk::ScrolledWindow::builder()
@@ -1331,6 +1347,7 @@ impl Canvas {
             live_zoom: None,
             presenting: None,
             laser: None,
+            read_only: false,
             refine_ready: false,
             rendering: HashMap::new(),
             scale: 1.0,
@@ -3096,6 +3113,9 @@ impl Canvas {
 
     fn on_click(&self, n_press: i32, x: f64, y: f64, ctrl: bool) {
         self.area.grab_focus();
+        if self.state.borrow().read_only {
+            return;
+        }
         // While cropping, clicks belong to the crop: a double-click keeps
         // it. (A press elsewhere already ended it in `on_drag_begin`.)
         if self.state.borrow().crop.is_some() {
@@ -3428,6 +3448,23 @@ impl Canvas {
             }
             return glib::Propagation::Stop;
         }
+        // Only to read in: zooming, and copying or letting go of picked-out text.
+        if self.state.borrow().read_only {
+            let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+            let zoom = self.state.borrow().keymap.find(&[Command::ZoomIn, Command::ZoomOut], keyval, state);
+            match zoom {
+                Some(Command::ZoomIn) => self.zoom_in(),
+                Some(_) => self.zoom_out(),
+                None if ctrl && matches!(keyval, gdk::Key::c | gdk::Key::C) => {
+                    if let Some(text) = self.pdf_selection_text() {
+                        self.area.clipboard().set_text(&text);
+                    }
+                }
+                None if keyval == gdk::Key::Escape => self.clear_pdf_selection(),
+                None => return glib::Propagation::Proceed,
+            }
+            return glib::Propagation::Stop;
+        }
         // Undo, redo and zoom work in every mode (any active edit is
         // committed first) - on whatever keys they are set to, as long as
         // those take a modifier: a plain letter types while editing.
@@ -3592,6 +3629,12 @@ impl Canvas {
 
     fn on_drag_begin(&self, x: f64, y: f64) {
         self.state.borrow_mut().drag_start = None;
+
+        // Only to read in: a drag picks out PDF text, to copy.
+        if self.state.borrow().read_only {
+            self.begin_pdf_selection(x, y, false);
+            return;
+        }
 
         // While cropping, a press on the picture's handles or inside the
         // kept part changes the crop; one elsewhere keeps it and ends.
@@ -3813,6 +3856,9 @@ impl Canvas {
     /// from the plain move-drag means the two gestures never compete for the
     /// same press.
     fn on_resize_drag_begin(&self, x: f64, y: f64) {
+        if self.state.borrow().read_only {
+            return;
+        }
         // Not while a drawing/erasing tool owns the pointer, and not while
         // editing or about to place a new box. The Lasso tool is fine: its
         // own gestures live on the primary button only.
@@ -3938,6 +3984,9 @@ impl Canvas {
     /// Shows what a drag starting under the pointer would do to the
     /// selection: resize it (on a corner handle) or move it.
     fn on_hover(&self, x: f64, y: f64) {
+        if self.state.borrow().read_only {
+            return;
+        }
         // Just past a page's right or bottom edge: it can be dragged.
         if self.state.borrow().edge_drag.is_none() && self.state.borrow().draw_op.is_none() {
             let edge = self.edge_at(x, y).map(|(_, right, bottom)| match (right, bottom) {
