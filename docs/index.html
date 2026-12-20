@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>inkpdf: write on your PDFs with a pen</title>
+  <meta name="description" content="inkpdf is a free, open-source PDF viewer and annotator for Linux and Windows, made for pen input: handwriting with pressure, highlighter, shapes, text, Markdown and LaTeX boxes, and export to a real PDF.">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#E4E6EA" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#101114" media="(prefers-color-scheme: dark)">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="inkpdf: write on your PDFs with a pen">
+  <meta property="og:description" content="A free, open-source PDF viewer and annotator for Linux and Windows, made for pen input.">
+  <meta property="og:url" content="https://shiraayuki.github.io/inkpdf/">
+  <meta property="og:image" content="https://shiraayuki.github.io/inkpdf/screenshots/main-window.png">
+  <link rel="canonical" href="https://shiraayuki.github.io/inkpdf/">
+  <link rel="icon" href="assets/inkpdf.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/style.css">
+  <script src="assets/site.js" defer></script>
+</head>
+<body>
+<!-- Line icons, drawn on a 24px grid; used with <use href="#i-..."> -->
+<svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-pen" viewBox="0 0 24 24"><path d="M4 20l1.2-4.4L16 4.8a2 2 0 0 1 2.8 0l.4.4a2 2 0 0 1 0 2.8L8.4 18.8z"/><path d="M14.5 6.5l3 3"/></symbol>
+  <symbol id="i-highlighter" viewBox="0 0 24 24"><path d="M9 13.5l7.6-8.6a2 2 0 0 1 2.9-.1l.7.7a2 2 0 0 1-.1 2.9L11.5 16z"/><path d="M9 13.5l-2 2 2.5 2.5 2-2"/><path d="M7 15.5L4.5 18l1.5 1.5 2-1"/><path d="M13 20.5h7"/></symbol>
+  <symbol id="i-shapes" viewBox="0 0 24 24"><rect x="3" y="3" width="10.5" height="10.5" rx="1.8"/><circle cx="15.5" cy="15.5" r="5.5"/></symbol>
+  <symbol id="i-text" viewBox="0 0 24 24"><path d="M5 7V5h14v2"/><path d="M12 5v14"/><path d="M9 19h6"/></symbol>
+  <symbol id="i-math" viewBox="0 0 24 24"><path d="M2.5 13h3l3.5 7L14 4h7.5"/><path d="M14.5 10.5l5 5.5M19.5 10.5l-5 5.5"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="9" cy="9.5" r="1.6"/><path d="M21 15.5l-4.5-4.5L7 20"/></symbol>
+  <symbol id="i-lasso" viewBox="0 0 24 24"><path d="M5.2 13.6C3.8 12.6 3 11.4 3 10c0-3.3 4-6 9-6s9 2.7 9 6-4 6-9 6c-1.2 0-2.4-.2-3.4-.5"/><path d="M6.5 13a2 2 0 1 0 2.2 2.8"/><path d="M7.4 16.9c-.3 1.5.2 2.6 1.6 3.1"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="8" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="8" rx="1.5"/><rect x="3.5" y="14.5" width="7" height="6" rx="1.5"/><rect x="13.5" y="14.5" width="7" height="6" rx="1.5"/></symbol>
+  <symbol id="i-page-plus" viewBox="0 0 24 24"><path d="M14 3H7.5A2.5 2.5 0 0 0 5 5.5v13A2.5 2.5 0 0 0 7.5 21h9a2.5 2.5 0 0 0 2.5-2.5V8z"/><path d="M14 3v5h5"/><path d="M12 11v6M9 14h6"/></symbol>
+  <symbol id="i-margin" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="11" height="14" rx="1.5"/><path d="M17.5 3.5h1.5a1.5 1.5 0 0 1 1.5 1.5v14a1.5 1.5 0 0 1-1.5 1.5H5a1.5 1.5 0 0 1-1.5-1.5v-1.5" stroke-dasharray="2 2.4"/><path d="M6.5 8h5M6.5 11.5h5"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h3.6l2.2 2.2h7.2A2.5 2.5 0 0 1 21 9.7v7.8a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/><path d="M3 10.5h18"/></symbol>
+  <symbol id="i-tabs" viewBox="0 0 24 24"><path d="M3 9V6.5A2.5 2.5 0 0 1 5.5 4h4.2l1.8 2.5h7A2.5 2.5 0 0 1 21 9v8.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/><path d="M3 9h18"/><path d="M14 6.5l1.2-2.5H19"/></symbol>
+  <symbol id="i-export" viewBox="0 0 24 24"><path d="M13 3H7.5A2.5 2.5 0 0 0 5 5.5v13A2.5 2.5 0 0 0 7.5 21H11"/><path d="M13 3l6 6v2"/><path d="M13 3v6h6"/><path d="M15 17.5h6M18.5 15l2.5 2.5-2.5 2.5"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5.5 5.5"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M12 18h8"/><path d="M4.5 6h.01M4.5 12h.01M7.5 18h.01" stroke-width="2.6"/></symbol>
+  <symbol id="i-split" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M12 4v16"/><path d="M6 9h3M6 12h3M15 9h3M15 12h3"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.6A8.2 8.2 0 1 1 9.4 4a6.6 6.6 0 0 0 10.6 10.6z"/></symbol>
+  <symbol id="i-present" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4M8 20.5h8"/><circle cx="15" cy="9.5" r="1.4" fill="currentColor"/><path d="M7 12.5l3.5-3"/></symbol>
+  <symbol id="i-touch" viewBox="0 0 24 24"><path d="M9 11V5.5a1.5 1.5 0 0 1 3 0V11"/><path d="M12 10.5V9a1.5 1.5 0 0 1 3 0v2"/><path d="M15 10.5a1.5 1.5 0 0 1 3 0V15a6 6 0 0 1-6 6h-.6a6 6 0 0 1-4.6-2.2L4.6 16a1.6 1.6 0 0 1 2.3-2.2L9 15.5"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l7.5 3v5.5c0 4.4-3.1 8-7.5 9.5-4.4-1.5-7.5-5.1-7.5-9.5V6z"/><path d="M8.8 12.2l2.2 2.2 4.3-4.4"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="3" width="12" height="14.5" rx="2"/><path d="M15.5 21H6a2 2 0 0 1-2-2V8.5"/><path d="M11.5 8h6M11.5 11.5h6"/></symbol>
+  <symbol id="i-restore" viewBox="0 0 24 24"><path d="M3.5 12a8.5 8.5 0 1 0 2.5-6L3.5 8.5"/><path d="M3.5 3.5v5h5"/><path d="M12 7.5V12l3 2"/></symbol>
+  <symbol id="i-offline" viewBox="0 0 24 24"><path d="M2.5 8.8a14 14 0 0 1 5-2.9M11 5.1a14 14 0 0 1 10.5 3.7"/><path d="M5.5 12.3a9.5 9.5 0 0 1 4.3-2.3M15.4 10.4a9.5 9.5 0 0 1 3.1 1.9"/><path d="M9 15.8a4.5 4.5 0 0 1 6 0"/><path d="M12 19.5h.01" stroke-width="2.6"/><path d="M3.5 3.5l17 17"/></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5"/><path d="M13.5 4.5l-3 15"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11"/><path d="M7.5 10.5L12 15l4.5-4.5"/><path d="M5 19.5h14"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+  <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10"/></symbol>
+  <symbol id="i-windows" viewBox="0 0 24 24"><path d="M3.5 5.6l7-1v6.9h-7zM12.5 4.3l8-1.1v8.3h-8zM3.5 12.5h7v6.9l-7-1zM12.5 12.5h8v8.3l-8-1.1z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-linux" viewBox="0 0 24 24"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v11a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 17.5z"/><path d="M8 9.5l3 2.5-3 2.5M12.5 15h3.5"/></symbol>
+</svg>
+
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="topbar">
+  <nav class="wrap topbar-inner" aria-label="Main">
+    <a class="brand" href="#top" aria-label="inkpdf, back to top">
+      <img src="assets/inkpdf.svg" alt="" width="28" height="28">
+      <span>inkpdf</span>
+    </a>
+    <ul class="nav-links">
+      <li><a href="#features">Features</a></li>
+      <li><a href="#screenshots">Screenshots</a></li>
+      <li><a href="#install">Install</a></li>
+      <li><a href="#shortcuts">Shortcuts</a></li>
+      <li><a href="#faq">FAQ</a></li>
+    </ul>
+    <a class="btn btn-small btn-outline" href="https://github.com/shiraayuki/inkpdf">
+      GitHub <svg class="ico ico-s" aria-hidden="true"><use href="#i-external"/></svg>
+    </a>
+  </nav>
+</header>
+
+<main id="main">
+
+<!-- ============ Hero ============ -->
+<section class="hero" id="top" aria-labelledby="hero-title">
+  <div class="wrap hero-text">
+    <img class="hero-logo" src="assets/inkpdf.svg" alt="inkpdf logo" width="88" height="88">
+    <h1 id="hero-title">Your PDFs, with a
+      <span class="inked">pen.<svg class="ink-stroke" viewBox="0 0 200 24" preserveAspectRatio="none" aria-hidden="true"><path d="M4 16c30-8 62-10 96-7 26 2 52 4 96-3"/></svg></span>
+    </h1>
+    <p class="lede">inkpdf is a PDF viewer and annotator for Linux and Windows, made for pen input.
+      Write, highlight and sketch on any PDF, add text and LaTeX math, rearrange the pages,
+      and export a real PDF when you're done.</p>
+    <div class="cta">
+      <a class="btn btn-primary" href="https://github.com/shiraayuki/inkpdf/releases/latest">
+        <svg class="ico" aria-hidden="true"><use href="#i-windows"/></svg> Download for Windows
+      </a>
+      <a class="btn btn-secondary" href="#install-linux">
+        <svg class="ico" aria-hidden="true"><use href="#i-linux"/></svg> Get it for Linux
+      </a>
+    </div>
+    <ul class="facts" aria-label="At a glance">
+      <li>Free &amp; open source (MIT)</li>
+      <li>Linux &amp; Windows</li>
+      <li>No telemetry, works offline</li>
+    </ul>
+  </div>
+  <div class="wrap wrap-wide">
+    <figure class="shot shot-hero">
+      <img src="screenshots/main-window.png" width="1600" height="1000" fetchpriority="high"
+           alt="The inkpdf window: a PDF page with handwritten notes and highlights, the tool rail on the left and the page thumbnails in the sidebar.">
+    </figure>
+  </div>
+</section>
+
+<!-- ============ Features ============ -->
+<section class="section" id="features" aria-labelledby="features-title">
+  <div class="wrap">
+    <header class="section-head">
+      <p class="eyebrow">Features</p>
+      <h2 id="features-title">Everything you'd do with paper, and then some</h2>
+      <p class="section-sub">Built for the Surface, a Wacom tablet or any pen display, and just as happy with a mouse.
+        Annotations live on their own layer above the PDF, so the original stays as it was.</p>
+    </header>
+
+    <div class="groups">
+      <article class="group" aria-labelledby="g-write">
+        <h3 id="g-write" class="group-title"><span class="dot"></span>Write &amp; draw</h3>
+        <ul class="feats">
+          <li><svg class="ico" aria-hidden="true"><use href="#i-pen"/></svg>
+            <div><strong>Pen with pressure</strong><span>Smoothed, vector strokes that follow your stylus pressure if you want them to.</span></div></li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-highlighter"/></svg>
+            <div><strong>Highlighter</strong><span>Mark freehand, or pick out the PDF's own text and highlight it.</span></div></li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-shapes"/></svg>
+            <div><strong>Shapes with fill</strong><span>Rectangles, ellipses and lines, with your own colors and an optional snap grid.</span></div></li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-math"/></svg>
+            <div><strong>Text, Markdown &amp; LaTeX</strong><span>Styled text boxes, Markdown with inline math, and boxes that are all formula.</span></div></li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-image"/></svg>
+            <div><strong>Images</strong><span>Place pictures on a page and crop them to what matters.</span></div></li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-lasso"/></svg>
+            <div><strong>Lasso &amp; undo</strong><span>Select freeform, restyle many objects at once, bring to front, and undo anything.</span></div></li>
+        </ul>
+      </article>
+
+      <article class="group" aria-labelledby="g-pages">
+        <h3 id="g-pages" class="group-title"><span class="dot"></span>Organize pages</h3>
+        <ul class="feats">
+          <li><svg class="ico" aria-hidden="true"><use href="#i-grid"/></svg>
+            <div><strong>Page thumbnails</strong><span>See every page at a glance; move, duplicate, rotate or delete them.</span></div></li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-page-plus"/></svg>
+            <div><strong>Insert PDFs &amp; blank pages</strong><span>Merge in another PDF, or add plain, grid, dotted or lined paper.</span></div></li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-margin"/></svg>
+            <div><strong>Room in the margins</strong><span>Write past the edge: a page grows space beside and below it as you need it.</span></div></li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-folder"/></svg>
+            <div><strong>File browser</strong><span>Recent files, folders and notes in a slide-in sidebar, no file dialog needed.</span></div></li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-tabs"/></svg>
+            <div><strong>Tabs</strong><span>Keep several documents open at once and switch between them.</span></div></li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-export"/></svg>
+            <div><strong>Export a real PDF</strong><span>Flatten the pages and every annotation into a standalone PDF that opens anywhere.</span></div></li>
+        </ul>
+      </article>
+
+      <article class="group" aria-labelledby="g-read">
+        <h3 id="g-read" class="group-title"><span class="dot"></span>Read &amp; present</h3>
+        <ul class="feats">
+          <li><svg class="ico" aria-hidden="true"><use href="#i-search"/></svg>
+            <div><strong>Search &amp; copy</strong><span>Find text in the PDF with <kbd>Ctrl</kbd>+<kbd>F</kbd> and copy it out.</span></div></li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-list"/></svg>
+            <div><strong>Table of contents</strong><span>Jump through the PDF's outline in the sidebar's Contents tab.</span></div></li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-split"/></svg>
+            <div><strong>Split view</strong><span>Read one document beside the one you're writing in.</span></div></li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-moon"/></svg>
+            <div><strong>Dark theme &amp; night mode</strong><span>A dark interface, and dark pages with light ink for late reading.</span></div></li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-present"/></svg>
+            <div><strong>Presentation mode</strong><span>Full-screen pages, one at a time, with a laser pointer.</span></div></li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-touch"/></svg>
+            <div><strong>Touch friendly</strong><span>Scroll with a finger while the pen writes; zoom with two fingers.</span></div></li>
+        </ul>
+      </article>
+
+      <article class="group" aria-labelledby="g-safe">
+        <h3 id="g-safe" class="group-title"><span class="dot"></span>Safe by design</h3>
+        <ul class="feats">
+          <li><svg class="ico" aria-hidden="true"><use href="#i-shield"/></svg>
+            <div><strong>Sandboxed PDF parsing</strong><span>PDFs are read in worker processes that can't write files or start programs.</span></div></li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-copy"/></svg>
+            <div><strong>Your PDF stays untouched</strong><span>Notes save to a self-contained <code>.inkpdf</code>; export writes a flattened copy.</span></div></li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-restore"/></svg>
+            <div><strong>Crash recovery</strong><span>Unsaved work is autosaved in the background and offered back after a crash.</span></div></li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-offline"/></svg>
+            <div><strong>No telemetry</strong><span>No accounts, no tracking, no network access at all.</span></div></li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-code"/></svg>
+            <div><strong>Native &amp; open</strong><span>A GTK&nbsp;4 and libadwaita app written in Rust, MIT licensed.</span></div></li>
+        </ul>
+      </article>
+    </div>
+  </div>
+</section>
+
+<!-- ============ Screenshots ============ -->
+<section class="section section-alt" id="screenshots" aria-labelledby="shots-title">
+  <div class="wrap">
+    <header class="section-head">
+      <p class="eyebrow">Screenshots</p>
+      <h2 id="shots-title">A calm workspace for your documents</h2>
+      <p class="section-sub">Tools stay in a slim rail and floating cards, out of the way of the page.
+        <a class="link-arrow" href="showcase/showcase.pdf">See an example document exported from inkpdf (PDF)<svg class="ico ico-s" aria-hidden="true"><use href="#i-arrow"/></svg></a></p>
+    </header>
+
+    <div class="showcase">
+      <figure class="show">
+        <div class="shot"><img src="screenshots/annotating.png" width="1600" height="1000" loading="lazy"
+             alt="Handwritten notes, highlights and shapes on a PDF page in inkpdf."></div>
+        <figcaption><h3>Write like on paper</h3>
+          <p>Pen, highlighter and shapes on any PDF. Strokes are smoothed as you write and stay sharp at every zoom level.</p></figcaption>
+      </figure>
+      <figure class="show">
+        <div class="shot"><img src="screenshots/latex-box.png" width="1600" height="1000" loading="lazy"
+             alt="A LaTeX math box in inkpdf showing a rendered formula on a page."></div>
+        <figcaption><h3>Math that looks like math</h3>
+          <p>Type LaTeX into a math box, or <code>$…$</code> into a text or Markdown box, and it renders as you go.
+            Formula too small? Right-click-drag inside the box to resize it.</p></figcaption>
+      </figure>
+    </div>
+
+    <div class="trio">
+      <figure class="mini">
+        <div class="shot"><img src="screenshots/split-view.png" width="1600" height="1000" loading="lazy"
+             alt="inkpdf in split view: one document on the left for writing, another on the right for reading."></div>
+        <figcaption><h3>Split view</h3>
+          <p>Keep the script, the exercise sheet or the paper you're citing open beside your notes.</p></figcaption>
+      </figure>
+      <figure class="mini">
+        <div class="shot"><img src="screenshots/dark-mode.png" width="1600" height="1000" loading="lazy"
+             alt="The inkpdf window in its dark theme."></div>
+        <figcaption><h3>Light or dark</h3>
+          <p>A quiet interface in both themes, with the pages always front and center.</p></figcaption>
+      </figure>
+      <figure class="mini">
+        <div class="shot"><img src="screenshots/night-mode.png" width="1600" height="1000" loading="lazy"
+             alt="Night mode in inkpdf: PDF pages shown dark with light text and ink."></div>
+        <figcaption><h3>Night mode</h3>
+          <p>Dark pages and light ink, colors kept, for reading in the evening. Exports stay as they are.</p></figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<!-- ============ Install ============ -->
+<section class="section" id="install" aria-labelledby="install-title">
+  <div class="wrap">
+    <header class="section-head">
+      <p class="eyebrow">Install</p>
+      <h2 id="install-title">Get inkpdf</h2>
+      <p class="section-sub">Windows builds are on the
+        <a href="https://github.com/shiraayuki/inkpdf/releases/latest">Releases page</a>.
+        On Linux, build a Flatpak or from source; packages for the AUR and Flathub are on the way.</p>
+    </header>
+
+    <div class="tabs" data-tabs>
+      <!-- site.js turns these panels into tabs; without JavaScript they simply follow each other. -->
+      <section class="panel" id="install-windows" data-tab="Windows" aria-labelledby="h-win">
+        <h3 id="h-win"><svg class="ico" aria-hidden="true"><use href="#i-windows"/></svg> Windows</h3>
+        <p class="note-small">For 64-bit Windows on x86-64 processors.</p>
+        <ol class="steps">
+          <li>
+            <p>Download from the <a href="https://github.com/shiraayuki/inkpdf/releases/latest">latest release</a>, either</p>
+            <ul>
+              <li><strong>the installer</strong> <code>inkpdf-setup-x86_64.exe</code> (recommended), or</li>
+              <li><strong>the portable zip</strong> <code>inkpdf-windows-x86_64.zip</code>: nothing to install, the folder can live anywhere.</li>
+            </ul>
+          </li>
+          <li>
+            <p>Installer: run it and follow the steps. Zip: unpack it and start <code>inkpdf\bin\inkpdf.exe</code>.</p>
+          </li>
+          <li>
+            <p>If Windows shows <q>Windows protected your PC</q>, click <strong>More info</strong>, then <strong>Run anyway</strong>.
+              SmartScreen warns about every app that isn't code-signed yet; inkpdf's builds aren't, for now.</p>
+          </li>
+        </ol>
+        <div class="callout">
+          <h4>Check the download (optional)</h4>
+          <p>Compare the file's SHA-256 with the checksum on the release page. In a Command Prompt or PowerShell, in the folder you downloaded to:</p>
+          <pre><code>certutil -hashfile inkpdf-windows-x86_64.zip SHA256</code></pre>
+        </div>
+        <div class="callout">
+          <h4>Tips</h4>
+          <ul>
+            <li>To see the PDF sandbox at work, start <code>inkpdf-selftest.bat</code> from the inkpdf folder. It should show <code>write: blocked</code>, <code>exec: blocked</code> and <code>read: allowed</code>.</li>
+            <li>Black borders or other drawing glitches? Start inkpdf with the environment variable <code>GSK_RENDERER=cairo</code> to draw in software, e.g. from a Command Prompt in the inkpdf folder:
+              <pre><code>set GSK_RENDERER=cairo
+bin\inkpdf.exe</code></pre></li>
+            <li>For pressure-sensitive writing, turn on <strong>Pressure sensitivity</strong> in the Pen settings.</li>
+          </ul>
+        </div>
+      </section>
+
+      <section class="panel" id="install-linux" data-tab="Arch Linux" aria-labelledby="h-aur">
+        <h3 id="h-aur"><svg class="ico" aria-hidden="true"><use href="#i-linux"/></svg> Arch Linux (AUR)</h3>
+        <p><span class="badge">Coming soon</span> Packages for the Arch User Repository are prepared and will be published soon:
+          <code>inkpdf</code> for releases and <code>inkpdf-git</code> for the latest code. Once they're up, install one with your AUR helper:</p>
+        <pre><code>yay -S inkpdf
+# or, following the main branch:
+yay -S inkpdf-git</code></pre>
+        <p>Until then, <a href="#install-flatpak">build the Flatpak</a> or <a href="#install-source">build from source</a>; both take a few minutes.</p>
+      </section>
+
+      <section class="panel" id="install-flatpak" data-tab="Flatpak" aria-labelledby="h-flatpak">
+        <h3 id="h-flatpak"><svg class="ico" aria-hidden="true"><use href="#i-linux"/></svg> Flatpak</h3>
+        <p><span class="badge">Flathub planned</span> Until inkpdf is on Flathub, build the Flatpak yourself from a checkout of the repository.
+          You need <code>flatpak</code> and <code>flatpak-builder</code>.</p>
+        <ol class="steps">
+          <li><p>Add Flathub and install the GNOME runtime and Rust:</p>
+            <pre><code>flatpak remote-add --if-not-exists --user flathub https://flathub.org/repo/flathub.flatpakrepo
+flatpak install --user flathub org.gnome.Platform//49 org.gnome.Sdk//49 \
+    org.freedesktop.Sdk.Extension.rust-stable//25.08</code></pre></li>
+          <li><p>Build, install and start it:</p>
+            <pre><code>git clone https://github.com/shiraayuki/inkpdf
+cd inkpdf
+flatpak-builder --user --install --force-clean build-dir io.github.shiraayuki.inkpdf.json
+flatpak run io.github.shiraayuki.inkpdf</code></pre></li>
+        </ol>
+        <p class="note-small">The first build compiles poppler and inkpdf offline and takes a few minutes.
+          The Flatpak's sandbox comes on top of inkpdf's own PDF sandbox, not instead of it.</p>
+      </section>
+
+      <section class="panel" id="install-source" data-tab="From source" aria-labelledby="h-src">
+        <h3 id="h-src"><svg class="ico" aria-hidden="true"><use href="#i-code"/></svg> Build from source</h3>
+        <p>You need Rust 1.85 or newer and the development packages of <code>gtk4</code>, <code>libadwaita</code> and <code>poppler-glib</code>. On Arch Linux:</p>
+        <pre><code>sudo pacman -S gtk4 libadwaita poppler-glib</code></pre>
+        <p>Then:</p>
+        <pre><code>git clone https://github.com/shiraayuki/inkpdf
+cd inkpdf
+cargo build --release
+./target/release/inkpdf</code></pre>
+        <p class="note-small">On other distributions, install the equivalent <code>-dev</code>/<code>-devel</code> packages. The Windows build is made on Linux too, in a container: see <code>packaging/windows/build.sh</code>.</p>
+      </section>
+    </div>
+  </div>
+</section>
+
+<!-- ============ Shortcuts ============ -->
+<section class="section section-alt" id="shortcuts" aria-labelledby="keys-title">
+  <div class="wrap">
+    <header class="section-head">
+      <p class="eyebrow">Keyboard</p>
+      <h2 id="keys-title">Shortcuts</h2>
+      <p class="section-sub">The defaults. Every one of them can be changed in Settings, and tool keys can be held to use a tool just for a moment.</p>
+    </header>
+
+    <div class="keys">
+      <div class="card keycard">
+        <h3>Tools</h3>
+        <table>
+          <caption class="sr-only">Tool shortcuts</caption>
+          <tbody>
+            <tr><th scope="row">Select</th><td><kbd>S</kbd></td></tr>
+            <tr><th scope="row">Pen</th><td><kbd>P</kbd></td></tr>
+            <tr><th scope="row">Highlighter</th><td><kbd>H</kbd></td></tr>
+            <tr><th scope="row">Eraser</th><td><kbd>E</kbd></td></tr>
+            <tr><th scope="row">Shapes</th><td><kbd>R</kbd></td></tr>
+            <tr><th scope="row">Text</th><td><kbd>T</kbd></td></tr>
+            <tr><th scope="row">Image</th><td><kbd>I</kbd></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="card keycard">
+        <h3>Edit &amp; view</h3>
+        <table>
+          <caption class="sr-only">Editing and view shortcuts</caption>
+          <tbody>
+            <tr><th scope="row">Undo</th><td><kbd>Ctrl</kbd>+<kbd>Z</kbd></td></tr>
+            <tr><th scope="row">Redo</th><td><kbd>Ctrl</kbd>+<kbd>Y</kbd> <span class="or">or</span> <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></td></tr>
+            <tr><th scope="row">Bring to front</th><td><kbd>Home</kbd></td></tr>
+            <tr><th scope="row">Send to back</th><td><kbd>End</kbd></td></tr>
+            <tr><th scope="row">Zoom in / out</th><td><kbd>Ctrl</kbd>+<kbd>+</kbd> / <kbd>Ctrl</kbd>+<kbd>−</kbd></td></tr>
+            <tr><th scope="row">Find</th><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td></tr>
+            <tr><th scope="row">Present</th><td><kbd>F5</kbd></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="card keycard">
+        <h3>Files</h3>
+        <table>
+          <caption class="sr-only">File shortcuts</caption>
+          <tbody>
+            <tr><th scope="row">Open</th><td><kbd>Ctrl</kbd>+<kbd>O</kbd></td></tr>
+            <tr><th scope="row">Save</th><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td></tr>
+            <tr><th scope="row">Save as</th><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd></td></tr>
+            <tr><th scope="row">Export PDF</th><td><kbd>Ctrl</kbd>+<kbd>E</kbd></td></tr>
+            <tr><th scope="row">Settings</th><td><kbd>Ctrl</kbd>+<kbd>,</kbd></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ FAQ ============ -->
+<section class="section" id="faq" aria-labelledby="faq-title">
+  <div class="wrap wrap-narrow">
+    <header class="section-head">
+      <p class="eyebrow">FAQ</p>
+      <h2 id="faq-title">Questions</h2>
+    </header>
+
+    <div class="faq">
+      <details>
+        <summary>Is inkpdf free?</summary>
+        <div class="answer">
+          <p>Yes, free of charge and open source. inkpdf's own code is under the
+            <a href="https://github.com/shiraayuki/inkpdf/blob/main/LICENSE">MIT license</a>.
+            It uses the poppler library (GPL) to read PDFs, so the ready-made builds, which include poppler,
+            fall under the GPL's terms when you pass them on.</p>
+        </div>
+      </details>
+      <details>
+        <summary>Does it change my PDF?</summary>
+        <div class="answer">
+          <p>No. inkpdf never writes to the PDF you opened. Your annotations are saved in an <code>.inkpdf</code> file:
+            compressed and self-contained, with a copy of the original PDF inside, so it opens anywhere you take it.</p>
+          <p>When you want a PDF to share or print, <strong>Export PDF</strong> (<kbd>Ctrl</kbd>+<kbd>E</kbd>) writes a new file
+            with the pages and every annotation flattened into it; it opens in any PDF reader.</p>
+        </div>
+      </details>
+      <details>
+        <summary>Does my pen work on Windows?</summary>
+        <div class="answer">
+          <p>inkpdf takes pen input through GTK&nbsp;4, which uses Windows Ink, the pen interface built into Windows,
+            pressure included. Pressure sensitivity is off by default: turn it on in the Pen settings. On a touchscreen a finger scrolls and zooms by default, so only the pen leaves marks (you can let fingers draw too, in Settings).</p>
+        </div>
+      </details>
+      <details>
+        <summary>What about my privacy?</summary>
+        <div class="answer">
+          <p>inkpdf has no telemetry, no accounts and no update checks, and it doesn't use the network at all: everything
+            stays on your computer. The Flatpak doesn't even ask for network access.</p>
+        </div>
+      </details>
+      <details>
+        <summary>How does the PDF sandbox work?</summary>
+        <div class="answer">
+          <p>A PDF is a complex file, and a damaged or malicious one could exploit a bug in the code that reads it.
+            So inkpdf never reads PDFs in its main process: a separate worker process does, and before it touches the
+            file it locks itself down, with Landlock and seccomp on Linux, and with a job object and low integrity
+            level on Windows. After that it can still read, but it can't write files or start programs.</p>
+        </div>
+      </details>
+      <details>
+        <summary>Something doesn't work. Where do I report it?</summary>
+        <div class="answer">
+          <p>Please <a href="https://github.com/shiraayuki/inkpdf/issues">open an issue on GitHub</a>, with your system
+            and the steps that lead to the problem. Ideas are welcome there too.</p>
+        </div>
+      </details>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="footer">
+  <div class="wrap footer-inner">
+    <div class="footer-brand">
+      <img src="assets/inkpdf.svg" alt="" width="32" height="32">
+      <div>
+        <strong>inkpdf</strong>
+        <p>A PDF viewer and annotator for Linux and Windows. MIT licensed.</p>
+      </div>
+    </div>
+    <ul class="footer-links">
+      <li><a href="https://github.com/shiraayuki/inkpdf">Source code on GitHub</a></li>
+      <li><a href="https://github.com/shiraayuki/inkpdf/releases">Releases</a></li>
+      <li><a href="https://github.com/shiraayuki/inkpdf/issues">Report a bug</a></li>
+      <li><a href="https://github.com/shiraayuki/inkpdf/blob/main/LICENSE">License</a></li>
+    </ul>
+  </div>
+</footer>
+</body>
+</html>
