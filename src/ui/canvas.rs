@@ -22,6 +22,8 @@ use crate::engine::pdf::{OutlineEntry, PageText, PdfDocument};
 use crate::ui::shortcuts::{Command, Keymap};
 
 const PAGE_GAP: f64 = 16.0;
+/// How many pages either side of those in view keep their renders.
+const KEEP_RENDERED: usize = 2;
 const MIN_ZOOM: f64 = 0.1;
 const MAX_ZOOM: f64 = 6.0;
 const ZOOM_STEP: f64 = 1.25;
@@ -679,6 +681,27 @@ impl PageCache {
     fn stale(&self, index: &usize) -> Option<&(cairo::ImageSurface, f64)> {
         self.stale.get(index)
     }
+
+    /// Lets go of the renders of pages before `first` and after `last`.
+    fn keep_near(&mut self, first: usize, last: usize) {
+        let near = |index: &usize| (first..=last).contains(index);
+        let before = self.fresh.len() + self.stale.len();
+        self.fresh.retain(|index, _| near(index));
+        self.stale.retain(|index, _| near(index));
+        if self.fresh.len() + self.stale.len() < before {
+            release_freed_memory();
+        }
+    }
+}
+
+/// Hands memory freed by big buffers (page renders) back to the system;
+/// glibc otherwise keeps much of it for reuse.
+fn release_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only walks the allocator's own free lists.
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 /// A zoom gesture (pinch, or Ctrl+scroll on a touchpad) in progress.
@@ -1048,10 +1071,14 @@ impl Canvas {
             let state = state.clone();
             let listeners = listeners.clone();
             let pending = Rc::new(Cell::new(false));
+            let (hadj, vadj) = (root.hadjustment(), root.vadjustment());
             area.set_draw_func(move |area, ctx, width, _height| {
+                // Only what is in view is drawn: the drawing area is as big as
+                // the whole document, and so is the cairo context's clip.
+                let view = (hadj.value(), vadj.value(), hadj.page_size(), vadj.page_size());
                 // Pages still shown from before a zoom change are rendered
                 // sharp one per frame, after this one is on screen.
-                if draw(&state, ctx, width) {
+                if draw(&state, ctx, width, view) {
                     let (state, area) = (state.clone(), area.clone());
                     glib::idle_add_local_once(move || {
                         state.borrow_mut().refine_ready = true;
@@ -1163,9 +1190,19 @@ impl Canvas {
         }
         self.area.add_controller(resize_drag);
 
-        // Track which page is in view so the current-page frame follows scrolling.
-        let this = self.clone();
-        self.root.vadjustment().connect_value_changed(move |_| this.recompute_current());
+        // Track which page is in view so the current-page frame follows
+        // scrolling, and draw what scrolls into view.
+        {
+            let this = self.clone();
+            self.root.vadjustment().connect_value_changed(move |_| {
+                this.area.queue_draw();
+                this.recompute_current();
+            });
+        }
+        {
+            let area = self.area.clone();
+            self.root.hadjustment().connect_value_changed(move |_| area.queue_draw());
+        }
 
         // Repaint the backdrop when the light/dark theme changes.
         let area = self.area.clone();
@@ -4931,9 +4968,11 @@ fn cursor_at(size: f64, glyphs: &[Glyph], dx: f64, dy: f64) -> usize {
     )
 }
 
-/// Draws the pages; returns whether some are shown from an earlier zoom
-/// and still need rendering sharp.
-fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) -> bool {
+/// Draws the pages in `view` (x, y, width, height of the visible part, in
+/// drawing area coordinates); returns whether some are shown from an
+/// earlier zoom and still need rendering sharp. Renders of pages well out
+/// of view are let go.
+fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32, view: (f64, f64, f64, f64)) -> bool {
     // Theme-aware canvas backdrop: dark grey in dark mode, a light grey in light
     // mode that still reads as distinct from the white page.
     let (r, g, b) = if adw::StyleManager::default().is_dark() {
@@ -4993,7 +5032,13 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) -> bool {
         lasso_op: lasso_op.as_ref(),
     };
 
-    let (_x0, cy0, _x1, cy1) = ctx.clip_extents().unwrap_or((0.0, 0.0, f64::MAX, f64::MAX));
+    // The visible band, in the coordinates the pages are laid out in.
+    let (_, vy, _, vh) = view;
+    let (cy0, cy1) = match live {
+        Some(live) => (live.under((0.0, vy)).1, live.under((0.0, vy + vh)).1),
+        None => (vy, vy + vh),
+    };
+    let mut shown_pages: Option<(usize, usize)> = None;
 
     let mut y = PAGE_GAP;
     for (i, page) in doc.pages.iter().enumerate() {
@@ -5001,7 +5046,11 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) -> bool {
         let ph = page.height * z;
         let x = ((width as f64) - pw) / 2.0;
 
-        if y + ph >= cy0 && y <= cy1 {
+        if y > cy1 {
+            break;
+        }
+        if y + ph >= cy0 {
+            shown_pages = Some(shown_pages.map_or((i, i), |(first, _)| (first, i)));
             // A render at this zoom; else one from before the zoom changed,
             // scaled (while zooming, or until its turn to be rendered);
             // else - while zooming - a plain sheet.
@@ -5070,6 +5119,12 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) -> bool {
         }
 
         y += ph + PAGE_GAP;
+    }
+    // Keep the renders of the pages in view and a few either side (for
+    // scrolling back and forth); let the rest go.
+    match shown_pages {
+        Some((first, last)) => cache.keep_near(first.saturating_sub(KEEP_RENDERED), last + KEEP_RENDERED),
+        None => cache.clear(),
     }
     unsharp
 }
