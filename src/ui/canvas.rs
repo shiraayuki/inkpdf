@@ -75,6 +75,10 @@ const STRAIGHT_MIN_LENGTH: f64 = 24.0;
 /// How long change notifications are held back so a burst of redraws (a pen
 /// stroke in progress, scrolling) reaches the listeners as one call.
 const NOTIFY_DELAY: Duration = Duration::from_millis(80);
+/// Presenting: how far scrolling on a touchpad goes to turn a page, and
+/// how long after a turn the rest of the flick is let pass.
+const PAGE_TURN_SCROLL: f64 = 40.0;
+const PAGE_TURN_QUIET: Duration = Duration::from_millis(300);
 
 /// A single character with its own style (color, font, highlight, weight).
 #[derive(Clone)]
@@ -1084,6 +1088,8 @@ struct State {
     touch_draws: bool,
     /// A zoom gesture in progress, shown by scaling what is on screen.
     live_zoom: Option<LiveZoom>,
+    /// Set while presenting: one page at a time, fitted to the view.
+    presenting: Option<Presenting>,
     /// Whether the next redraw may render one page sharp that is still
     /// shown from before a zoom change.
     refine_ready: bool,
@@ -1205,6 +1211,19 @@ pub enum LassoShape {
     Text,
 }
 
+/// Presenting: the pages are laid out a view's height apart, each fitted
+/// into it and centered, so the view shows exactly one; see
+/// `Canvas::start_presenting`.
+#[derive(Clone, Copy, Debug)]
+struct Presenting {
+    /// The page on show.
+    page: usize,
+    /// The zoom to go back to afterwards.
+    zoom_before: f64,
+    /// The view's size the pages are fitted to.
+    view: (f64, f64),
+}
+
 /// Callbacks run (debounced) after the canvas redraws - see `connect_changed`.
 type Listeners = Rc<RefCell<Vec<Rc<dyn Fn()>>>>;
 
@@ -1290,6 +1309,7 @@ impl Canvas {
             pressure: 1.0,
             touch_draws: false,
             live_zoom: None,
+            presenting: None,
             refine_ready: false,
             rendering: HashMap::new(),
             scale: 1.0,
@@ -1455,6 +1475,18 @@ impl Canvas {
             let area = self.area.clone();
             self.root.hadjustment().connect_value_changed(move |_| area.queue_draw());
         }
+        // Presenting, the pages follow the view's size (going full screen,
+        // say).
+        for adjustment in [self.root.hadjustment(), self.root.vadjustment()] {
+            let this = self.clone();
+            adjustment.connect_page_size_notify(move |_| {
+                let view = (this.root.hadjustment().page_size(), this.root.vadjustment().page_size());
+                let refit = this.state.borrow().presenting.is_some_and(|p| p.view != view);
+                if refit {
+                    this.fit_presentation();
+                }
+            });
+        }
 
         // Repaint the backdrop when the light/dark theme changes.
         let area = self.area.clone();
@@ -1497,8 +1529,33 @@ impl Canvas {
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
         scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
         let settle: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+        // Presenting: how far the fingers have scrolled towards turning the
+        // page, and until when a flick goes on without turning another.
+        let turning: Rc<Cell<(f64, Option<std::time::Instant>)>> = Rc::new(Cell::new((0.0, None)));
         let this = self.clone();
         scroll.connect_scroll(move |ctrl, _dx, dy| {
+            if this.is_presenting() {
+                // A notch of the wheel turns a page; on a touchpad a stretch
+                // of scrolling does, then nothing until the flick is over.
+                let now = std::time::Instant::now();
+                let (mut so_far, quiet_until) = turning.get();
+                if ctrl.unit() == gdk::ScrollUnit::Surface {
+                    if quiet_until.is_some_and(|until| now < until) {
+                        turning.set((0.0, Some(now + PAGE_TURN_QUIET)));
+                        return glib::Propagation::Stop;
+                    }
+                    so_far += dy;
+                    if so_far.abs() >= PAGE_TURN_SCROLL {
+                        this.present_step(so_far.signum() as isize);
+                        turning.set((0.0, Some(now + PAGE_TURN_QUIET)));
+                    } else {
+                        turning.set((so_far, None));
+                    }
+                } else if dy != 0.0 {
+                    this.present_step(dy.signum() as isize);
+                }
+                return glib::Propagation::Stop;
+            }
             if !ctrl.current_event_state().contains(gdk::ModifierType::CONTROL_MASK) {
                 return glib::Propagation::Proceed;
             }
@@ -2493,6 +2550,10 @@ impl Canvas {
     /// it, in points) shows at (`x`, `y`) in the visible area - in the same
     /// frame, so nothing jumps.
     fn zoom_keeping(&self, zoom: f64, spot: Option<(usize, f64, f64)>, (x, y): (f64, f64)) {
+        // Presenting, the page is fitted to the view.
+        if self.is_presenting() {
+            return;
+        }
         self.commit_editing();
         let changed = {
             let mut st = self.state.borrow_mut();
@@ -2535,10 +2596,139 @@ impl Canvas {
         self.area.queue_draw();
     }
 
+    pub fn is_presenting(&self) -> bool {
+        self.state.borrow().presenting.is_some()
+    }
+
+    /// The page on show while presenting, and how many there are.
+    pub fn presenting_page(&self) -> Option<(usize, usize)> {
+        let st = self.state.borrow();
+        let presenting = st.presenting?;
+        Some((presenting.page, st.doc.as_ref().map_or(0, |d| d.pages.len())))
+    }
+
+    /// Shows the current page alone, fitted to the view and centered (the
+    /// pages before and after it out of sight), until `stop_presenting`.
+    /// Drawing goes on as before.
+    pub fn start_presenting(&self) {
+        if self.is_presenting() {
+            return;
+        }
+        self.commit_editing();
+        let page = self.current_index();
+        {
+            let mut st = self.state.borrow_mut();
+            st.presenting = Some(Presenting { page, zoom_before: st.zoom, view: (0.0, 0.0) });
+        }
+        // Scrolling turns pages now (see the scroll controller): no bars.
+        self.root.set_policy(gtk::PolicyType::External, gtk::PolicyType::External);
+        self.fit_presentation();
+        // For the keys that turn the pages.
+        self.area.grab_focus();
+    }
+
+    /// Back to the pages as they were, at the zoom from before, on the
+    /// page presented last.
+    pub fn stop_presenting(&self) {
+        let Some(presenting) = self.state.borrow_mut().presenting.take() else {
+            return;
+        };
+        self.root.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+        self.set_layout_zoom(presenting.zoom_before);
+        self.update_layout();
+        let (hadj, vadj) = (self.root.hadjustment(), self.root.vadjustment());
+        let (content_w, content_h) = content_size(&self.state.borrow());
+        let top = self.state.borrow().tops.get(presenting.page).copied().unwrap_or(0.0);
+        // The scroll range only follows once the area is laid out: set it now.
+        let upper_w = content_w.max(hadj.page_size());
+        let upper_h = content_h.max(vadj.page_size());
+        let sx = ((upper_w - hadj.page_size()) / 2.0).max(0.0);
+        let sy = (top - PAGE_GAP / 2.0).clamp(0.0, (upper_h - vadj.page_size()).max(0.0));
+        hadj.configure(sx, 0.0, upper_w, hadj.step_increment(), hadj.page_increment(), hadj.page_size());
+        vadj.configure(sy, 0.0, upper_h, vadj.step_increment(), vadj.page_increment(), vadj.page_size());
+        self.area.queue_draw();
+    }
+
+    /// Changes the zoom the pages are laid out at; the caller lays them out.
+    fn set_layout_zoom(&self, zoom: f64) {
+        let mut st = self.state.borrow_mut();
+        if (zoom - st.zoom).abs() >= f64::EPSILON {
+            let old = st.render_zoom();
+            st.zoom = zoom;
+            st.cache.zoomed(old);
+            st.refine_ready = false;
+        }
+    }
+
+    /// Fits the pages to the view as it is now and shows the page on show.
+    fn fit_presentation(&self) {
+        let (hadj, vadj) = (self.root.hadjustment(), self.root.vadjustment());
+        let view = (hadj.page_size(), vadj.page_size());
+        if view.0 < 1.0 || view.1 < 1.0 {
+            return;
+        }
+        let zoom = {
+            let mut st = self.state.borrow_mut();
+            let Some(presenting) = st.presenting.as_mut() else {
+                return;
+            };
+            presenting.view = view;
+            presenting_zoom(st.doc.as_ref().map_or(&[][..], |d| &d.pages[..]), view)
+        };
+        self.set_layout_zoom(zoom);
+        self.update_cursor();
+        self.update_layout();
+        self.show_presented_page();
+    }
+
+    /// Scrolls the page on show into the view.
+    fn show_presented_page(&self) {
+        let Some(presenting) = self.state.borrow().presenting else {
+            return;
+        };
+        let (view_w, view_h) = presenting.view;
+        let (content_w, content_h) = content_size(&self.state.borrow());
+        let (hadj, vadj) = (self.root.hadjustment(), self.root.vadjustment());
+        hadj.configure(0.0, 0.0, content_w.max(view_w), hadj.step_increment(), hadj.page_increment(), view_w);
+        vadj.configure(
+            presenting.page as f64 * view_h,
+            0.0,
+            content_h.max(view_h),
+            vadj.step_increment(),
+            view_h,
+            view_h,
+        );
+        self.area.queue_draw();
+    }
+
+    /// Shows page `index` (kept in range) while presenting.
+    pub fn present_page(&self, index: usize) {
+        {
+            let mut st = self.state.borrow_mut();
+            let count = st.doc.as_ref().map_or(0, |d| d.pages.len());
+            let Some(presenting) = st.presenting.as_mut() else {
+                return;
+            };
+            if count == 0 {
+                return;
+            }
+            presenting.page = index.min(count - 1);
+        }
+        self.commit_editing();
+        self.show_presented_page();
+    }
+
+    /// Turns `by` pages on (back, if negative) while presenting.
+    pub fn present_step(&self, by: isize) {
+        if let Some((page, _)) = self.presenting_page() {
+            self.present_page(page.saturating_add_signed(by));
+        }
+    }
+
     /// Starts a zoom gesture with the fingers (or pointer) at (`x`, `y`)
     /// in the visible area. Nothing if one is under way.
     fn begin_live_zoom(&self, x: f64, y: f64) {
-        if self.state.borrow().live_zoom.is_some() {
+        if self.state.borrow().live_zoom.is_some() || self.is_presenting() {
             return;
         }
         self.commit_editing();
@@ -5009,6 +5199,12 @@ impl Canvas {
             let mut st = self.state.borrow_mut();
             st.layout_revision += 1;
             let (tops, content) = match st.doc.as_ref() {
+                Some(doc) if let Some(presenting) = st.presenting => {
+                    let (view_w, view_h) = presenting.view;
+                    let tops = presenting_tops(&doc.pages, st.zoom, view_h);
+                    let height = tops.last().copied().unwrap_or(0.0);
+                    (tops, (view_w, height))
+                }
                 Some(doc) => {
                     let tops = page_tops(&doc.pages, st.zoom);
                     let widest = doc.pages.iter().map(|p| p.width * st.zoom).fold(0.0, f64::max);
@@ -5291,6 +5487,25 @@ fn page_tops(pages: &[Page], z: f64) -> Vec<f64> {
     tops
 }
 
+/// Where each of `pages`' top edges is while presenting (see `Presenting`):
+/// page `i` centered in the `i`-th view-high band; then where the bands end.
+fn presenting_tops(pages: &[Page], z: f64, view_h: f64) -> Vec<f64> {
+    let mut tops: Vec<f64> = pages
+        .iter()
+        .enumerate()
+        .map(|(i, page)| i as f64 * view_h + ((view_h - page.height * z) / 2.0).max(0.0))
+        .collect();
+    tops.push(pages.len() as f64 * view_h);
+    tops
+}
+
+/// The zoom that fits each of `pages` whole into a `view`.
+fn presenting_zoom(pages: &[Page], (view_w, view_h): (f64, f64)) -> f64 {
+    let widest = pages.iter().map(|p| p.width).fold(1.0, f64::max);
+    let highest = pages.iter().map(|p| p.height).fold(1.0, f64::max);
+    (view_w / widest).min(view_h / highest).clamp(MIN_ZOOM, MAX_ZOOM)
+}
+
 /// The page whose slot - it and the gap after it - holds height `y`, by
 /// `tops` (see `page_tops`): the first above everything, the last below
 /// everything. `None` without pages.
@@ -5534,7 +5749,10 @@ fn page_pixels(page: &Page, zoom: f64) -> (i32, i32) {
 fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32, view: (f64, f64, f64, f64)) -> Frame {
     // Theme-aware canvas backdrop: dark grey in dark mode, a light grey in light
     // mode that still reads as distinct from the white page.
-    let (r, g, b) = if adw::StyleManager::default().is_dark() {
+    let presenting = state.borrow().presenting.is_some();
+    let (r, g, b) = if presenting {
+        (0.0, 0.0, 0.0)
+    } else if adw::StyleManager::default().is_dark() {
         CANVAS_BG_DARK
     } else {
         CANVAS_BG_LIGHT
@@ -5677,10 +5895,12 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32, view: (f64
                 }
             }
 
-            ctx.rectangle(x, y, pw, ph);
-            ctx.set_source_rgba(0.0, 0.0, 0.0, 0.35);
-            ctx.set_line_width(1.0);
-            let _ = ctx.stroke();
+            if !presenting {
+                ctx.rectangle(x, y, pw, ph);
+                ctx.set_source_rgba(0.0, 0.0, 0.0, 0.35);
+                ctx.set_line_width(1.0);
+                let _ = ctx.stroke();
+            }
 
             let _ = ctx.save();
             ctx.translate(x, y);
@@ -8310,6 +8530,30 @@ mod tests {
             8.0,
         );
         assert_eq!(apart, pressure_samples(Joined::one(&points), Joined::one(&pressures), 8.0));
+    }
+
+    #[test]
+    fn presenting_fits_every_page_and_gives_each_a_view_of_its_own() {
+        let page = |width: f64, height: f64| {
+            let mut page = a4_page();
+            page.width = width;
+            page.height = height;
+            page
+        };
+        // A portrait page and a smaller one on a wide view: fitted by height.
+        let pages = [page(600.0, 800.0), page(300.0, 400.0)];
+        let z = presenting_zoom(&pages, (1280.0, 800.0));
+        assert!((z - 1.0).abs() < 1e-9);
+        let tops = presenting_tops(&pages, z, 800.0);
+        assert_eq!(tops, vec![0.0, 800.0 + 200.0, 1600.0]);
+        // Each page's band holds the middle of its view.
+        assert_eq!(page_slot(&tops, 400.0), Some(0));
+        assert_eq!(page_slot(&tops, 1200.0), Some(1));
+        // A wide slide on the same view: fitted by width, centered up and down.
+        let slides = [page(1600.0, 900.0)];
+        let z = presenting_zoom(&slides, (1280.0, 800.0));
+        assert!((z - 0.8).abs() < 1e-9);
+        assert_eq!(presenting_tops(&slides, z, 800.0), vec![40.0, 800.0]);
     }
 
     #[test]

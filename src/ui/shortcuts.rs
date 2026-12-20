@@ -21,6 +21,7 @@ pub enum Command {
     InsertPdf,
     Settings,
     Find,
+    Present,
     Undo,
     Redo,
     ZoomIn,
@@ -44,7 +45,7 @@ pub struct CommandInfo {
 }
 
 /// Every command, tools first, in the order Settings lists them.
-pub const COMMANDS: [CommandInfo; 18] = [
+pub const COMMANDS: [CommandInfo; 19] = [
     CommandInfo { command: Command::Select, id: "select", label: "Select", defaults: &["s"] },
     CommandInfo { command: Command::Pen, id: "pen", label: "Pen", defaults: &["p"] },
     CommandInfo { command: Command::Highlighter, id: "highlighter", label: "Highlighter", defaults: &["h"] },
@@ -67,6 +68,7 @@ pub const COMMANDS: [CommandInfo; 18] = [
         defaults: &["<Control>minus", "<Control>KP_Subtract"],
     },
     CommandInfo { command: Command::Find, id: "find", label: "Find", defaults: &["<Control>f"] },
+    CommandInfo { command: Command::Present, id: "present", label: "Present", defaults: &["F5"] },
     CommandInfo { command: Command::Open, id: "open", label: "Open", defaults: &["<Control>o"] },
     CommandInfo { command: Command::Save, id: "save", label: "Save", defaults: &["<Control>s"] },
     CommandInfo { command: Command::SaveAs, id: "save-as", label: "Save as", defaults: &["<Control><Shift>s"] },
@@ -80,8 +82,16 @@ pub const TOOLS: [Command; 7] =
     [Command::Select, Command::Pen, Command::Highlighter, Command::Eraser, Command::Shapes, Command::Text, Command::Image];
 
 /// The window commands: application accelerators on `win.<id>`.
-pub const WINDOW_COMMANDS: [Command; 7] =
-    [Command::Open, Command::Save, Command::SaveAs, Command::ExportPdf, Command::InsertPdf, Command::Settings, Command::Find];
+pub const WINDOW_COMMANDS: [Command; 8] = [
+    Command::Open,
+    Command::Save,
+    Command::SaveAs,
+    Command::ExportPdf,
+    Command::InsertPdf,
+    Command::Settings,
+    Command::Find,
+    Command::Present,
+];
 
 pub fn info(command: Command) -> &'static CommandInfo {
     COMMANDS.iter().find(|i| i.command == command).expect("every command is listed")

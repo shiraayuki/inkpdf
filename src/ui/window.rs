@@ -130,6 +130,8 @@ pub struct WindowUi {
     browser_refresh: Rc<RefCell<Option<Action>>>,
     /// Opens the sidebar on its Settings tab; set once the sidebar exists.
     settings_opener: Rc<RefCell<Option<Action>>>,
+    /// Starts presenting, or stops; set once the window is put together.
+    presenter: Rc<RefCell<Option<Action>>>,
     search_bar: SearchBar,
     /// The keyboard shortcuts in force.
     keymap: Rc<RefCell<Keymap>>,
@@ -414,6 +416,13 @@ impl WindowUi {
     }
 
     /// Opens the sidebar on its Settings tab.
+    fn toggle_presenting(&self) {
+        let presenter = self.presenter.borrow().clone();
+        if let Some(toggle) = presenter {
+            toggle();
+        }
+    }
+
     fn show_settings(&self) {
         let opener = self.settings_opener.borrow().clone();
         if let Some(open) = opener {
@@ -1065,6 +1074,7 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
         show_hidden: Rc::new(Cell::new(saved.show_hidden)),
         browser_refresh: Rc::new(RefCell::new(None)),
         settings_opener: Rc::new(RefCell::new(None)),
+        presenter: Rc::new(RefCell::new(None)),
         search_bar,
         keymap: Rc::new(RefCell::new(Keymap::with_changes(saved.shortcuts.clone()))),
         show_tool_keys: tool_ui.show_keys.clone(),
@@ -1113,6 +1123,8 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
         fit(browse);
         split_view.connect_show_sidebar_notify(move |split_view| fit(split_view.shows_sidebar()));
     }
+    *ui.presenter.borrow_mut() =
+        Some(presentation(&ui, &[handle.upcast_ref(), recover.upcast_ref()], &split_view, &overlay));
     {
         let split_view = split_view.clone();
         let show_settings = sidebar.show_settings.clone();
@@ -1287,6 +1299,7 @@ fn build_main_menu() -> gtk::MenuButton {
     list.append(&line());
     list.append(&item("Insert PDF into this document…", "win.insert-pdf"));
     list.append(&line());
+    list.append(&item("Present", "win.present"));
     list.append(&item("Settings", "win.settings"));
     popover.connect_show(move |popover| {
         let app = popover.root().and_downcast::<gtk::Window>().and_then(|w| w.application());
@@ -1560,7 +1573,7 @@ pub(crate) fn insert_image_dialog(anchor: &gtk::Button, canvas: &Canvas) {
 fn register_actions(window: &adw::ApplicationWindow, ui: &WindowUi) {
     type Handler = Box<dyn Fn(&WindowUi)>;
     // Their keys come from the keymap (`apply_shortcuts`).
-    let actions: [(&str, Handler); 7] = [
+    let actions: [(&str, Handler); 8] = [
         ("open", Box::new(open_entry)),
         ("save", Box::new(|ui: &WindowUi| ui.save())),
         ("save-as", Box::new(save_dialog)),
@@ -1568,6 +1581,7 @@ fn register_actions(window: &adw::ApplicationWindow, ui: &WindowUi) {
         ("insert-pdf", Box::new(insert_pdf_dialog)),
         ("settings", Box::new(|ui: &WindowUi| ui.show_settings())),
         ("find", Box::new(|ui: &WindowUi| ui.search_bar.open())),
+        ("present", Box::new(|ui: &WindowUi| ui.toggle_presenting())),
     ];
     for (name, handler) in actions {
         let action = gio::SimpleAction::new(name, None);
@@ -1576,6 +1590,139 @@ fn register_actions(window: &adw::ApplicationWindow, ui: &WindowUi) {
         window.add_action(&action);
     }
     ui.apply_shortcuts();
+}
+
+/// How long the page number shows while presenting, after a page turn.
+const PRESENT_HINT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What presenting put away, to bring back afterwards.
+struct Hidden {
+    fullscreen: bool,
+    sidebar: bool,
+    /// The bars and floating controls that were showing.
+    widgets: Vec<gtk::Widget>,
+}
+
+/// Sets up presenting and returns what starts or stops it. Presenting
+/// fills the screen with the page on show: `bars` (above the canvas), the
+/// sidebar of `split_view` and every control floating over the canvas in
+/// `overlay` go away. Keys and the scroll wheel turn the pages, Escape
+/// stops; the page number shows for a moment after each turn.
+fn presentation(ui: &WindowUi, bars: &[&gtk::Widget], split_view: &adw::OverlaySplitView, overlay: &gtk::Overlay) -> Action {
+    let hint = gtk::Label::new(None);
+    hint.add_css_class("rl-present-hint");
+    hint.set_halign(gtk::Align::Center);
+    hint.set_valign(gtk::Align::End);
+    hint.set_margin_bottom(24);
+    hint.set_can_target(false);
+    hint.set_visible(false);
+    overlay.add_overlay(&hint);
+
+    // Shows "page / pages · Esc" for a moment.
+    let hide_later: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let show_hint: Rc<dyn Fn()> = {
+        let (canvas, hint) = (ui.canvas.clone(), hint.clone());
+        Rc::new(move || {
+            let Some((page, count)) = canvas.presenting_page() else {
+                return;
+            };
+            hint.set_text(&format!("{} / {count}  ·  Esc", page + 1));
+            hint.set_visible(true);
+            if let Some(id) = hide_later.borrow_mut().take() {
+                id.remove();
+            }
+            let (hint, again) = (hint.clone(), hide_later.clone());
+            *hide_later.borrow_mut() = Some(glib::timeout_add_local_once(PRESENT_HINT, move || {
+                again.borrow_mut().take();
+                hint.set_visible(false);
+            }));
+        })
+    };
+
+    let hidden: Rc<RefCell<Option<Hidden>>> = Rc::new(RefCell::new(None));
+    let toggle: Action = {
+        let (ui, hidden, hint, show_hint) = (ui.clone(), hidden.clone(), hint.clone(), show_hint.clone());
+        let bars: Vec<gtk::Widget> = bars.iter().map(|bar| (*bar).clone()).collect();
+        let (split_view, overlay) = (split_view.clone(), overlay.clone());
+        Rc::new(move || {
+            let window = &ui.window;
+            if let Some(was) = hidden.borrow_mut().take() {
+                ui.canvas.stop_presenting();
+                hint.set_visible(false);
+                for widget in &was.widgets {
+                    widget.set_visible(true);
+                }
+                split_view.set_show_sidebar(was.sidebar);
+                if !was.fullscreen {
+                    window.unfullscreen();
+                }
+                return;
+            }
+            if ui.canvas.page_count() == 0 {
+                return;
+            }
+            // Everything over the canvas but the canvas itself (and the
+            // page number, which shows on its own).
+            let mut floating = Vec::new();
+            let mut child = overlay.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                if widget != ui.canvas.root.clone().upcast::<gtk::Widget>() && widget != hint.clone().upcast::<gtk::Widget>() {
+                    floating.push(widget);
+                }
+            }
+            let widgets: Vec<gtk::Widget> =
+                bars.iter().cloned().chain(floating).filter(|widget| widget.is_visible()).collect();
+            for widget in &widgets {
+                widget.set_visible(false);
+            }
+            *hidden.borrow_mut() =
+                Some(Hidden { fullscreen: window.is_fullscreen(), sidebar: split_view.shows_sidebar(), widgets });
+            split_view.set_show_sidebar(false);
+            window.fullscreen();
+            ui.canvas.start_presenting();
+            show_hint();
+        })
+    };
+
+    // Keys that turn the pages, and Escape, while presenting (unless a text
+    // box is being typed in).
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    {
+        let (ui, toggle, show_hint) = (ui.clone(), toggle.clone(), show_hint.clone());
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            let canvas = &ui.canvas;
+            if !canvas.is_presenting() || !canvas.takes_shortcut_keys() || !mods.is_empty() {
+                return glib::Propagation::Proceed;
+            }
+            let count = canvas.presenting_page().map_or(0, |(_, count)| count);
+            match key {
+                gdk::Key::Escape => toggle(),
+                gdk::Key::Right | gdk::Key::Down | gdk::Key::Page_Down | gdk::Key::space => canvas.present_step(1),
+                gdk::Key::Left | gdk::Key::Up | gdk::Key::Page_Up | gdk::Key::BackSpace => canvas.present_step(-1),
+                gdk::Key::Home => canvas.present_page(0),
+                gdk::Key::End => canvas.present_page(count.saturating_sub(1)),
+                _ => return glib::Propagation::Proceed,
+            }
+            show_hint();
+            glib::Propagation::Stop
+        });
+    }
+    ui.window.add_controller(keys);
+
+    // A page turned by scrolling shows its number too.
+    {
+        let (canvas, show_hint) = (ui.canvas.clone(), show_hint.clone());
+        let shown: Cell<Option<usize>> = Cell::new(None);
+        ui.canvas.connect_changed(move || {
+            let page = canvas.presenting_page().map(|(page, _)| page);
+            if shown.replace(page) != page && page.is_some() {
+                show_hint();
+            }
+        });
+    }
+    toggle
 }
 
 /// How long a tool key must be held for the tool to last only while it is
