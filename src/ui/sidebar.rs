@@ -188,6 +188,10 @@ impl SettingsTab {
                 canvas.set_snap_grid(SnapGrid { enabled: on, ..canvas.snap_grid() });
             })
         };
+        let show = {
+            let canvas = canvas.clone();
+            switch_row("Show grid", canvas.show_grid(), move |on| canvas.set_show_grid(on))
+        };
         let size = {
             let canvas = canvas.clone();
             number_row("Cell size (pt)", SnapGrid::MIN_SIZE, SnapGrid::MAX_SIZE, grid.size, move |v| {
@@ -206,6 +210,7 @@ impl SettingsTab {
             switch_row("Straighten lines", canvas.straighten(), move |on| canvas.set_straighten(on))
         };
         grid_group.add(&snap);
+        grid_group.add(&show);
         grid_group.add(&size);
         grid_group.add(&offset);
         grid_group.add(&straighten);
@@ -231,6 +236,7 @@ impl SettingsTab {
                 let grid = canvas.snap_grid();
                 touching.set_active(canvas.select_touching());
                 snap.set_active(grid.enabled);
+                show.set_active(canvas.show_grid());
                 size.set_value(grid.size);
                 offset.set_value(grid.offset);
                 straighten.set_active(canvas.straighten());

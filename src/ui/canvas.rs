@@ -542,6 +542,8 @@ struct State {
     snap: SnapGrid,
     /// Whether straight-ish pen and highlighter strokes are straightened.
     straighten: bool,
+    /// Whether the snap grid is drawn over the pages (on screen only).
+    show_grid: bool,
     /// Rectangles and ellipses are drawn with equal sides: squares, circles.
     shape_regular: bool,
     /// Shift / Alt as of the latest pointer event. Shift keeps proportions
@@ -709,6 +711,7 @@ impl Canvas {
             select_touching: true,
             snap: SnapGrid::default(),
             straighten: true,
+            show_grid: false,
             shape_regular: false,
             shift: false,
             alt: false,
@@ -1302,6 +1305,17 @@ impl Canvas {
     /// Whether straight-ish pen and highlighter strokes are straightened.
     pub fn set_straighten(&self, straighten: bool) {
         self.state.borrow_mut().straighten = straighten;
+        self.area.queue_draw();
+    }
+
+    pub fn show_grid(&self) -> bool {
+        self.state.borrow().show_grid
+    }
+
+    /// Whether the snap grid is drawn over the pages. Only on screen: it is
+    /// never part of thumbnails, saved files or exports.
+    pub fn set_show_grid(&self, show: bool) {
+        self.state.borrow_mut().show_grid = show;
         self.area.queue_draw();
     }
 
@@ -3534,12 +3548,15 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) {
         draw_op,
         lasso_selected,
         lasso_op,
+        show_grid,
+        snap,
         ..
     } = &mut *st;
     let Some(doc) = doc.as_ref() else {
         return;
     };
     let z = *zoom;
+    let grid = show_grid.then_some(*snap);
     let overlay = Overlay {
         place_kind: *place_kind,
         editing: editing.as_ref(),
@@ -3574,12 +3591,41 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32) {
             let _ = ctx.save();
             ctx.translate(x, y);
             ctx.scale(z, z);
+            if let Some(grid) = grid {
+                draw_snap_grid(ctx, &grid, page.width, page.height, z);
+            }
             draw_overlay(ctx, page, i, z, &overlay);
             let _ = ctx.restore();
         }
 
         y += ph + PAGE_GAP;
     }
+}
+
+/// Draws the snap grid over a page (page-point coordinates, context scaled
+/// to `zoom`): hairlines in a cool tone that reads apart from a page's own
+/// ruling. Left out where its lines would be packed too tightly to see.
+fn draw_snap_grid(c: &cairo::Context, grid: &SnapGrid, pw: f64, ph: f64, zoom: f64) {
+    let size = grid.size.clamp(SnapGrid::MIN_SIZE, SnapGrid::MAX_SIZE);
+    if size * zoom < 4.0 {
+        return;
+    }
+    let first = grid.offset.rem_euclid(size);
+    c.set_source_rgba(0.26, 0.47, 0.86, 0.28);
+    c.set_line_width(1.0 / zoom);
+    let mut x = first;
+    while x <= pw {
+        c.move_to(x, 0.0);
+        c.line_to(x, ph);
+        x += size;
+    }
+    let mut y = first;
+    while y <= ph {
+        c.move_to(0.0, y);
+        c.line_to(pw, y);
+        y += size;
+    }
+    let _ = c.stroke();
 }
 
 /// Draws a blank page's background ruling in page-point coordinates (the

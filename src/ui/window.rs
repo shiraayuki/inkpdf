@@ -370,6 +370,7 @@ impl WindowUi {
             snap_size: grid.size,
             snap_offset: grid.offset,
             straighten_lines: self.canvas.straighten(),
+            show_grid: self.canvas.show_grid(),
             shape_regular: self.canvas.shape_regular(),
             places: self.places.borrow().clone(),
             pen_color: self.canvas.pen_color(),
@@ -764,6 +765,7 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
     canvas.set_select_touching(saved.select_touching);
     canvas.set_snap_grid(SnapGrid { enabled: saved.snap_enabled, size: saved.snap_size, offset: saved.snap_offset });
     canvas.set_straighten(saved.straighten_lines);
+    canvas.set_show_grid(saved.show_grid);
     canvas.set_shape_regular(saved.shape_regular);
 
     // --- the canvas with its floating controls: tool rail and options card on

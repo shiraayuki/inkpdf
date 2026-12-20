@@ -41,6 +41,8 @@ pub struct AppSettings {
     pub snap_offset: f64,
     /// Whether straight-ish pen and highlighter strokes are straightened.
     pub straighten_lines: bool,
+    /// Whether the snap grid is drawn over the pages.
+    pub show_grid: bool,
     /// Rectangles and ellipses are drawn as squares and circles.
     pub shape_regular: bool,
     /// Folders the user pinned in the file browser, in the order pinned.
@@ -71,6 +73,7 @@ impl Default for AppSettings {
             snap_size: 10.0,
             snap_offset: 0.0,
             straighten_lines: true,
+            show_grid: false,
             shape_regular: false,
             places: Vec::new(),
         }
