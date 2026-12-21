@@ -78,9 +78,10 @@ const TEXT_MAX_SIZE: f64 = 400.0;
 /// straightened when it is finished.
 const STRAIGHT_MIN_LENGTH: f64 = 24.0;
 /// How long the pen rests at a stroke's end before the stroke becomes a
-/// shape, and how far (widget pixels) it may drift meanwhile.
+/// shape, and how far (widget pixels) it may drift meanwhile: a hand
+/// holding a pen "still" wanders a little.
 const HOLD_DELAY: Duration = Duration::from_millis(500);
-const HOLD_JITTER: f64 = 5.0;
+const HOLD_RADIUS: f64 = 12.0;
 /// How often a stroke being drawn is checked for a resting pen.
 const HOLD_TICK: Duration = Duration::from_millis(50);
 
@@ -493,7 +494,7 @@ struct Hold {
     /// Whether this rest was already looked at for a shape.
     tried: bool,
     /// The shape the stroke has become, shown instead of it, and put on
-    /// the page instead when the pen is lifted.
+    /// the page instead when the pen is lifted (moving on keeps it).
     shape: Option<ShapeAnnotation>,
 }
 
@@ -5707,8 +5708,9 @@ impl Canvas {
                     && let Some(Draw::Stroke { points, pressures, model, hold, .. }) =
                         self.state.borrow_mut().draw_op.as_mut()
                 {
-                    // Moving on ends a rest, and the shape it made.
-                    if (wx - hold.anchor.0).hypot(wy - hold.anchor.1) > HOLD_JITTER {
+                    // Moving on ends a rest. A shape, once made, stays: the
+                    // pen drifting as it is lifted must not undo it.
+                    if hold.shape.is_none() && (wx - hold.anchor.0).hypot(wy - hold.anchor.1) > HOLD_RADIUS {
                         *hold = Hold::new((wx, wy));
                     }
                     let raw = model.started.elapsed().as_secs_f64();
