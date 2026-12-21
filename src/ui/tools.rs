@@ -421,6 +421,30 @@ pub fn build(canvas: &Canvas, overlay: &gtk::Overlay, palettes: &SharedPalettes)
             apply();
         })
     };
+    {
+        // While the stylus's eraser is in use, the Eraser is the chosen
+        // tool; after, the one before it is back (unless another was
+        // picked meanwhile).
+        let (active, open, apply) = (active.clone(), open.clone(), apply.clone());
+        let eraser = SLOTS.iter().position(|slot| slot.0 == Slot::Eraser).unwrap_or(0);
+        let before: Cell<Option<(usize, bool)>> = Cell::new(None);
+        canvas.connect_eraser_held(move |held| {
+            if held {
+                if active.get() != eraser {
+                    before.set(Some((active.get(), open.get())));
+                    active.set(eraser);
+                    open.set(false);
+                    apply();
+                }
+            } else if let Some((tool, was_open)) = before.take()
+                && active.get() == eraser
+            {
+                active.set(tool);
+                open.set(was_open);
+                apply();
+            }
+        });
+    }
     let picked: Rc<dyn Fn() -> usize> = Rc::new(move || active.get());
     let show_keys: Rc<dyn Fn(&Keymap)> = {
         let (buttons, undo, redo) = (buttons.clone(), undo.clone(), redo.clone());

@@ -1153,6 +1153,8 @@ struct State {
     /// While a stroke is made with the stylus's eraser end: the tool to go
     /// back to after it.
     eraser_end: Option<Tool>,
+    /// Whether the stylus's eraser was in use at the latest pointer event.
+    eraser_held: bool,
     /// Whether the snap grid is drawn over the pages (on screen only).
     show_grid: bool,
     /// Rectangles and ellipses are drawn with equal sides: squares, circles.
@@ -1293,6 +1295,7 @@ const LASER_FADE: Duration = Duration::from_millis(1000);
 
 /// Callbacks run (debounced) after the canvas redraws - see `connect_changed`.
 type Listeners = Rc<RefCell<Vec<Rc<dyn Fn()>>>>;
+type FlagListeners = Rc<RefCell<Vec<Rc<dyn Fn(bool)>>>>;
 
 #[derive(Clone)]
 pub struct Canvas {
@@ -1302,6 +1305,8 @@ pub struct Canvas {
     listeners: Listeners,
     /// Callbacks run right after the zoom changed - see `connect_zoomed`.
     zoom_listeners: Listeners,
+    /// Told whether the stylus's eraser is in use (see `connect_eraser_held`).
+    eraser_listeners: FlagListeners,
 }
 
 impl Canvas {
@@ -1391,6 +1396,7 @@ impl Canvas {
             edge_drag: None,
             pressure: 1.0,
             eraser_end: None,
+            eraser_held: false,
             touch_draws: false,
             live_zoom: None,
             presenting: None,
@@ -1468,7 +1474,10 @@ impl Canvas {
             });
         }
 
-        let canvas = Self { root, area, state, listeners, zoom_listeners: Rc::new(RefCell::new(Vec::new())) };
+        let canvas = Self { root, area, state, listeners,
+            zoom_listeners: Rc::new(RefCell::new(Vec::new())),
+            eraser_listeners: Rc::new(RefCell::new(Vec::new())),
+        };
         canvas.attach_input();
         canvas
     }
@@ -1515,7 +1524,9 @@ impl Canvas {
                 }
                 this.note_modifiers(gesture.current_event_state());
                 this.note_pressure(gesture.current_event());
-                // The stylus's eraser end erases, whatever tool is chosen.
+                // The stylus's eraser end erases, whatever tool is chosen
+                // (the tool rail follows; this is for a canvas without one).
+                this.note_eraser(gesture.current_event(), gesture.current_event_state());
                 if is_eraser_end(gesture.current_event(), gesture.current_event_state()) {
                     let mut st = this.state.borrow_mut();
                     if !st.read_only && st.tool != Tool::Eraser {
@@ -1564,8 +1575,12 @@ impl Canvas {
         let motion = gtk::EventControllerMotion::new();
         {
             let this = self.clone();
-            motion.connect_motion(move |_, x, y| {
+            motion.connect_motion(move |motion, x, y| {
                 this.state.borrow_mut().pointer = Some((x, y));
+                // Hovering, so not in the middle of a stroke.
+                if this.state.borrow().dragging.is_none() && this.state.borrow().draw_op.is_none() {
+                    this.note_eraser(motion.current_event(), motion.current_event_state());
+                }
                 if let Some(laser) = this.state.borrow_mut().laser.as_mut() {
                     laser.at = Some((x, y));
                     this.area.queue_draw();
@@ -1801,6 +1816,35 @@ impl Canvas {
     }
 
     /// Runs `f` right after every change of the zoom (once a pinch ends).
+    /// Runs `f(true)` when the stylus's eraser comes into use (its eraser
+    /// end, or a barrel button held, over the pages) and `f(false)` when
+    /// the pen is back (its tip without a button, or a mouse), so the
+    /// chosen tool can follow.
+    pub fn connect_eraser_held(&self, f: impl Fn(bool) + 'static) {
+        self.eraser_listeners.borrow_mut().push(Rc::new(f));
+    }
+
+    /// Notes from `event` whether the stylus's eraser is in use, and tells
+    /// the `connect_eraser_held` listeners when that changed. Touches don't
+    /// count either way.
+    fn note_eraser(&self, event: Option<gdk::Event>, state: gdk::ModifierType) {
+        let Some(event) = event else {
+            return;
+        };
+        if is_touchscreen(Some(event.clone())) {
+            return;
+        }
+        let held = is_eraser_end(Some(event), state);
+        if self.state.borrow().eraser_held == held {
+            return;
+        }
+        self.state.borrow_mut().eraser_held = held;
+        let current: Vec<Rc<dyn Fn(bool)>> = self.eraser_listeners.borrow().clone();
+        for listener in current {
+            listener(held);
+        }
+    }
+
     pub fn connect_zoomed(&self, f: impl Fn() + 'static) {
         self.zoom_listeners.borrow_mut().push(Rc::new(f));
     }
