@@ -4,8 +4,10 @@
 //! Buttons never take keyboard focus on click: focus stays on the canvas, so
 //! its shortcuts (undo, delete, paste) keep working right after a click here.
 
-use gtk::gdk;
+use std::rc::Rc;
+
 use gtk::prelude::*;
+use gtk::{cairo, gdk};
 
 use crate::engine::document::Color;
 
@@ -101,6 +103,139 @@ pub fn segmented(
         buttons.push(button);
     }
     (track, buttons)
+}
+
+/// What a drawn icon draws: given the context (its source set to the
+/// text color) and the icon's width and height.
+pub type Drawing = Rc<dyn Fn(&cairo::Context, f64, f64)>;
+
+/// A small icon drawn with cairo in the text color (so it follows the
+/// theme), `width` by `height` px.
+pub fn drawn_icon(width: i32, height: i32, draw: Drawing) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::builder()
+        .content_width(width)
+        .content_height(height)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .can_target(false)
+        .build();
+    area.set_draw_func(move |area, c, w, h| {
+        let ink = area.color();
+        c.set_source_rgba(ink.red().into(), ink.green().into(), ink.blue().into(), ink.alpha().into());
+        c.set_line_width(1.5);
+        c.set_line_join(cairo::LineJoin::Round);
+        c.set_line_cap(cairo::LineCap::Round);
+        draw(c, f64::from(w), f64::from(h));
+    });
+    area
+}
+
+/// [`segmented`] with drawn icons for labels: `(name, drawing)` pairs,
+/// the name the button's tooltip and accessible name.
+pub fn icon_segmented(
+    items: Vec<(&str, Drawing)>,
+    size: (i32, i32),
+    active: usize,
+    on_pick: impl Fn(usize) + 'static,
+) -> (gtk::Box, Vec<gtk::ToggleButton>) {
+    let track = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+    track.set_homogeneous(true);
+    track.add_css_class("rl-seg");
+    let on_pick = Rc::new(on_pick);
+    let mut buttons: Vec<gtk::ToggleButton> = Vec::new();
+    for (i, (name, draw)) in items.into_iter().enumerate() {
+        let button = gtk::ToggleButton::builder()
+            .child(&drawn_icon(size.0, size.1, draw))
+            .hexpand(true)
+            .focus_on_click(false)
+            .tooltip_text(name)
+            .build();
+        button.add_css_class("rl-btn");
+        button.update_property(&[gtk::accessible::Property::Label(name)]);
+        if let Some(first) = buttons.first() {
+            button.set_group(Some(first));
+        }
+        button.set_active(i == active);
+        let on_pick = on_pick.clone();
+        button.connect_toggled(move |button| {
+            if button.is_active() {
+                on_pick(i);
+            }
+        });
+        track.append(&button);
+        buttons.push(button);
+    }
+    (track, buttons)
+}
+
+/// The shapes there are icons of.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShapeIcon {
+    Line,
+    Arrow,
+    Rectangle,
+    Ellipse,
+    Triangle,
+    Diamond,
+}
+
+/// Draws (and strokes) `shape` as an icon in a `w` by `h` box.
+pub fn draw_shape_icon(c: &cairo::Context, shape: ShapeIcon, w: f64, h: f64) {
+    // A square in the middle, for the shapes that don't stretch.
+    let s = w.min(h);
+    let (ox, oy) = ((w - s) / 2.0, (h - s) / 2.0);
+    match shape {
+        ShapeIcon::Line => {
+            c.move_to(ox + 1.5, oy + s - 1.5);
+            c.line_to(ox + s - 1.5, oy + 1.5);
+        }
+        ShapeIcon::Arrow => {
+            let barb = (s * 0.4).max(5.0);
+            c.move_to(ox + 1.5, oy + s - 1.5);
+            c.line_to(ox + s - 1.5, oy + 1.5);
+            c.move_to(ox + s - 1.5 - barb, oy + 1.5);
+            c.line_to(ox + s - 1.5, oy + 1.5);
+            c.line_to(ox + s - 1.5, oy + 1.5 + barb);
+        }
+        ShapeIcon::Rectangle => {
+            let side = s * 0.22;
+            c.rectangle(ox + 1.5, oy + side, s - 3.0, s - 2.0 * side);
+        }
+        ShapeIcon::Ellipse => {
+            c.arc(w / 2.0, h / 2.0, s / 2.0 - 1.5, 0.0, std::f64::consts::TAU);
+        }
+        ShapeIcon::Triangle => {
+            c.move_to(ox + s / 2.0, oy + 1.5);
+            c.line_to(ox + s - 1.5, oy + s - 2.5);
+            c.line_to(ox + 1.5, oy + s - 2.5);
+            c.close_path();
+        }
+        ShapeIcon::Diamond => {
+            c.move_to(ox + s / 2.0, oy + 1.0);
+            c.line_to(ox + s - 1.0, oy + s / 2.0);
+            c.line_to(ox + s / 2.0, oy + s - 1.0);
+            c.line_to(ox + 1.0, oy + s / 2.0);
+            c.close_path();
+        }
+    }
+    let _ = c.stroke();
+}
+
+/// A square filled `opacity` of the way (0 none, 1 solid), as an icon of
+/// a shape's fill.
+pub fn draw_fill_icon(c: &cairo::Context, opacity: f64, w: f64, h: f64) {
+    let s = w.min(h) - 3.0;
+    let (x, y) = ((w - s) / 2.0, (h - s) / 2.0);
+    c.rectangle(x, y, s, s);
+    if opacity > 0.0
+        && let Ok(ink) = cairo::SolidPattern::try_from(c.source())
+        && let Ok((r, g, b, a)) = ink.rgba()
+    {
+        c.set_source_rgba(r, g, b, a * opacity);
+        let _ = c.fill_preserve();
+        c.set_source_rgba(r, g, b, a);
+    }
+    let _ = c.stroke();
 }
 
 /// `[-]  value  [+]`: the row, its value label, and the two buttons (wired by

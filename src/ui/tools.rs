@@ -16,7 +16,8 @@ use crate::ui::canvas::{Canvas, LassoShape, Tool};
 use crate::ui::shortcuts::{self, Command, Keymap};
 use crate::ui::style;
 use crate::ui::widgets::{
-    caption, check, color_of, hint, icon_button, figures, outline_button, rgba_of, same_rgb, segmented, separator,
+    Drawing, ShapeIcon, caption, check, color_of, draw_fill_icon, draw_shape_icon, drawn_icon, hint, icon_button,
+    icon_segmented, figures, outline_button, rgba_of, same_rgb, segmented, separator,
 };
 use crate::ui::window::{MenuItem, add_secondary_click, insert_image_dialog, show_menu};
 
@@ -844,8 +845,11 @@ fn select_page(canvas: &Canvas, palettes: &SharedPalettes, refreshers: &Refreshe
         fill_row.append(&caption("Fill"));
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         buttons.set_homogeneous(true);
-        for (label, fill) in [("None", ShapeFill::None), ("Light", ShapeFill::Light), ("Solid", ShapeFill::Solid)] {
+        for (label, fill) in FILL_NAMES {
             let button = outline_button(label);
+            button.set_child(Some(&drawn_icon(18, 18, fill_drawing(fill))));
+            button.set_tooltip_text(Some(label));
+            button.update_property(&[gtk::accessible::Property::Label(label)]);
             let canvas = canvas.clone();
             button.connect_clicked(move |_| canvas.restyle_selection(None, None, Some(fill)));
             buttons.append(&button);
@@ -963,42 +967,21 @@ fn line_style_row(active: LineStyle, on_pick: impl Fn(LineStyle) + 'static) -> g
     ];
     let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
     row.append(&caption("Line"));
-    let track = gtk::Box::new(gtk::Orientation::Horizontal, 3);
-    track.set_homogeneous(true);
-    track.add_css_class("rl-seg");
-    let on_pick = Rc::new(on_pick);
-    let mut first: Option<gtk::ToggleButton> = None;
-    for (style, name) in STYLES {
-        let line = gtk::DrawingArea::builder().content_width(40).content_height(14).build();
-        line.set_draw_func(move |area, c, w, h| {
-            let ink = area.color();
-            c.set_source_rgba(ink.red().into(), ink.green().into(), ink.blue().into(), ink.alpha().into());
-            c.set_line_width(2.0);
-            c.set_line_cap(cairo::LineCap::Round);
-            c.set_dash(&style.pattern(2.0), 0.0);
-            let y = f64::from(h) / 2.0;
-            c.move_to(3.0, y);
-            c.line_to(f64::from(w) - 3.0, y);
-            let _ = c.stroke();
-        });
-        let button = gtk::ToggleButton::builder().child(&line).hexpand(true).focus_on_click(false).build();
-        button.add_css_class("rl-btn");
-        button.set_tooltip_text(Some(name));
-        button.update_property(&[gtk::accessible::Property::Label(name)]);
-        if let Some(first) = &first {
-            button.set_group(Some(first));
-        } else {
-            first = Some(button.clone());
-        }
-        button.set_active(style == active);
-        let on_pick = on_pick.clone();
-        button.connect_toggled(move |button| {
-            if button.is_active() {
-                on_pick(style);
-            }
-        });
-        track.append(&button);
-    }
+    let items = STYLES
+        .iter()
+        .map(|&(style, name)| {
+            let draw: Drawing = Rc::new(move |c: &cairo::Context, w, h| {
+                c.set_line_width(2.0);
+                c.set_dash(&style.pattern(2.0), 0.0);
+                c.move_to(3.0, h / 2.0);
+                c.line_to(w - 3.0, h / 2.0);
+                let _ = c.stroke();
+            });
+            (name, draw)
+        })
+        .collect();
+    let active = STYLES.iter().position(|(style, _)| *style == active).unwrap_or(0);
+    let (track, _) = icon_segmented(items, (40, 14), active, move |i| on_pick(STYLES[i].0));
     row.append(&track);
     row
 }
@@ -1051,6 +1034,20 @@ fn eraser_page(canvas: &Canvas) -> gtk::Box {
     page
 }
 
+/// The fills a shape can have, by name.
+const FILL_NAMES: [(&str, ShapeFill); 3] =
+    [("None", ShapeFill::None), ("Light", ShapeFill::Light), ("Solid", ShapeFill::Solid)];
+
+/// The icon of a fill: a square filled as much.
+fn fill_drawing(fill: ShapeFill) -> Drawing {
+    let opacity = match fill {
+        ShapeFill::None => 0.0,
+        ShapeFill::Light => 0.3,
+        ShapeFill::Solid => 1.0,
+    };
+    Rc::new(move |c: &cairo::Context, w, h| draw_fill_icon(c, opacity, w, h))
+}
+
 fn shape_page(
     canvas: &Canvas,
     palettes: &SharedPalettes,
@@ -1062,11 +1059,18 @@ fn shape_page(
     // How rectangles and ellipses are filled; a line has nothing to fill.
     const FILLS: [ShapeFill; 3] = [ShapeFill::None, ShapeFill::Light, ShapeFill::Solid];
     let initial = FILLS.iter().position(|fill| *fill == canvas.shape_fill()).unwrap_or(0);
-    let (fills, _) = {
+    let (fills, fill_buttons) = {
         let canvas = canvas.clone();
-        segmented(&["None", "Light", "Solid"], initial, move |i| canvas.set_shape_fill(FILLS[i]))
+        let items = FILL_NAMES.iter().map(|&(name, fill)| (name, fill_drawing(fill))).collect();
+        icon_segmented(items, (18, 18), initial, move |i| canvas.set_shape_fill(FILLS[i]))
     };
-    fills.set_tooltip_text(Some("Light fills with the shape's color, faintly enough to read what is under it"));
+    for (button, tip) in fill_buttons.iter().zip([
+        "No fill",
+        "Light: the shape's color, faintly enough to read what is under it. Tap inside a shape to fill it so.",
+        "Solid: the shape's color. Tap inside a shape to fill it so.",
+    ]) {
+        button.set_tooltip_text(Some(tip));
+    }
     let fill_row = gtk::Box::new(gtk::Orientation::Vertical, 2);
     fill_row.append(&caption("Fill"));
     fill_row.append(&fills);
@@ -1077,7 +1081,16 @@ fn shape_page(
     let (modes, _) = {
         let canvas = canvas.clone();
         let fill_row = fill_row.clone();
-        segmented(&["Rectangle", "Ellipse", "Line", "Arrow"], initial, move |i| {
+        let items = [
+            ("Rectangle", ShapeIcon::Rectangle),
+            ("Ellipse", ShapeIcon::Ellipse),
+            ("Line", ShapeIcon::Line),
+            ("Arrow", ShapeIcon::Arrow),
+        ]
+        .into_iter()
+        .map(|(name, icon)| (name, Rc::new(move |c: &cairo::Context, w, h| draw_shape_icon(c, icon, w, h)) as Drawing))
+        .collect();
+        icon_segmented(items, (20, 20), initial, move |i| {
             canvas.set_shape_kind(kinds[i]);
             fill_row.set_sensitive(kinds[i].closed());
         })

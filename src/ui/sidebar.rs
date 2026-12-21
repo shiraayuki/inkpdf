@@ -19,7 +19,7 @@ use crate::ui::flare_layout::FlareLayout;
 use crate::ui::canvas::SnapGrid;
 use crate::ui::style;
 use crate::ui::widgets::{
-    PAD, ROW_GAP, flare, hint, icon_button, figures, outline_button, section, segmented, separator, setting_row, stepper, tab_column,
+    PAD, ROW_GAP, ShapeIcon, draw_shape_icon, drawn_icon, flare, hint, icon_button, figures, outline_button, section, segmented, separator, setting_row, stepper, tab_column,
 };
 use crate::ui::shortcuts::{self, Command};
 use crate::ui::window::{WindowUi, add_secondary_click, set_dark, show_menu};
@@ -1649,55 +1649,15 @@ fn held_shapes_strip() -> gtk::Box {
     let strip = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     strip.set_valign(gtk::Align::Center);
     strip.set_margin_end(8);
-    let shapes: [fn(&cairo::Context, f64); 6] = [
-        // Line.
-        |c, s| {
-            c.move_to(1.5, s - 1.5);
-            c.line_to(s - 1.5, 1.5);
-        },
-        // Arrow.
-        |c, s| {
-            c.move_to(1.5, s - 1.5);
-            c.line_to(s - 1.5, 1.5);
-            c.move_to(s - 7.0, 1.5);
-            c.line_to(s - 1.5, 1.5);
-            c.line_to(s - 1.5, 7.0);
-        },
-        // Rectangle.
-        |c, s| c.rectangle(1.5, 3.5, s - 3.0, s - 7.0),
-        // Ellipse.
-        |c, s| {
-            let r = s / 2.0 - 1.5;
-            c.arc(s / 2.0, s / 2.0, r, 0.0, std::f64::consts::TAU);
-        },
-        // Triangle.
-        |c, s| {
-            c.move_to(s / 2.0, 1.5);
-            c.line_to(s - 1.5, s - 2.5);
-            c.line_to(1.5, s - 2.5);
-            c.close_path();
-        },
-        // Diamond.
-        |c, s| {
-            c.move_to(s / 2.0, 1.0);
-            c.line_to(s - 1.0, s / 2.0);
-            c.line_to(s / 2.0, s - 1.0);
-            c.line_to(1.0, s / 2.0);
-            c.close_path();
-        },
-    ];
-    for shape in shapes {
-        let area = gtk::DrawingArea::builder().content_width(SIDE).content_height(SIDE).build();
-        area.set_draw_func(move |area, c, w, _| {
-            let ink = area.color();
-            c.set_source_rgba(ink.red().into(), ink.green().into(), ink.blue().into(), ink.alpha().into());
-            c.set_line_width(1.5);
-            c.set_line_join(cairo::LineJoin::Round);
-            c.set_line_cap(cairo::LineCap::Round);
-            shape(c, f64::from(w));
-            let _ = c.stroke();
-        });
-        strip.append(&area);
+    for shape in [
+        ShapeIcon::Line,
+        ShapeIcon::Arrow,
+        ShapeIcon::Rectangle,
+        ShapeIcon::Ellipse,
+        ShapeIcon::Triangle,
+        ShapeIcon::Diamond,
+    ] {
+        strip.append(&drawn_icon(SIDE, SIDE, Rc::new(move |c: &cairo::Context, w, h| draw_shape_icon(c, shape, w, h))));
     }
     strip
 }

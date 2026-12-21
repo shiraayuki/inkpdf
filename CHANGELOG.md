@@ -29,6 +29,8 @@ All notable changes to inkpdf. The format follows
 ### Changed
 - A press with the selection tool that picks an object only selects it; moving it takes a new
   press, so picking something no longer moves it by accident.
+- The shape tool's shapes and the fills (in its menu and the selection's) are shown as icons
+  instead of words.
 
 ### Fixed
 - Markdown and LaTeX boxes no longer take on the plain text's color, font or bold/italic while
