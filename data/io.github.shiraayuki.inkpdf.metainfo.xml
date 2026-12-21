@@ -64,6 +64,11 @@
   </screenshots>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.1" date="2026-12-21">
+      <description>
+        <p>Split views as tabs of their own, the stylus's eraser, tabs reopened on start, and undo that survives switching tabs.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-20">
       <description>
         <p>The first release, for Linux and Windows.</p>

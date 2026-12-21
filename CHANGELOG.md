@@ -6,6 +6,8 @@ All notable changes to inkpdf. The format follows
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-21
+
 ### Added
 - Reopen tabs on start (Settings → Saving): the files and split views open when inkpdf closed
   come back, with their names, zoom and the active tab.
@@ -61,5 +63,6 @@ The first release, for Linux and Windows.
 - PKGBUILDs for the AUR packages `inkpdf` and `inkpdf-git`, in `packaging/arch`.
 - Flatpak (build it yourself, or the bundle on the release page).
 
-[Unreleased]: https://github.com/shiraayuki/inkpdf/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/shiraayuki/inkpdf/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/shiraayuki/inkpdf/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/shiraayuki/inkpdf/releases/tag/v0.1.0
