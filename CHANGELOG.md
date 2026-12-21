@@ -18,6 +18,10 @@ All notable changes to inkpdf. The format follows
   made stays until the pen is lifted. Strokes like none of them stay as drawn; Alt or the new
   setting under Shapes turns it off.
 
+### Changed
+- A press with the selection tool that picks an object only selects it; moving it takes a new
+  press, so picking something no longer moves it by accident.
+
 ### Fixed
 - Markdown and LaTeX boxes no longer take on the plain text's color, font or bold/italic while
   being typed, and the style shortcuts leave them alone.

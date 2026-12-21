@@ -1124,6 +1124,10 @@ struct State {
     /// `lasso_op` once the drag exceeds the threshold (mirrors `drag_start` ->
     /// `dragging`).
     lasso_start: Option<(usize, f64, f64)>,
+    /// Whether the current Lasso press picked what is selected. Such a
+    /// press only selects: moving it takes a new press, so picking
+    /// something never moves it by accident.
+    lasso_picked: bool,
     /// The in-progress Lasso gesture, once the drag has exceeded the threshold.
     lasso_op: Option<LassoOp>,
     /// Which shape a new Lasso-tool drag builds: rectangle marquee or freeform.
@@ -1426,6 +1430,7 @@ impl Canvas {
             lasso_selected: None,
             lasso_press: None,
             lasso_start: None,
+            lasso_picked: false,
             lasso_op: None,
             lasso_shape: LassoShape::Rect,
             doc_epoch: 0,
@@ -3632,6 +3637,7 @@ impl Canvas {
                     && let Some(id) = self.annotation_id(page, index)
                 {
                     self.toggle_lasso_selected(page, id);
+                    self.state.borrow_mut().lasso_picked = true;
                 }
                 return;
             }
@@ -3651,7 +3657,10 @@ impl Canvas {
             }
             let hit = self.annotation_hit(x, y);
             let selected = hit.and_then(|(page, index)| self.annotation_id(page, index).map(|id| (page, vec![id])));
-            self.state.borrow_mut().lasso_selected = selected;
+            let mut st = self.state.borrow_mut();
+            st.lasso_picked = selected.is_some();
+            st.lasso_selected = selected;
+            drop(st);
             self.area.queue_draw();
             return;
         }
@@ -4404,6 +4413,7 @@ impl Canvas {
         st.lasso_op = None;
         st.lasso_press = Some((x, y));
         st.lasso_start = hit;
+        st.lasso_picked = false;
     }
 
     /// Promotes a pending Lasso press into either a group move (press landed on
@@ -4412,6 +4422,10 @@ impl Canvas {
         let Some((page, lx, ly)) = self.state.borrow().lasso_start else {
             return;
         };
+        // The press picked the selection: dragging on moves nothing.
+        if self.state.borrow().lasso_picked {
+            return;
+        }
         // A press anywhere inside the current selection's combined bounding box
         // starts a group move - not just a press on one specific item's own
         // (possibly thin/small) bounds, which made moving a multi-selection
