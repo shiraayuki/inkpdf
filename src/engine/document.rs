@@ -186,6 +186,8 @@ pub enum ShapeKind {
     Rectangle,
     Ellipse,
     Line,
+    /// Corners at (x0, y0), (x1, y1) and the shape's `apex`.
+    Triangle,
 }
 
 /// How a closed shape (rectangle, ellipse) is filled: not at all, lightly
@@ -213,7 +215,8 @@ fn is_unfilled(fill: &ShapeFill) -> bool {
     *fill == ShapeFill::None
 }
 
-/// A shape defined by two corner points (page points).
+/// A shape defined by two corner points (page points); a triangle has a
+/// third, its `apex`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ShapeAnnotation {
     pub shape: ShapeKind,
@@ -226,6 +229,9 @@ pub struct ShapeAnnotation {
     /// Lines are never filled. Missing in files from before fills existed.
     #[serde(default, skip_serializing_if = "is_unfilled")]
     pub fill: ShapeFill,
+    /// A triangle's third corner; the other shapes have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apex: Option<(f64, f64)>,
 }
 
 impl ShapeAnnotation {
@@ -594,6 +600,16 @@ mod tests {
         let filled = ShapeAnnotation { fill: ShapeFill::Light, ..shape };
         let back: ShapeAnnotation = serde_json::from_str(&serde_json::to_string(&filled).unwrap()).unwrap();
         assert_eq!(back.fill, ShapeFill::Light);
+        assert!(!serde_json::to_string(&shape).unwrap().contains("apex"));
+    }
+
+    #[test]
+    fn a_triangle_keeps_its_third_corner() {
+        let old = r#"{"shape":"Rectangle","x0":1.0,"y0":2.0,"x1":3.0,"y1":4.0,"color":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"width":2.0}"#;
+        let shape: ShapeAnnotation = serde_json::from_str(old).unwrap();
+        let triangle = ShapeAnnotation { shape: ShapeKind::Triangle, apex: Some((5.0, 6.0)), ..shape };
+        let back: ShapeAnnotation = serde_json::from_str(&serde_json::to_string(&triangle).unwrap()).unwrap();
+        assert_eq!(back, triangle);
     }
 
     #[test]

@@ -910,7 +910,13 @@ impl SettingsTab {
             let canvas = canvas.clone();
             switch_row("Perfect circles and squares", canvas.shape_regular(), move |on| canvas.set_shape_regular(on))
         };
+        let hold = {
+            let canvas = canvas.clone();
+            switch_row("Hold to draw shapes", canvas.hold_shapes(), move |on| canvas.set_hold_shapes(on))
+        };
+        hold.set_subtitle("Rest the pen at a stroke's end to make it a line, rectangle, ellipse or triangle");
         shapes.add(&regular);
+        shapes.add(&hold);
         page.add(&shapes);
 
         // --- Keyboard shortcuts
@@ -935,6 +941,7 @@ impl SettingsTab {
                 offset.set_value(grid.offset);
                 straighten.set_active(canvas.straighten());
                 regular.set_active(canvas.shape_regular());
+                hold.set_active(canvas.hold_shapes());
                 size.set_sensitive(grid.enabled);
                 offset.set_sensitive(grid.enabled);
                 refresh_keys();

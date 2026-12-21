@@ -46,6 +46,8 @@ pub struct AppSettings {
     pub snap_offset: f64,
     /// Whether straight-ish pen and highlighter strokes are straightened.
     pub straighten_lines: bool,
+    /// Whether a stroke held still at its end becomes a shape.
+    pub hold_shapes: bool,
     /// Whether pen strokes follow the stylus pressure.
     pub pressure_enabled: bool,
     /// Whether a finger on a touchscreen draws (else it scrolls).
@@ -107,6 +109,7 @@ impl Default for AppSettings {
             snap_size: 10.0,
             snap_offset: 0.0,
             straighten_lines: true,
+            hold_shapes: true,
             pressure_enabled: false,
             grow_pages: false,
             touch_draws: false,

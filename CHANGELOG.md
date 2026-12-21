@@ -12,6 +12,10 @@ All notable changes to inkpdf. The format follows
   layers are left out of exported PDFs.
 - Each tab keeps its place: switching back, or reopening tabs on start, shows the page it was
   scrolled to.
+- Hold to draw shapes: rest the pen (or highlighter) at the end of a stroke for half a second
+  and it becomes a straight line at any angle, a rectangle, an ellipse or circle, or a triangle,
+  shown before you lift the pen. Strokes like none of them stay as drawn; moving on undoes the
+  shape, and Alt or the new setting under Shapes turns it off.
 
 ### Fixed
 - Markdown and LaTeX boxes no longer take on the plain text's color, font or bold/italic while

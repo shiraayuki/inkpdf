@@ -77,6 +77,12 @@ const TEXT_MAX_SIZE: f64 = 400.0;
 /// from a horizontal or vertical line than `straight_tolerance` allows is
 /// straightened when it is finished.
 const STRAIGHT_MIN_LENGTH: f64 = 24.0;
+/// How long the pen rests at a stroke's end before the stroke becomes a
+/// shape, and how far (widget pixels) it may drift meanwhile.
+const HOLD_DELAY: Duration = Duration::from_millis(500);
+const HOLD_JITTER: f64 = 5.0;
+/// How often a stroke being drawn is checked for a resting pen.
+const HOLD_TICK: Duration = Duration::from_millis(50);
 
 /// How long change notifications are held back so a burst of redraws (a pen
 /// stroke in progress, scrolling) reaches the listeners as one call.
@@ -479,6 +485,24 @@ impl PenModel {
     }
 }
 
+/// A pen stroke's resting at its end, which turns it into a shape.
+struct Hold {
+    /// Where (widget coordinates) and since when the pen has stayed.
+    anchor: (f64, f64),
+    since: Instant,
+    /// Whether this rest was already looked at for a shape.
+    tried: bool,
+    /// The shape the stroke has become, shown instead of it, and put on
+    /// the page instead when the pen is lifted.
+    shape: Option<ShapeAnnotation>,
+}
+
+impl Hold {
+    fn new(anchor: (f64, f64)) -> Self {
+        Hold { anchor, since: Instant::now(), tried: false, shape: None }
+    }
+}
+
 /// An in-progress drawing/erasing gesture (page-local coordinates in points).
 enum Draw {
     /// `marker`: drawn with the highlighter rather than the pen.
@@ -493,6 +517,7 @@ enum Draw {
         width: f64,
         model: Box<PenModel>,
         marker: bool,
+        hold: Hold,
     },
     /// `origin`: where the press actually was, before `start` moved onto
     /// the grid - what the direction of a line is judged from.
@@ -1115,6 +1140,11 @@ struct State {
     snap: SnapGrid,
     /// Whether straight-ish pen and highlighter strokes are straightened.
     straighten: bool,
+    /// Whether a pen or highlighter stroke held still at its end becomes
+    /// a shape (`recognize_shape`).
+    hold_shapes: bool,
+    /// The timer watching the stroke being drawn for a resting pen.
+    hold_tick: Option<glib::SourceId>,
     /// Whether pen strokes follow the stylus pressure (off: even width).
     pressure_enabled: bool,
     /// Whether a page grows to take strokes written past its edge.
@@ -1398,6 +1428,8 @@ impl Canvas {
             select_touching: true,
             snap: SnapGrid::default(),
             straighten: true,
+            hold_shapes: true,
+            hold_tick: None,
             pressure_enabled: false,
             grow_pages: false,
             keymap: Keymap::default(),
@@ -2159,6 +2191,11 @@ impl Canvas {
             |k| matches!(k, AnnotationKind::Shape(_)),
             move |k| {
                 if let AnnotationKind::Shape(s) = k {
+                    // A triangle becomes the shape of its box.
+                    if s.apex.is_some() {
+                        let (x, y, w, h) = bounds_of_points(&triangle_corners(s));
+                        (s.x0, s.y0, s.x1, s.y1, s.apex) = (x, y, x + w, y + h, None);
+                    }
                     s.shape = kind;
                 }
             },
@@ -2553,6 +2590,15 @@ impl Canvas {
     pub fn set_straighten(&self, straighten: bool) {
         self.state.borrow_mut().straighten = straighten;
         self.area.queue_draw();
+    }
+
+    pub fn hold_shapes(&self) -> bool {
+        self.state.borrow().hold_shapes
+    }
+
+    /// Whether a stroke held still at its end becomes a shape.
+    pub fn set_hold_shapes(&self, on: bool) {
+        self.state.borrow_mut().hold_shapes = on;
     }
 
     pub fn touch_draws(&self) -> bool {
@@ -5563,7 +5609,7 @@ impl Canvas {
                     let mut model = Box::new(PenModel::new((lx, ly)));
                     let fed = model.feed(ModelerInputEventType::Down, (lx, ly), 0.0, st.pressure);
                     let (points, pressures) = fed.into_iter().unzip();
-                    Draw::Stroke { page, points, pressures, pressured, color, width, model, marker }
+                    Draw::Stroke { page, points, pressures, pressured, color, width, model, marker, hold: Hold::new((x, y)) }
                 }
                 Tool::Shape => {
                     // A shape starts on the grid; where it ends is free, so
@@ -5594,7 +5640,47 @@ impl Canvas {
         if tool == Tool::Eraser {
             self.erase_at(page, lx, ly);
         }
+        if matches!(tool, Tool::Pen | Tool::Marker) && self.state.borrow().hold_shapes {
+            self.watch_hold();
+        }
         self.area.queue_draw();
+    }
+
+    /// Watches the stroke being drawn until it ends: once the pen has
+    /// rested at its end for `HOLD_DELAY`, the stroke is shown as the
+    /// shape it looks like, if any (Alt keeps it as drawn).
+    fn watch_hold(&self) {
+        if let Some(old) = self.state.borrow_mut().hold_tick.take() {
+            old.remove();
+        }
+        let this = self.clone();
+        let tick = glib::timeout_add_local(HOLD_TICK, move || {
+            let mut st = this.state.borrow_mut();
+            let State { doc, draw_op, snap, alt, hold_tick, .. } = &mut *st;
+            let Some(Draw::Stroke { page, points, color, width, marker, hold, .. }) = draw_op.as_mut() else {
+                // Ended; the source goes away with this return.
+                *hold_tick = None;
+                return glib::ControlFlow::Break;
+            };
+            if hold.tried || hold.since.elapsed() < HOLD_DELAY {
+                return glib::ControlFlow::Continue;
+            }
+            hold.tried = true;
+            let Some(page_size) = doc.as_ref().and_then(|d| d.pages.get(*page)).map(|p| (p.width, p.height)) else {
+                return glib::ControlFlow::Continue;
+            };
+            if !*alt {
+                // Like straightened lines, highlighter shapes stay off the grid.
+                let grid = (snap.enabled && !*marker).then_some(*snap);
+                hold.shape = recognize_shape(points, grid, page_size, *color, *width);
+                if hold.shape.is_some() {
+                    drop(st);
+                    this.area.queue_draw();
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+        self.state.borrow_mut().hold_tick = Some(tick);
     }
 
     /// Extends the active pen/shape/erase gesture to the current point.
@@ -5618,9 +5704,13 @@ impl Canvas {
             Act::Stroke(page) => {
                 let pressure = self.state.borrow().pressure;
                 if let Some((lx, ly)) = self.stroke_local(page, wx, wy)
-                    && let Some(Draw::Stroke { points, pressures, model, .. }) =
+                    && let Some(Draw::Stroke { points, pressures, model, hold, .. }) =
                         self.state.borrow_mut().draw_op.as_mut()
                 {
+                    // Moving on ends a rest, and the shape it made.
+                    if (wx - hold.anchor.0).hypot(wy - hold.anchor.1) > HOLD_JITTER {
+                        *hold = Hold::new((wx, wy));
+                    }
                     let raw = model.started.elapsed().as_secs_f64();
                     let time = model.cap_time(raw);
                     // The modeler requires strictly increasing timestamps.
@@ -5705,7 +5795,14 @@ impl Canvas {
             return;
         };
         match op {
-            Draw::Stroke { page, mut points, mut pressures, pressured, color, width, mut model, marker } => {
+            Draw::Stroke { page, mut points, mut pressures, pressured, color, width, mut model, marker, hold } => {
+                // Held into a shape: the shape goes on the page instead.
+                if let Some(shape) = hold.shape {
+                    self.record_change();
+                    self.push_annotation(page, AnnotationKind::Shape(shape));
+                    self.area.queue_draw();
+                    return;
+                }
                 let raw = model.started.elapsed().as_secs_f64();
                 let time = model.cap_time(raw).max(model.last_time + 1e-4);
                 let (pos, pressure) = (model.last_pos, model.last_pressure);
@@ -5775,6 +5872,7 @@ impl Canvas {
                         color,
                         width,
                         fill,
+                        apex: None,
                     }),
                 );
             }
@@ -6001,6 +6099,7 @@ fn scale_annotation(kind: &AnnotationKind, anchor: (f64, f64), sx: f64, sy: f64)
             let mut s = s.clone();
             (s.x0, s.y0) = map(s.x0, s.y0);
             (s.x1, s.y1) = map(s.x1, s.y1);
+            s.apex = s.apex.map(|(x, y)| map(x, y));
             AnnotationKind::Shape(s)
         }
         AnnotationKind::Markdown(m) => {
@@ -6080,6 +6179,9 @@ fn constrain_shape_end(
                 _ => pointer,
             }
         }
+        // Not drawn with the shape tool; it is held into being (see
+        // `recognize_shape`).
+        ShapeKind::Triangle => pointer,
         ShapeKind::Rectangle | ShapeKind::Ellipse => {
             if !rule.equal_sides {
                 return pointer;
@@ -6116,6 +6218,171 @@ fn straighten_stroke(points: &[(f64, f64)], grid: Option<SnapGrid>, page: (f64, 
         Some(vec![(line_x, from), (line_x, to)])
     } else {
         None
+    }
+}
+
+/// The shape a stroke held still at its end becomes: a line (straight
+/// along an axis, and on `grid`, when it nearly is - see
+/// `straighten_stroke`), a rectangle, an ellipse (a circle when nearly
+/// round) or a triangle. Strokes too small or like none of them (writing,
+/// a scribble, a tilted square) give `None` and stay as drawn.
+fn recognize_shape(
+    points: &[(f64, f64)],
+    grid: Option<SnapGrid>,
+    page: (f64, f64),
+    color: Color,
+    width: f64,
+) -> Option<ShapeAnnotation> {
+    let shape = |shape, (x0, y0): (f64, f64), (x1, y1): (f64, f64), apex| ShapeAnnotation {
+        shape,
+        x0,
+        y0,
+        x1,
+        y1,
+        color,
+        width,
+        fill: ShapeFill::None,
+        apex,
+    };
+    let (first, last) = (*points.first()?, *points.last()?);
+    let (x, y, w, h) = bounds_of_points(points);
+    let size = w.hypot(h);
+    if size < STRAIGHT_MIN_LENGTH {
+        return None;
+    }
+    let dist = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
+
+    // An open stroke: a line, if it strays little from its ends' chord.
+    let chord = dist(first, last);
+    if chord >= STRAIGHT_MIN_LENGTH {
+        let tolerance = straight_tolerance(chord);
+        if points.iter().all(|&(px, py)| dist_point_segment(px, py, first, last) <= tolerance) {
+            let line = straighten_stroke(points, grid, page).unwrap_or_else(|| vec![first, last]);
+            return Some(shape(ShapeKind::Line, line[0], line[1], None));
+        }
+    }
+    // The rest are closed: the stroke ends near where it began.
+    if chord > 0.25 * size {
+        return None;
+    }
+
+    // An ellipse fills its box: every point lies near the ellipse
+    // through the box's edges. (A rectangle's corners stick out by a
+    // good share, a triangle's sides fall well inside.)
+    let (rx, ry) = (w / 2.0, h / 2.0);
+    if rx.min(ry) >= STRAIGHT_MIN_LENGTH / 4.0 {
+        let (cx, cy) = (x + rx, y + ry);
+        let off: Vec<f64> = points.iter().map(|&(px, py)| (((px - cx) / rx).hypot((py - cy) / ry) - 1.0).abs()).collect();
+        let mean = off.iter().sum::<f64>() / off.len() as f64;
+        if mean <= 0.08 && off.iter().all(|&o| o <= 0.25) {
+            // Nearly round: a circle, as wide as the box is on average.
+            if (w - h).abs() <= 0.12 * w.max(h) {
+                let r = (rx + ry) / 2.0;
+                return Some(shape(ShapeKind::Ellipse, (cx - r, cy - r), (cx + r, cy + r), None));
+            }
+            return Some(shape(ShapeKind::Ellipse, (x, y), (x + w, y + h), None));
+        }
+    }
+
+    // A polygon: its corners, then how many there are.
+    let corners = closed_corners(points, size)?;
+    let tolerance = (0.08 * size).max(4.0);
+    let fits = points.iter().all(|&(px, py)| point_near_polyline(&corners, true, px, py, tolerance));
+    if !fits {
+        return None;
+    }
+    match *corners.as_slice() {
+        [a, b, c] => {
+            // Not a sliver: a fair part of a square on its longest side.
+            let area = ((b.0 - a.0) * (c.1 - a.1) - (c.0 - a.0) * (b.1 - a.1)).abs() / 2.0;
+            let longest = dist(a, b).max(dist(b, c)).max(dist(c, a));
+            (area >= 0.15 * longest * longest).then(|| shape(ShapeKind::Triangle, a, b, Some(c)))
+        }
+        [_, _, _, _] => {
+            // Its sides run along the axes, give or take 20 degrees.
+            let upright = (0..4).all(|i| {
+                let (a, b) = (corners[i], corners[(i + 1) % 4]);
+                let angle = (b.1 - a.1).atan2(b.0 - a.0).abs().to_degrees();
+                let off = angle.min((angle - 90.0).abs()).min((180.0 - angle).abs());
+                off <= 20.0
+            });
+            let (bx, by, bw, bh) = bounds_of_points(&corners);
+            upright.then(|| shape(ShapeKind::Rectangle, (bx, by), (bx + bw, by + bh), None))
+        }
+        _ => None,
+    }
+}
+
+/// The corners of a closed stroke `size` across (the diagonal of its box),
+/// in drawing order: where it turns, found by Ramer-Douglas-Peucker from
+/// the two points farthest apart (which, on a polygon, are corners).
+/// Corners close together count as one, and one where the stroke runs on
+/// nearly straight is none.
+fn closed_corners(points: &[(f64, f64)], size: f64) -> Option<Vec<(f64, f64)>> {
+    let dist = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
+    let n = points.len() as f64;
+    let middle = (points.iter().map(|p| p.0).sum::<f64>() / n, points.iter().map(|p| p.1).sum::<f64>() / n);
+    let far = |from: (f64, f64)| {
+        (0..points.len()).max_by(|&i, &j| dist(points[i], from).total_cmp(&dist(points[j], from)))
+    };
+    let start = far(middle)?;
+    // The loop, starting (and ending) at `start`.
+    let mut ring: Vec<(f64, f64)> = points[start..].iter().chain(&points[..start]).copied().collect();
+    ring.push(ring[0]);
+    let opposite = (0..ring.len()).max_by(|&i, &j| dist(ring[i], ring[0]).total_cmp(&dist(ring[j], ring[0])))?;
+    let epsilon = (0.06 * size).max(3.0);
+    let mut keep = vec![0];
+    simplify(&ring[..=opposite], 0, epsilon, &mut keep);
+    keep.push(opposite);
+    simplify(&ring[opposite..], opposite, epsilon, &mut keep);
+    let mut corners: Vec<(f64, f64)> = keep.into_iter().map(|i| ring[i]).collect();
+
+    // Corners closer than this are one corner.
+    let merge = 0.15 * size;
+    loop {
+        let count = corners.len();
+        if count < 3 {
+            return None;
+        }
+        let close = (0..count).find(|&i| dist(corners[i], corners[(i + 1) % count]) < merge);
+        let flat = (0..count).find(|&i| {
+            let (a, b, c) = (corners[(i + count - 1) % count], corners[i], corners[(i + 1) % count]);
+            let (u, v) = ((a.0 - b.0, a.1 - b.1), (c.0 - b.0, c.1 - b.1));
+            let cos = (u.0 * v.0 + u.1 * v.1) / (u.0.hypot(u.1) * v.0.hypot(v.1)).max(f64::EPSILON);
+            // A turn of under about 25 degrees.
+            cos < -0.9
+        });
+        match (close, flat) {
+            (Some(i), _) => {
+                let j = (i + 1) % count;
+                corners[i] = ((corners[i].0 + corners[j].0) / 2.0, (corners[i].1 + corners[j].1) / 2.0);
+                corners.remove(j);
+            }
+            (None, Some(i)) => {
+                corners.remove(i);
+            }
+            (None, None) => return Some(corners),
+        }
+    }
+}
+
+/// Ramer-Douglas-Peucker: pushes the indexes (offset by `base`) of the
+/// points of `run` between its ends that are kept, in order.
+fn simplify(run: &[(f64, f64)], base: usize, epsilon: f64, keep: &mut Vec<usize>) {
+    if run.len() < 3 {
+        return;
+    }
+    let (a, b) = (run[0], run[run.len() - 1]);
+    let (index, far) = run[1..run.len() - 1]
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, y))| (i + 1, dist_point_segment(x, y, a, b)))
+        .max_by(|p, q| p.1.total_cmp(&q.1))
+        .unwrap_or((0, 0.0));
+    if far > epsilon {
+        simplify(&run[..=index], base, epsilon, keep);
+        keep.push(base + index);
+        simplify(&run[index..], base + index, epsilon, keep);
     }
 }
 
@@ -8285,6 +8552,7 @@ fn annotation_bounds(kind: &AnnotationKind) -> (f64, f64, f64, f64) {
             (t.x, t.y, w, h)
         }
         AnnotationKind::Stroke(s) => bounds_of_points(&s.points),
+        AnnotationKind::Shape(s) if s.shape == ShapeKind::Triangle => bounds_of_points(&triangle_corners(s)),
         AnnotationKind::Shape(s) => {
             (s.x0.min(s.x1), s.y0.min(s.y1), (s.x1 - s.x0).abs(), (s.y1 - s.y0).abs())
         }
@@ -8338,6 +8606,7 @@ fn rotate_annotation(kind: &AnnotationKind, clockwise: bool, w: f64, h: f64) -> 
         AnnotationKind::Shape(s) => {
             let mut s = s.clone();
             ((s.x0, s.y0), (s.x1, s.y1)) = (turn((s.x0, s.y0)), turn((s.x1, s.y1)));
+            s.apex = s.apex.map(turn);
             AnnotationKind::Shape(s)
         }
         _ => {
@@ -8382,6 +8651,7 @@ fn translate_annotation(kind: &AnnotationKind, dx: f64, dy: f64) -> AnnotationKi
             s.x1 += dx;
             s.y0 += dy;
             s.y1 += dy;
+            s.apex = s.apex.map(|(x, y)| (x + dx, y + dy));
             AnnotationKind::Shape(s)
         }
         AnnotationKind::Markdown(m) => {
@@ -8662,7 +8932,7 @@ fn draw_pressure_stroke(c: &cairo::Context, points: Joined<(f64, f64)>, pressure
     }
 }
 
-/// Draws a rectangle, ellipse, or line outline.
+/// Draws a rectangle, ellipse, triangle or line outline.
 fn draw_shape(c: &cairo::Context, s: &ShapeAnnotation) {
     c.set_source_rgba(s.color.r, s.color.g, s.color.b, s.color.a);
     c.set_line_width(s.width.max(0.1));
@@ -8687,6 +8957,13 @@ fn draw_shape(c: &cairo::Context, s: &ShapeAnnotation) {
         ShapeKind::Line => {
             c.move_to(x0, y0);
             c.line_to(x1, y1);
+        }
+        ShapeKind::Triangle => {
+            let [a, b, apex] = triangle_corners(s);
+            c.move_to(a.0, a.1);
+            c.line_to(b.0, b.1);
+            c.line_to(apex.0, apex.1);
+            c.close_path();
         }
     }
     if s.filled() {
@@ -8713,6 +8990,24 @@ fn inside_shape(s: &ShapeAnnotation, px: f64, py: f64) -> bool {
             dx * dx + dy * dy <= 1.0
         }
         ShapeKind::Line => false,
+        ShapeKind::Triangle => {
+            let [a, b, c] = triangle_corners(s);
+            let side = |p: (f64, f64), q: (f64, f64)| (q.0 - p.0) * (py - p.1) - (q.1 - p.1) * (px - p.0);
+            let (ab, bc, ca) = (side(a, b), side(b, c), side(c, a));
+            (ab >= 0.0 && bc >= 0.0 && ca >= 0.0) || (ab <= 0.0 && bc <= 0.0 && ca <= 0.0)
+        }
+    }
+}
+
+/// A triangle's three corners. One without an `apex` (made a triangle by
+/// changing a selected shape's kind) stands in its box, point up.
+fn triangle_corners(s: &ShapeAnnotation) -> [(f64, f64); 3] {
+    match s.apex {
+        Some(apex) => [(s.x0, s.y0), (s.x1, s.y1), apex],
+        None => {
+            let (top, bottom) = (s.y0.min(s.y1), s.y0.max(s.y1));
+            [(s.x0, bottom), (s.x1, bottom), ((s.x0 + s.x1) / 2.0, top)]
+        }
     }
 }
 
@@ -8741,6 +9036,7 @@ fn shape_polyline(s: &ShapeAnnotation) -> Vec<(f64, f64)> {
     match s.shape {
         ShapeKind::Rectangle => vec![(s.x0, s.y0), (s.x1, s.y0), (s.x1, s.y1), (s.x0, s.y1)],
         ShapeKind::Line => vec![(s.x0, s.y0), (s.x1, s.y1)],
+        ShapeKind::Triangle => triangle_corners(s).to_vec(),
         ShapeKind::Ellipse => {
             let (cx, cy) = ((s.x0 + s.x1) / 2.0, (s.y0 + s.y1) / 2.0);
             let (rx, ry) = ((s.x1 - s.x0).abs() / 2.0, (s.y1 - s.y0).abs() / 2.0);
@@ -9013,6 +9309,9 @@ fn draw_overlay(c: &cairo::Context, page: &Page, index: usize, zoom: f64, overla
     // Live preview of the in-progress pen stroke or shape.
     if let Some(draw) = overlay.drawing {
         match draw {
+            Draw::Stroke { page, hold: Hold { shape: Some(shape), .. }, .. } if *page == index => {
+                draw_shape(c, shape);
+            }
             Draw::Stroke { page, points, pressures, pressured, color, width, model, .. } if *page == index => {
                 // The predicted points (a few) after the ones drawn so far.
                 let tail: Vec<(f64, f64)> = model.prediction.iter().map(|(point, _)| *point).collect();
@@ -9039,6 +9338,7 @@ fn draw_overlay(c: &cairo::Context, page: &Page, index: usize, zoom: f64, overla
                         color: *color,
                         width: *width,
                         fill: *fill,
+                        apex: None,
                     },
                 );
             }
@@ -9945,6 +10245,7 @@ mod tests {
                 color: Color::BLACK,
                 width: 1.0,
             fill: ShapeFill::None,
+            apex: None,
         }),
         });
         assert_eq!(annotation_at(&page, &[], 30.0, 10.0), Some(0), "inside the stroke's bounds");
@@ -9968,6 +10269,7 @@ mod tests {
                 color: Color::BLACK,
                 width: 1.0,
                 fill: ShapeFill::None,
+                apex: None,
             }),
         };
         let mut page = a4_page();
@@ -10115,6 +10417,7 @@ mod tests {
                     color: Color::BLACK,
                     width: 6.0,
             fill: ShapeFill::None,
+            apex: None,
         }),
             }],
         };
@@ -10303,6 +10606,111 @@ mod tests {
         // Drawn right to left, it still runs right to left.
         let reversed: Vec<(f64, f64)> = wobbly.iter().rev().copied().collect();
         assert_eq!(straighten_stroke(&reversed, Some(grid), page), Some(vec![(250.0, 200.0), (50.0, 200.0)]));
+    }
+
+    /// Points along the closed polygon through `corners`, a little wobbly.
+    fn traced(corners: &[(f64, f64)], closed: bool) -> Vec<(f64, f64)> {
+        let mut out = Vec::new();
+        let n = if closed { corners.len() } else { corners.len() - 1 };
+        for i in 0..n {
+            let (a, b) = (corners[i], corners[(i + 1) % corners.len()]);
+            for k in 0..20 {
+                let t = k as f64 / 20.0;
+                let wobble = ((out.len() as f64) * 0.7).sin() * 1.5;
+                out.push((a.0 + (b.0 - a.0) * t + wobble, a.1 + (b.1 - a.1) * t - wobble));
+            }
+        }
+        out.push(if closed { corners[0] } else { corners[n] });
+        out
+    }
+
+    fn held(points: &[(f64, f64)]) -> Option<ShapeAnnotation> {
+        recognize_shape(points, None, (600.0, 800.0), Color::BLACK, 2.0)
+    }
+
+    #[test]
+    fn a_held_stroke_becomes_a_line_at_any_angle() {
+        let line = held(&traced(&[(100.0, 100.0), (250.0, 220.0)], false)).unwrap();
+        assert_eq!(line.shape, ShapeKind::Line);
+        assert!((line.x0 - 100.0).abs() < 3.0 && (line.y1 - 220.0).abs() < 3.0);
+        // Nearly level, it is made level.
+        let level = held(&traced(&[(100.0, 100.0), (300.0, 104.0)], false)).unwrap();
+        assert_eq!(level.y0, level.y1);
+    }
+
+    #[test]
+    fn a_held_closed_stroke_becomes_a_rectangle_or_triangle() {
+        let rect = held(&traced(&[(100.0, 100.0), (300.0, 100.0), (300.0, 200.0), (100.0, 200.0)], true)).unwrap();
+        assert_eq!(rect.shape, ShapeKind::Rectangle);
+        assert!((rect.x0 - 100.0).abs() < 4.0 && (rect.y1 - 200.0).abs() < 4.0, "{rect:?}");
+        let triangle = held(&traced(&[(100.0, 300.0), (300.0, 300.0), (180.0, 120.0)], true)).unwrap();
+        assert_eq!(triangle.shape, ShapeKind::Triangle);
+        let [a, b, c] = triangle_corners(&triangle);
+        for corner in [(100.0, 300.0), (300.0, 300.0), (180.0, 120.0)] {
+            let near = |p: (f64, f64)| (p.0 - corner.0).hypot(p.1 - corner.1) < 8.0;
+            assert!(near(a) || near(b) || near(c), "{corner:?} in {triangle:?}");
+        }
+    }
+
+    #[test]
+    fn a_held_round_stroke_becomes_an_ellipse_or_circle() {
+        let ring = |rx: f64, ry: f64| -> Vec<(f64, f64)> {
+            (0..=60)
+                .map(|i| {
+                    let a = i as f64 / 60.0 * std::f64::consts::TAU;
+                    let wobble = 1.0 + (i as f64 * 1.3).sin() * 0.03;
+                    (300.0 + rx * wobble * a.cos(), 300.0 + ry * wobble * a.sin())
+                })
+                .collect()
+        };
+        let ellipse = held(&ring(120.0, 60.0)).unwrap();
+        assert_eq!(ellipse.shape, ShapeKind::Ellipse);
+        assert!(((ellipse.x1 - ellipse.x0) - 240.0).abs() < 10.0);
+        let circle = held(&ring(80.0, 76.0)).unwrap();
+        assert_eq!(circle.shape, ShapeKind::Ellipse);
+        assert_eq!(circle.x1 - circle.x0, circle.y1 - circle.y0);
+    }
+
+    #[test]
+    fn a_held_scribble_or_small_mark_stays_a_stroke() {
+        // Too small.
+        assert!(held(&[(10.0, 10.0), (14.0, 12.0), (18.0, 10.0)]).is_none());
+        // A zigzag, open.
+        assert!(held(&traced(&[(100.0, 100.0), (150.0, 200.0), (200.0, 100.0), (250.0, 200.0)], false)).is_none());
+        // A square on its corner.
+        assert!(held(&traced(&[(200.0, 100.0), (300.0, 200.0), (200.0, 300.0), (100.0, 200.0)], true)).is_none());
+        // A star (many corners).
+        let star: Vec<(f64, f64)> = (0..10)
+            .map(|i| {
+                let a = i as f64 / 10.0 * std::f64::consts::TAU;
+                let r = if i % 2 == 0 { 150.0 } else { 60.0 };
+                (300.0 + r * a.cos(), 300.0 + r * a.sin())
+            })
+            .collect();
+        assert!(held(&traced(&star, true)).is_none());
+    }
+
+    #[test]
+    fn a_triangle_moves_scales_and_turns_with_its_third_corner() {
+        let triangle = ShapeAnnotation {
+            shape: ShapeKind::Triangle,
+            x0: 0.0,
+            y0: 10.0,
+            x1: 20.0,
+            y1: 10.0,
+            color: Color::BLACK,
+            width: 1.0,
+            fill: ShapeFill::None,
+            apex: Some((10.0, 0.0)),
+        };
+        let kind = AnnotationKind::Shape(triangle.clone());
+        assert_eq!(annotation_bounds(&kind), (0.0, 0.0, 20.0, 10.0));
+        let AnnotationKind::Shape(moved) = translate_annotation(&kind, 5.0, 5.0) else { panic!() };
+        assert_eq!(moved.apex, Some((15.0, 5.0)));
+        let AnnotationKind::Shape(scaled) = scale_annotation(&kind, (0.0, 0.0), 2.0, 2.0) else { panic!() };
+        assert_eq!(scaled.apex, Some((20.0, 0.0)));
+        assert!(inside_shape(&triangle, 10.0, 8.0));
+        assert!(!inside_shape(&triangle, 2.0, 2.0));
     }
 
     #[test]
@@ -10831,6 +11239,7 @@ mod tests {
             color: Color::BLACK,
             width: 1.0,
             fill: ShapeFill::None,
+            apex: None,
         });
         assert_eq!(annotation_bounds(&shape), (3.0, 4.0, 7.0, 6.0));
 
@@ -10875,6 +11284,7 @@ mod tests {
             color: Color::BLACK,
             width: 1.0,
             fill: ShapeFill::None,
+            apex: None,
         });
         let AnnotationKind::Shape(s) = translate_annotation(&shape, 2.0, 3.0) else {
             unreachable!()
@@ -10903,6 +11313,7 @@ mod tests {
             color: Color::BLACK,
             width: 1.0,
             fill: ShapeFill::None,
+            apex: None,
         });
         let b = AnnotationKind::Stroke(StrokeAnnotation {
             points: Arc::from([(10.0, 10.0), (20.0, 15.0)]),
@@ -10952,6 +11363,7 @@ mod tests {
             color: Color::BLACK,
             width: 1.0,
             fill: ShapeFill::None,
+            apex: None,
         });
         assert!(eraser_hits(&rect, 0.0, 5.0, 1.0), "on the left edge");
         assert!(!eraser_hits(&rect, 5.0, 5.0, 1.0), "interior, not on the outline");
@@ -11001,6 +11413,7 @@ mod tests {
             color: red,
             width: 2.0,
             fill: ShapeFill::None,
+            apex: None,
         };
         // The green channel at the middle, over white: 255 unfilled.
         let middle_green = |s: &ShapeAnnotation| {
@@ -11044,6 +11457,7 @@ mod tests {
             color: Color::BLACK,
             width: 2.0,
             fill: ShapeFill::None,
+            apex: None,
         };
         let line = ShapeAnnotation { shape: ShapeKind::Line, ..rect };
         let fill_of = |s: &ShapeAnnotation| match restyle_kind(&AnnotationKind::Shape(s.clone()), None, None, Some(ShapeFill::Solid)) {
@@ -11068,6 +11482,7 @@ mod tests {
             color: Color::BLACK,
             width: 2.0,
             fill: ShapeFill::None,
+            apex: None,
         };
         let ellipse = ShapeAnnotation { shape: ShapeKind::Ellipse, ..rect };
 
