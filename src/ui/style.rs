@@ -159,23 +159,22 @@ button.rl-btn.rl-item { padding: 0 10px; border-radius: 9px; }
 
 /* Document tabs: the active one takes the canvas's color and opens into
    it, curving out into the bar's bottom edge on both sides; the others
-   are rounded boxes of their own, set off from the bar. */
+   have the same shape in a color of their own, lighter on hover. */
 .rl-tab { min-height: 38px; }
 .rl-tab-body { border-radius: 10px 10px 0 0; padding: 0 4px; }
 .rl-tab.on .rl-tab-body { background-color: @rl_desk; }
-.rl-tab:not(.on) .rl-tab-body {
-  background-color: @rl_soft;
-  border: 1px solid @rl_line;
-  border-radius: 10px;
-  margin-bottom: 5px;
-}
+.rl-tab:not(.on) .rl-tab-body { background-color: @rl_soft; }
 .rl-tab:not(.on):hover .rl-tab-body { background-color: @rl_line; }
 /* A flare is filled around a transparent quarter circle centred on the
    corner named by its class (b/t = bottom/top flare, l/r = which side of
    the tab it is on). */
 .rl-tab.on .rl-flare-bl { background-image: radial-gradient(circle at 0 0, transparent 9.5px, @rl_desk 10.5px); }
 .rl-tab.on .rl-flare-br { background-image: radial-gradient(circle at 100% 0, transparent 9.5px, @rl_desk 10.5px); }
-button.rl-btn.rl-tab-label { padding: 0 12px; min-height: 32px; color: @rl_mute; }
+.rl-tab:not(.on) .rl-flare-bl { background-image: radial-gradient(circle at 0 0, transparent 9.5px, @rl_soft 10.5px); }
+.rl-tab:not(.on) .rl-flare-br { background-image: radial-gradient(circle at 100% 0, transparent 9.5px, @rl_soft 10.5px); }
+.rl-tab:not(.on):hover .rl-flare-bl { background-image: radial-gradient(circle at 0 0, transparent 9.5px, @rl_line 10.5px); }
+.rl-tab:not(.on):hover .rl-flare-br { background-image: radial-gradient(circle at 100% 0, transparent 9.5px, @rl_line 10.5px); }
+button.rl-btn.rl-tab-label { padding: 0 12px; min-height: 38px; color: @rl_mute; }
 button.rl-btn.rl-tab-label:hover { background: none; color: @rl_ink; }
 .rl-tab.on button.rl-btn.rl-tab-label { color: @rl_ink; font-weight: 600; }
 button.rl-btn.rl-tab-close {
