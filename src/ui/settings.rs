@@ -69,6 +69,8 @@ pub struct AppSettings {
     pub show_hidden: bool,
     /// The left half's share of the window's width in a split view.
     pub beside_share: f64,
+    /// Whether the page and zoom chip in the corner is folded away.
+    pub status_folded: bool,
 }
 
 impl Default for AppSettings {
@@ -109,6 +111,7 @@ impl Default for AppSettings {
             recent: Vec::new(),
             show_hidden: false,
             beside_share: 0.5,
+            status_folded: false,
         }
     }
 }

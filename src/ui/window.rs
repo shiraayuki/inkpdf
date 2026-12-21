@@ -272,6 +272,8 @@ pub struct WindowUi {
     keymap: Rc<RefCell<Keymap>>,
     /// Shows the shortcuts in force in the tool rail's tooltips.
     show_tool_keys: Rc<dyn Fn(&Keymap)>,
+    /// Whether the page and zoom chip is folded away.
+    status_folded: Rc<Cell<bool>>,
 }
 
 impl WindowUi {
@@ -749,6 +751,7 @@ impl WindowUi {
             recent: self.recent.borrow().clone(),
             show_hidden: self.show_hidden.get(),
             beside_share: self.beside.share.get(),
+            status_folded: self.status_folded.get(),
             pen_color: self.canvas.pen_color(),
             pen_width: self.canvas.pen_width(),
             marker_color: self.canvas.marker_color(),
@@ -1412,6 +1415,7 @@ pub fn build(app: &adw::Application) -> WindowUi {
         search_bar,
         keymap: Rc::new(RefCell::new(Keymap::with_changes(saved.shortcuts.clone()))),
         show_tool_keys: tool_ui.show_keys.clone(),
+        status_folded: Rc::new(Cell::new(saved.status_folded)),
     };
 
     // Start on the first (blank) tab.
@@ -1494,15 +1498,30 @@ pub fn build(app: &adw::Application) -> WindowUi {
     }
 
     {
-        // Night mode, for both halves of a split view; kept across restarts.
-        status.night.set_visible(true);
-        status.night.set_active(saved.night_pages);
+        // Night mode (in the menu), for both halves of a split view; kept
+        // across restarts.
         canvas.set_night(saved.night_pages);
         ui.beside.canvas.set_night(saved.night_pages);
+        let action = gio::SimpleAction::new_stateful("night", None, &saved.night_pages.to_variant());
+        let ui2 = ui.clone();
+        action.connect_activate(move |action, _| {
+            let on = !action.state().and_then(|v| v.get::<bool>()).unwrap_or(false);
+            action.set_state(&on.to_variant());
+            ui2.canvas.set_night(on);
+            ui2.beside.canvas.set_night(on);
+            ui2.persist_settings();
+        });
+        ui.window.add_action(&action);
+    }
+    {
+        // The page and zoom chip folds away to the right; kept across
+        // restarts.
+        (status.set_folded)(saved.status_folded);
         let ui = ui.clone();
-        status.night.connect_toggled(move |button| {
-            ui.canvas.set_night(button.is_active());
-            ui.beside.canvas.set_night(button.is_active());
+        let revealer = status.revealer.clone();
+        // After the chip's own handler has folded or unfolded it.
+        status.fold.connect_clicked(move |_| {
+            ui.status_folded.set(!revealer.reveals_child());
             ui.persist_settings();
         });
     }
@@ -1655,6 +1674,14 @@ fn build_main_menu() -> gtk::MenuButton {
     list.append(&line());
     list.append(&item("Insert PDF into this document…", "win.insert-pdf"));
     list.append(&line());
+    // Night mode: on or off, a check mark shows which.
+    let night = item("Night mode", "win.night");
+    let night_check = gtk::Image::from_icon_name("object-select-symbolic");
+    if let Some(face) = night.child().and_downcast::<gtk::Box>() {
+        face.append(&night_check);
+    }
+    night.set_tooltip_text(Some("Dark pages, light ink"));
+    list.append(&night);
     list.append(&item("Present", "win.present"));
     list.append(&item("Settings", "win.settings"));
     list.append(&item("About inkpdf", "win.about"));
@@ -1663,6 +1690,14 @@ fn build_main_menu() -> gtk::MenuButton {
         let Some(app) = app else {
             return;
         };
+        let night_on = popover
+            .root()
+            .and_downcast::<gtk::ApplicationWindow>()
+            .and_then(|w| w.lookup_action("night"))
+            .and_then(|a| a.state())
+            .and_then(|v| v.get::<bool>())
+            .unwrap_or(false);
+        night_check.set_opacity(if night_on { 1.0 } else { 0.0 });
         for (keys, action) in hints.borrow().iter() {
             let accels: Vec<String> = app.accels_for_action(action).iter().take(1).map(|a| a.to_string()).collect();
             keys.set_text(&if accels.is_empty() { String::new() } else { shortcuts::label(&accels) });
@@ -1684,10 +1719,14 @@ fn build_main_menu() -> gtk::MenuButton {
 struct StatusChip {
     widget: gtk::Box,
     pages: gtk::Button,
-    /// Night mode on or off (see `Canvas::set_night`).
-    night: gtk::ToggleButton,
+    /// The `>` / `<` button that folds the chip away to the right and back.
+    fold: gtk::Button,
+    /// Folds the chip (`true`) or unfolds it, without telling anyone.
+    set_folded: Rc<dyn Fn(bool)>,
+    revealer: gtk::Revealer,
     refresh: Rc<dyn Fn()>,
 }
+
 
 /// The search field over the top right of the canvas (Ctrl+F): finds
 /// text in the document's PDF pages; Enter and Shift+Enter step through
@@ -1830,40 +1869,50 @@ fn build_status_chip(canvas: &Canvas) -> StatusChip {
         .build();
     zoom_reset.add_css_class("rl-btn");
 
-    let night_divider = separator(gtk::Orientation::Vertical);
-    night_divider.set_margin_top(11);
-    night_divider.set_margin_bottom(11);
-    night_divider.set_margin_start(4);
-    night_divider.set_margin_end(4);
-    let night_icon = gtk::Image::from_icon_name("weather-clear-night-symbolic");
-    let night = gtk::ToggleButton::builder()
-        .child(&night_icon)
-        .tooltip_text("Night mode: dark pages, light ink")
-        .focus_on_click(false)
+    // Everything but the fold button, which tucks it away to the right.
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    content.append(&pages);
+    content.append(&divider);
+    content.append(&zoom_out);
+    content.append(&zoom_reset);
+    content.append(&zoom_in);
+    let fold_divider = separator(gtk::Orientation::Vertical);
+    fold_divider.set_margin_top(11);
+    fold_divider.set_margin_bottom(11);
+    fold_divider.set_margin_start(4);
+    fold_divider.set_margin_end(2);
+    content.append(&fold_divider);
+    let revealer = gtk::Revealer::builder()
+        .child(&content)
+        .transition_type(gtk::RevealerTransitionType::SlideLeft)
+        .transition_duration(160)
+        .reveal_child(true)
         .build();
-    night.add_css_class("rl-btn");
-    night.update_property(&[gtk::accessible::Property::Label("Night mode")]);
+    let fold = icon_button("go-next-symbolic", "Hide the page and zoom bar");
+    fold.add_css_class("rl-fold-bar");
 
-    let widget = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    let widget = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     widget.add_css_class("rl-float");
     widget.add_css_class("rl-chip");
     widget.set_halign(gtk::Align::End);
     widget.set_valign(gtk::Align::End);
     widget.set_margin_end(12);
     widget.set_margin_bottom(12);
-    widget.append(&pages);
-    widget.append(&divider);
-    widget.append(&zoom_out);
-    widget.append(&zoom_reset);
-    widget.append(&zoom_in);
-    widget.append(&night_divider);
-    widget.append(&night);
-    // Shown only where it is wired up (the main canvas's chip).
-    night_divider.set_visible(false);
-    night.set_visible(false);
+    widget.append(&revealer);
+    widget.append(&fold);
+    let set_folded: Rc<dyn Fn(bool)> = {
+        let (revealer, fold) = (revealer.clone(), fold.clone());
+        Rc::new(move |folded: bool| {
+            revealer.set_reveal_child(!folded);
+            fold.set_icon_name(if folded { "go-previous-symbolic" } else { "go-next-symbolic" });
+            let tip = if folded { "Show the page and zoom bar" } else { "Hide the page and zoom bar" };
+            fold.set_tooltip_text(Some(tip));
+            fold.update_property(&[gtk::accessible::Property::Label(tip)]);
+        })
+    };
     {
-        let divider = night_divider.clone();
-        night.connect_visible_notify(move |night| divider.set_visible(night.is_visible()));
+        let (set_folded, revealer) = (set_folded.clone(), revealer.clone());
+        fold.connect_clicked(move |_| set_folded(revealer.reveals_child()));
     }
 
     let refresh: Rc<dyn Fn()> = {
@@ -1908,7 +1957,7 @@ fn build_status_chip(canvas: &Canvas) -> StatusChip {
     }
     refresh();
 
-    StatusChip { widget, pages, night, refresh }
+    StatusChip { widget, pages, fold, set_folded, revealer, refresh }
 }
 
 /// Opens an image picker and inserts the chosen file as an image annotation
