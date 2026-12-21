@@ -18,7 +18,7 @@ use crate::ui::canvas::{Caches, Canvas, Relative, SnapGrid};
 use crate::ui::settings::{self, AppSettings};
 use crate::ui::shortcuts::{self, Command, Keymap};
 use crate::ui::tab_strip::TabStripLayout;
-use crate::ui::widgets::{flare, icon_button, mono, outline_button, separator, text_button};
+use crate::ui::widgets::{flare, icon_button, figures, outline_button, separator, text_button};
 use crate::ui::{sidebar, style, tools};
 
 const DEFAULT_WIDTH: i32 = 1200;
@@ -1626,7 +1626,7 @@ fn build_main_menu() -> gtk::MenuButton {
         let name = gtk::Label::new(Some(label));
         name.set_xalign(0.0);
         name.set_hexpand(true);
-        let keys = mono("");
+        let keys = figures("");
         hints.borrow_mut().push((keys.clone(), action.to_string()));
         keys.add_css_class("rl-hint");
         let face = gtk::Box::new(gtk::Orientation::Horizontal, 12);
@@ -1803,7 +1803,7 @@ fn build_search_bar(canvas: &Canvas) -> SearchBar {
 }
 
 fn build_status_chip(canvas: &Canvas) -> StatusChip {
-    let page_label = mono("");
+    let page_label = figures("");
     let icon = gtk::Image::from_icon_name("inkpdf-pagestack-symbolic");
     icon.set_pixel_size(18);
     let face = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -1821,7 +1821,7 @@ fn build_status_chip(canvas: &Canvas) -> StatusChip {
 
     let zoom_out = icon_button("list-remove-symbolic", "Zoom out (Ctrl+-)");
     let zoom_in = icon_button("list-add-symbolic", "Zoom in (Ctrl++)");
-    let zoom_label = mono("");
+    let zoom_label = figures("");
     zoom_label.set_width_chars(5);
     let zoom_reset = gtk::Button::builder()
         .child(&zoom_label)

@@ -224,7 +224,9 @@ checkbutton.rl-check label { margin-left: 6px; }
 .rl-seg button.rl-btn:checked:hover { background-color: @rl_ink; }
 
 .rl-caption { font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; color: @rl_mute; }
-.rl-mono { font-family: monospace; font-size: 12px; }
+/* Numbers that change in place: the UI's font and size, with figures all
+   equally wide so they don't jitter. */
+.rl-figures { font-feature-settings: 'tnum'; }
 .rl-hint { font-size: 12px; color: @rl_mute; }
 .rl-title { font-weight: 600; }
 

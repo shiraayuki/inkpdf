@@ -51,10 +51,11 @@ pub fn caption(text: &str) -> gtk::Label {
     label
 }
 
-/// A monospace label for numbers that change in place (zoom, sizes, counts).
-pub fn mono(text: &str) -> gtk::Label {
+/// A label for numbers that change in place (zoom, sizes, counts), in the
+/// UI's font with equally wide figures.
+pub fn figures(text: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
-    label.add_css_class("rl-mono");
+    label.add_css_class("rl-figures");
     label
 }
 
@@ -108,7 +109,7 @@ pub fn stepper(what: &str) -> (gtk::Box, gtk::Label, gtk::Button, gtk::Button) {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     let minus = icon_button("list-remove-symbolic", &format!("Decrease {what}"));
     let plus = icon_button("list-add-symbolic", &format!("Increase {what}"));
-    let label = mono("");
+    let label = figures("");
     label.set_width_chars(7);
     row.append(&minus);
     row.append(&label);

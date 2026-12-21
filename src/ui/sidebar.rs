@@ -19,7 +19,7 @@ use crate::ui::flare_layout::FlareLayout;
 use crate::ui::canvas::SnapGrid;
 use crate::ui::style;
 use crate::ui::widgets::{
-    PAD, ROW_GAP, flare, hint, icon_button, mono, outline_button, section, segmented, separator, setting_row, stepper, tab_column,
+    PAD, ROW_GAP, flare, hint, icon_button, figures, outline_button, section, segmented, separator, setting_row, stepper, tab_column,
 };
 use crate::ui::shortcuts::{self, Command};
 use crate::ui::window::{WindowUi, add_secondary_click, set_dark, show_menu};
@@ -300,7 +300,7 @@ fn contents_row(entry: &ContentsEntry, has_children: bool, open: bool) -> Conten
     let face = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     face.append(&title);
     if let Some(page) = entry.page {
-        let number = mono(&(page + 1).to_string());
+        let number = figures(&(page + 1).to_string());
         number.add_css_class("rl-hint");
         face.append(&number);
     }
@@ -1077,7 +1077,7 @@ fn thumb_factory(
                 });
             }
 
-            let number = mono("");
+            let number = figures("");
             let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
             column.append(&area);
             column.append(&number);

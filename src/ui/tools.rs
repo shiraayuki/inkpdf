@@ -16,7 +16,7 @@ use crate::ui::canvas::{Canvas, LassoShape, Tool};
 use crate::ui::shortcuts::{self, Command, Keymap};
 use crate::ui::style;
 use crate::ui::widgets::{
-    caption, check, color_of, hint, icon_button, mono, outline_button, rgba_of, same_rgb, segmented, separator,
+    caption, check, color_of, hint, icon_button, figures, outline_button, rgba_of, same_rgb, segmented, separator,
 };
 use crate::ui::window::{MenuItem, add_secondary_click, insert_image_dialog, show_menu};
 
@@ -723,7 +723,7 @@ fn slider(
     let decimals = if step < 1.0 { 1 } else { 0 };
     let show = move |v: f64| format!("{v:.decimals$} pt");
 
-    let readout = mono(&show(value));
+    let readout = figures(&show(value));
     let head = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     let name = caption(label);
     name.set_hexpand(true);
