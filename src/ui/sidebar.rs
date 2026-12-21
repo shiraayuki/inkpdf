@@ -32,7 +32,7 @@ const THUMB_COLUMNS: usize = 2;
 
 /// The sidebar's sections, in rail order: (stack name, title, icon).
 const SECTIONS: [(&str, &str, &str); 4] = [
-    ("files", "Files", "folder-symbolic"),
+    ("files", "Files", "inkpdf-folder-symbolic"),
     ("pages", "Pages", "inkpdf-pagestack-symbolic"),
     ("contents", "Contents", "inkpdf-contents-symbolic"),
     ("settings", "Settings", "inkpdf-settings-symbolic"),
@@ -87,12 +87,17 @@ pub fn build(ui: &WindowUi) -> Sidebar {
 
     // A slim rail of section buttons down the sidebar's left edge. Like a
     // document tab, the active one takes the panel's color and opens into
-    // it, curving out into the rail's edge above and below.
-    let rail = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    // it, curving out into the rail's edge above and below; inside it, its
+    // icon is filled in like the active tool's in the tool rail.
+    let rail = gtk::Box::new(gtk::Orientation::Vertical, 0);
     rail.add_css_class("rl-siderail");
     let mut tabs: Vec<gtk::ToggleButton> = Vec::new();
     for (i, (name, label, icon)) in SECTIONS.into_iter().enumerate() {
-        let button = gtk::ToggleButton::builder().icon_name(icon).tooltip_text(label).focus_on_click(false).build();
+        let face = gtk::Image::from_icon_name(icon);
+        face.set_pixel_size(20);
+        face.add_css_class("rl-rail-face");
+        face.set_halign(gtk::Align::Start);
+        let button = gtk::ToggleButton::builder().child(&face).tooltip_text(label).focus_on_click(false).build();
         button.add_css_class("rl-btn");
         button.update_property(&[gtk::accessible::Property::Label(label)]);
         if let Some(first) = tabs.first() {

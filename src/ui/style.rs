@@ -185,18 +185,26 @@ button.rl-btn.rl-tab-close {
 .rl-dot { background-color: @rl_ink; border-radius: 50%; min-width: 7px; min-height: 7px; }
 
 /* The sidebar's section rail stands on the canvas color; the active
-   section's button takes the panel's color and runs into it. */
-.rl-siderail { background-color: @rl_desk; padding: 12px 0 12px 7px; min-width: 49px; }
-.rl-siderail image { -gtk-icon-size: 20px; }
+   section's button takes the panel's color and runs into it, and its icon
+   is filled in like the active tool's (same box as in the tool rail). */
+.rl-siderail { background-color: @rl_desk; padding: 12px 0 12px 6px; }
 .rl-rail-item button.rl-btn {
-  min-width: 49px;
-  min-height: 44px;
-  border-radius: 11px 0 0 11px;
-  color: @rl_mute;
+  min-width: 0;
+  min-height: 0;
+  padding: 3px 6px;
+  border-radius: 14px 0 0 14px;
+  color: @rl_ink;
 }
-.rl-rail-item button.rl-btn:hover { background-color: alpha(@rl_ink, 0.06); color: @rl_ink; }
+.rl-rail-item:first-child button.rl-btn { padding-top: 6px; }
+.rl-rail-item:last-child button.rl-btn { padding-bottom: 6px; }
+.rl-rail-item button.rl-btn:hover,
+.rl-rail-item button.rl-btn:active { background: none; }
+.rl-rail-face { min-width: 44px; min-height: 44px; border-radius: 11px; }
+.rl-rail-item button.rl-btn:hover .rl-rail-face { background-color: @rl_soft; }
 .rl-rail-item.on button.rl-btn,
-.rl-rail-item.on button.rl-btn:hover { background-color: @rl_chrome; color: @rl_ink; }
+.rl-rail-item.on button.rl-btn:hover { background-color: @rl_chrome; }
+.rl-rail-item.on .rl-rail-face,
+.rl-rail-item.on button.rl-btn:hover .rl-rail-face { background-color: @rl_ink; color: @rl_on_ink; }
 .rl-rail-item.on .rl-flare-rt { background-image: radial-gradient(circle at 0 0, transparent 9.5px, @rl_chrome 10.5px); }
 .rl-rail-item.on .rl-flare-rb { background-image: radial-gradient(circle at 0 100%, transparent 9.5px, @rl_chrome 10.5px); }
 .rl-panel-title { font-size: 15px; font-weight: 600; }
