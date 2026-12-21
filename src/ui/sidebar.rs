@@ -1,8 +1,8 @@
-//! The sidebar that slides in from the left: a rail of four section
-//! buttons, and next to it the section on show - "Files" (the embedded file
+//! The sidebar that slides in from the left, its section buttons in the
+//! top bar over it, and the section on show - "Files" (the embedded file
 //! browser), "Pages" (page thumbnails, add/delete, paper), "Contents" (the
-//! table of contents) or "Settings" (everything about how the app
-//! behaves). All of them lay their content out
+//! table of contents), "Layers" (the document's layers) or "Settings"
+//! (everything about how the app behaves). All of them lay their content out
 //! on the spacing system in `ui/widgets.rs`.
 
 use std::cell::{Cell, RefCell};
@@ -12,7 +12,7 @@ use std::rc::Rc;
 use gtk::cairo;
 use adw::prelude::*;
 
-use crate::engine::document::{Page, PagePattern};
+use crate::engine::document::{Layer, Page, PagePattern};
 use crate::ui::canvas::{Canvas, ContentsEntry, Relative, draw_page_pattern};
 use crate::ui::file_browser::FileBrowser;
 use crate::ui::flare_layout::FlareLayout;
@@ -31,10 +31,11 @@ const THUMB_WIDTH: i32 = 160;
 const THUMB_COLUMNS: usize = 2;
 
 /// The sidebar's sections, in rail order: (stack name, title, icon).
-const SECTIONS: [(&str, &str, &str); 4] = [
+const SECTIONS: [(&str, &str, &str); 5] = [
     ("files", "Files", "inkpdf-folder-symbolic"),
     ("pages", "Pages", "inkpdf-pagestack-symbolic"),
     ("contents", "Contents", "inkpdf-contents-symbolic"),
+    ("layers", "Layers", "inkpdf-layers-symbolic"),
     ("settings", "Settings", "inkpdf-settings-symbolic"),
 ];
 /// Points added/removed per click on the page width/height steppers.
@@ -76,6 +77,8 @@ pub fn build(ui: &WindowUi) -> Sidebar {
     stack.add_named(&pages.widget, Some("pages"));
     let contents = ContentsTab::build(&canvas);
     stack.add_named(&contents.widget, Some("contents"));
+    let layers = LayersTab::build(&canvas);
+    stack.add_named(&layers.widget, Some("layers"));
     let settings = SettingsTab::build(ui);
     stack.add_named(&settings.widget, Some("settings"));
 
@@ -123,6 +126,7 @@ pub fn build(ui: &WindowUi) -> Sidebar {
         let title = title.clone();
         let refresh_pages = pages.refresh.clone();
         let refresh_contents = contents.refresh.clone();
+        let refresh_layers = layers.refresh.clone();
         let refresh_settings = settings.refresh.clone();
         let marked = item.clone();
         button.connect_toggled(move |button| {
@@ -136,6 +140,7 @@ pub fn build(ui: &WindowUi) -> Sidebar {
             match name {
                 "pages" => refresh_pages(),
                 "contents" => refresh_contents(),
+                "layers" => refresh_layers(),
                 "settings" => refresh_settings(),
                 _ => {}
             }
@@ -159,21 +164,295 @@ pub fn build(ui: &WindowUi) -> Sidebar {
         Rc::new(move || pages_button.set_active(true))
     };
     let showing_pages: Rc<dyn Fn() -> bool> = Rc::new(move || pages_button.is_active());
-    let settings_button = tabs[3].clone();
+    let settings_button = tabs[4].clone();
     let show_settings: Rc<dyn Fn()> = Rc::new(move || settings_button.set_active(true));
 
     let refresh: Rc<dyn Fn()> = {
         let refresh_pages = pages.refresh;
         let refresh_contents = contents.refresh;
+        let refresh_layers = layers.refresh;
         let refresh_settings = settings.refresh;
         Rc::new(move || {
             refresh_pages();
             refresh_contents();
+            refresh_layers();
             refresh_settings();
         })
     };
 
     Sidebar { widget, sections: rail, refresh, show_pages, showing_pages, show_settings }
+}
+
+/// The "Layers" tab: the document's layers, the top one first. Each row
+/// shows or hides its layer, makes it the one drawn on (a click on its
+/// name), locks it, and has a menu to rename, reorder or delete it and to
+/// move the selection onto it.
+struct LayersTab {
+    widget: gtk::Box,
+    refresh: Rc<dyn Fn()>,
+}
+
+/// What the Layers tab was last built for: the layers, the active one,
+/// how many marks each has and whether something is selected.
+type LayersKey = (Vec<Layer>, uuid::Uuid, Vec<usize>, bool);
+
+impl LayersTab {
+    fn build(canvas: &Canvas) -> Self {
+        let column = tab_column();
+        column.set_spacing(ROW_GAP);
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let add = outline_button("New layer");
+        let note = hint("");
+        note.set_visible(false);
+        column.append(&list);
+        column.append(&add);
+        column.append(&note);
+        column.append(&hint("Hidden layers are left out of exported PDFs. Marks on hidden or locked layers can't be selected or erased."));
+        let scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&column)
+            .build();
+        let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        widget.append(&scroller);
+
+        let built: Rc<RefCell<Option<LayersKey>>> = Rc::new(RefCell::new(None));
+        let refresh: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let again = {
+            let refresh = refresh.clone();
+            move || {
+                let current = refresh.borrow().clone();
+                if let Some(refresh) = current {
+                    refresh();
+                }
+            }
+        };
+        let rebuild: Rc<dyn Fn()> = {
+            let (canvas, widget, built) = (canvas.clone(), widget.clone(), built.clone());
+            let again = Rc::new(again.clone());
+            Rc::new(move || {
+                if !widget.is_mapped() {
+                    return;
+                }
+                let layers = canvas.layers();
+                let active = canvas.active_layer();
+                let counts: Vec<usize> = layers.iter().map(|l| canvas.layer_mark_count(l.id)).collect();
+                let selection = canvas.has_selection();
+                let key = (layers.clone(), active, counts.clone(), selection);
+                if built.borrow().as_ref() == Some(&key) {
+                    return;
+                }
+                *built.borrow_mut() = Some(key);
+                while let Some(child) = list.first_child() {
+                    list.remove(&child);
+                }
+                let count = layers.len();
+                for (rank, layer) in layers.iter().enumerate().rev() {
+                    let row = layer_row(&canvas, layer, layer.id == active, counts[rank], rank, count, selection, again.clone());
+                    list.append(&row);
+                }
+                let note_text = layers.iter().find(|l| l.id == active).and_then(|l| {
+                    if !l.visible {
+                        Some(format!("“{}” is hidden: nothing is drawn on it until it is shown.", l.name))
+                    } else if l.locked {
+                        Some(format!("“{}” is locked: unlock it to draw on it.", l.name))
+                    } else {
+                        None
+                    }
+                });
+                note.set_visible(note_text.is_some());
+                note.set_text(note_text.as_deref().unwrap_or(""));
+            })
+        };
+        *refresh.borrow_mut() = Some(rebuild.clone());
+        {
+            let canvas = canvas.clone();
+            let again = again.clone();
+            add.connect_clicked(move |_| {
+                canvas.add_layer();
+                again();
+            });
+        }
+        Self { widget, refresh: rebuild }
+    }
+}
+
+/// A row of the Layers tab for `layer` (at `rank` from the bottom of
+/// `count`), with `marks` marks on it; `again` brings the tab up to date.
+#[allow(clippy::too_many_arguments)]
+fn layer_row(
+    canvas: &Canvas,
+    layer: &Layer,
+    active: bool,
+    marks: usize,
+    rank: usize,
+    count: usize,
+    selection: bool,
+    again: Rc<impl Fn() + 'static>,
+) -> gtk::Box {
+    let id = layer.id;
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    row.add_css_class("rl-layer-row");
+    if active {
+        row.add_css_class("on");
+    }
+    if !layer.visible {
+        row.add_css_class("off");
+    }
+
+    let (eye_icon, eye_tip) =
+        if layer.visible { ("view-reveal-symbolic", "Hide layer") } else { ("view-conceal-symbolic", "Show layer") };
+    let eye = icon_button(eye_icon, eye_tip);
+    eye.add_css_class("rl-small");
+    {
+        let (canvas, again, visible) = (canvas.clone(), again.clone(), layer.visible);
+        eye.connect_clicked(move |_| {
+            canvas.change_layer(id, |l| l.visible = !visible);
+            again();
+        });
+    }
+
+    let name = gtk::Label::new(Some(&layer.name));
+    name.set_xalign(0.0);
+    name.set_hexpand(true);
+    name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let tally = figures(&marks.to_string());
+    tally.add_css_class("rl-dim");
+    let face = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    face.append(&name);
+    face.append(&tally);
+    let pick = gtk::Button::builder().child(&face).focus_on_click(false).hexpand(true).build();
+    pick.add_css_class("rl-btn");
+    pick.add_css_class("rl-row");
+    pick.set_tooltip_text(Some(if active { "New marks go on this layer" } else { "Draw on this layer" }));
+    {
+        let (canvas, again) = (canvas.clone(), again.clone());
+        pick.connect_clicked(move |_| {
+            canvas.set_active_layer(id);
+            again();
+        });
+    }
+
+    let (lock_icon, lock_tip) =
+        if layer.locked { ("changes-prevent-symbolic", "Unlock layer") } else { ("changes-allow-symbolic", "Lock layer") };
+    let lock = icon_button(lock_icon, lock_tip);
+    lock.add_css_class("rl-small");
+    if layer.locked {
+        lock.add_css_class("rl-set");
+    }
+    {
+        let (canvas, again, locked) = (canvas.clone(), again.clone(), layer.locked);
+        lock.connect_clicked(move |_| {
+            canvas.change_layer(id, |l| l.locked = !locked);
+            again();
+        });
+    }
+
+    let more = icon_button("inkpdf-more-symbolic", "Layer options");
+    more.add_css_class("rl-small");
+    let open_menu = {
+        let (canvas, again, row, more) = (canvas.clone(), again.clone(), row.clone(), more.clone());
+        let (layer_name, editable) = (layer.name.clone(), layer.visible && !layer.locked);
+        move || {
+            let rename = {
+                let (canvas, again, row, layer_name) = (canvas.clone(), again.clone(), row.clone(), layer_name.clone());
+                move || rename_layer_popover(&canvas, &row, id, &layer_name, again.clone())
+            };
+            let (up, down, here) = {
+                let (c1, c2, c3) = (canvas.clone(), canvas.clone(), canvas.clone());
+                let (a1, a2, a3) = (again.clone(), again.clone(), again.clone());
+                (
+                    move || {
+                        c1.move_layer(id, true);
+                        a1();
+                    },
+                    move || {
+                        c2.move_layer(id, false);
+                        a2();
+                    },
+                    move || {
+                        c3.move_selection_to_layer(id);
+                        a3();
+                    },
+                )
+            };
+            let delete = {
+                let (canvas, again, row, layer_name) = (canvas.clone(), again.clone(), row.clone(), layer_name.clone());
+                move || delete_layer_asking(&canvas, &row, id, &layer_name, marks, again.clone())
+            };
+            show_menu(
+                &more,
+                vec![
+                    ("Rename…", true, Box::new(rename)),
+                    ("Move up", rank + 1 < count, Box::new(up)),
+                    ("Move down", rank > 0, Box::new(down)),
+                    ("Move selection here", selection && editable, Box::new(here)),
+                    ("Delete layer", count > 1, Box::new(delete)),
+                ],
+            );
+        }
+    };
+    {
+        let open_menu = open_menu.clone();
+        more.connect_clicked(move |_| open_menu());
+    }
+    add_secondary_click(&pick, open_menu);
+
+    row.append(&eye);
+    row.append(&pick);
+    row.append(&lock);
+    row.append(&more);
+    row
+}
+
+/// Asks for a new name for the layer `id` in a field under `anchor`.
+fn rename_layer_popover(canvas: &Canvas, anchor: &gtk::Box, id: uuid::Uuid, current: &str, again: Rc<impl Fn() + 'static>) {
+    let entry = gtk::Entry::builder().text(current).width_chars(22).build();
+    let popover = gtk::Popover::builder().child(&entry).autohide(true).build();
+    popover.set_parent(anchor);
+    popover.connect_closed(|p| p.unparent());
+    {
+        let (canvas, popover) = (canvas.clone(), popover.clone());
+        entry.connect_activate(move |entry| {
+            let name = entry.text().trim().to_string();
+            if !name.is_empty() {
+                canvas.change_layer(id, |l| l.name = name);
+            }
+            popover.popdown();
+            again();
+        });
+    }
+    popover.popup();
+    entry.grab_focus();
+}
+
+/// Deletes the layer `id`, asking first if it has marks (they go with it).
+fn delete_layer_asking(canvas: &Canvas, anchor: &gtk::Box, id: uuid::Uuid, name: &str, marks: usize, again: Rc<impl Fn() + 'static>) {
+    if marks == 0 {
+        canvas.delete_layer(id);
+        again();
+        return;
+    }
+    let detail = match marks {
+        1 => "Its mark is deleted with it. Undo brings it back.".to_string(),
+        n => format!("Its {n} marks are deleted with it. Undo brings them back."),
+    };
+    let dialog = gtk::AlertDialog::builder()
+        .message(format!("Delete “{name}”?"))
+        .detail(detail)
+        .buttons(["Cancel", "Delete"])
+        .cancel_button(0)
+        .default_button(0)
+        .modal(true)
+        .build();
+    let canvas = canvas.clone();
+    let window = anchor.root().and_downcast::<gtk::Window>();
+    dialog.choose(window.as_ref(), gtk::gio::Cancellable::NONE, move |response| {
+        if let Ok(1) = response {
+            canvas.delete_layer(id);
+            again();
+        }
+    });
 }
 
 /// The "Contents" tab: the table of contents of the document's PDFs, an

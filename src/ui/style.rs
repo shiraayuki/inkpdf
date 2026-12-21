@@ -213,6 +213,15 @@ button.rl-btn.rl-tab-close {
 
 button.rl-btn.rl-row { min-height: 36px; padding: 0 8px; border-radius: 8px; }
 button.rl-btn.rl-row.rl-top { font-weight: 600; }
+/* Layers: the row of the layer drawn on is filled in; a hidden one's name
+   is muted. */
+.rl-layer-row { border-radius: 10px; padding: 2px; }
+.rl-layer-row.on { background-color: @rl_soft; }
+.rl-layer-row.on button.rl-row { font-weight: 600; }
+.rl-layer-row.off button.rl-row label { color: @rl_mute; }
+.rl-layer-row button.rl-btn.rl-small { min-width: 36px; min-height: 36px; padding: 0; border-radius: 8px; }
+.rl-layer-row button.rl-btn.rl-small.rl-set { color: @rl_ink; background-color: @rl_line; }
+.rl-dim { color: @rl_mute; }
 button.rl-btn.rl-fold { min-width: 24px; min-height: 24px; padding: 0; border-radius: 6px; }
 button.rl-btn.rl-key { min-height: 30px; padding: 0 12px; border-radius: 8px; background-color: @rl_soft; font-size: 13px; }
 button.rl-btn.rl-key.on { background-color: @rl_ink; color: @rl_on_ink; }

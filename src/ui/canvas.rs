@@ -7043,6 +7043,7 @@ pub(crate) fn draw_page_pattern(c: &cairo::Context, pattern: PagePattern, spacin
 /// The page `index` (`page`, `pw` x `ph` pixels at `zoom`) as shown: from
 /// `cache`, or else its background (cached on its own, as only it costs a
 /// trip to the PDF worker) with the annotations drawn over it.
+#[allow(clippy::too_many_arguments)]
 fn page_surface(
     pdf: Option<&PdfDocument>,
     cache: &mut PageCache,
