@@ -162,22 +162,17 @@ fn place_halves(paned: &gtk::Paned, pane: &gtk::Box, share: &Cell<f64>, placing:
 /// How far the halves of a split view can be moved apart (left share).
 const BESIDE_SHARES: (f64, f64) = (0.2, 0.8);
 
-/// The bar over a half of a split view: the document's name, what is done
-/// there ("Editing", "Reading"), then `buttons`.
-fn split_head(role: &str, buttons: &[&gtk::Widget]) -> (gtk::Box, gtk::Label) {
+/// The bar over a half of a split view: the document's name, then
+/// `buttons`.
+fn split_head(buttons: &[&gtk::Widget]) -> (gtk::Box, gtk::Label) {
     let title = gtk::Label::new(None);
     title.set_xalign(0.0);
+    title.set_hexpand(true);
     title.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
     title.add_css_class("rl-split-title");
-    let role = gtk::Label::new(Some(role));
-    role.add_css_class("rl-meta");
-    let names = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    names.set_hexpand(true);
-    names.append(&title);
-    names.append(&role);
     let head = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     head.add_css_class("rl-split-head");
-    head.append(&names);
+    head.append(&title);
     for button in buttons {
         head.append(*button);
     }
@@ -201,20 +196,20 @@ fn build_beside(main: &gtk::Overlay, share: f64, match_scroll: bool) -> Rc<Besid
     reader.set_hexpand(true);
     reader.set_vexpand(true);
 
-    let scroll_label = gtk::Label::new(Some("Match scroll"));
     let toggle = gtk::ToggleButton::builder()
-        .child(&scroll_label)
-        .tooltip_text("Scroll both documents together")
+        .icon_name("inkpdf-match-scroll-symbolic")
+        .tooltip_text("Match scroll: both documents scroll together")
         .focus_on_click(false)
         .active(match_scroll)
         .build();
     toggle.add_css_class("rl-btn");
-    toggle.add_css_class("rl-split-toggle");
+    toggle.add_css_class("rl-small");
+    toggle.update_property(&[gtk::accessible::Property::Label("Match scroll")]);
     let swap = icon_button("object-flip-horizontal-symbolic", "Swap sides");
     swap.add_css_class("rl-small");
     let close = icon_button("window-close-symbolic", "Close split view (both stay open in tabs)");
     close.add_css_class("rl-small");
-    let (head, title) = split_head("Reading", &[toggle.upcast_ref(), swap.upcast_ref(), close.upcast_ref()]);
+    let (head, title) = split_head(&[toggle.upcast_ref(), close.upcast_ref()]);
 
     let pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
     pane.add_css_class("rl-beside");
@@ -222,7 +217,7 @@ fn build_beside(main: &gtk::Overlay, share: f64, match_scroll: bool) -> Rc<Besid
     pane.append(&reader);
     pane.set_visible(false);
 
-    let (main_head, main_title) = split_head("Editing", &[]);
+    let (main_head, main_title) = split_head(&[swap.upcast_ref()]);
     main_head.set_visible(false);
     let left = gtk::Box::new(gtk::Orientation::Vertical, 0);
     left.append(&main_head);

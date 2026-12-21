@@ -93,8 +93,7 @@ button.rl-btn.rl-quiet.rl-sidebar-toggle { color: @rl_ink; }
 .rl-beside { border-left: 1px solid @rl_line; background-color: @rl_desk; }
 .rl-split-head { background-color: @rl_chrome; border-bottom: 1px solid @rl_line; padding: 0 6px 0 14px; min-height: 40px; }
 .rl-split-title { font-weight: 600; }
-button.rl-btn.rl-split-toggle { min-width: 0; min-height: 28px; padding: 0 10px; border-radius: 8px; font-size: 13px; color: @rl_mute; }
-button.rl-btn.rl-split-toggle:checked { color: @rl_on_ink; }
+button.rl-btn.rl-small:checked { color: @rl_on_ink; }
 
 /* The page number shown for a moment while presenting, over any slide. */
 .rl-present-hint {
