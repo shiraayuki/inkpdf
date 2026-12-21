@@ -6,6 +6,16 @@ All notable changes to inkpdf. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Split view is a tab of its own: both documents share one tab, each half has a bar with its
+  name, the halves can be swapped and scroll together (Match scroll), and closing the tab closes
+  both.
+- Night mode moved into the ⋯ menu; the page and zoom bar folds away with its > button.
+- Bolder sidebar icons, with the active one filled in like the active tool.
+- Tabs that aren't selected are drawn as boxes of their own.
+- Zoom, page count and stroke widths use the UI's font and size.
+- New installs start with the sidebar closed and pages not growing while writing.
+
 ## [0.1.0] - 2026-12-20
 
 The first release, for Linux and Windows.
