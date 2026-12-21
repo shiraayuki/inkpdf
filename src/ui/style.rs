@@ -67,7 +67,7 @@ const COMPONENTS: &str = "
 .rl-topbar-side { }
 button.rl-btn.rl-quiet.rl-sidebar-toggle,
 button.rl-btn.rl-quiet.rl-sidebar-toggle:checked { min-width: 44px; min-height: 44px; }
-.rl-topbar-side.open { border-bottom: 1px solid @rl_line; border-right: 1px solid @rl_line; padding-right: 6px; }
+.rl-topbar-side.open { border-bottom: 1px solid @rl_line; padding-right: 6px; }
 /* No padding on the left: the first tab's flare is the gap. */
 .rl-topbar-main { padding-right: 6px; }
 .rl-float {
