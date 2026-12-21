@@ -8448,8 +8448,8 @@ fn text_cursor(height: i32) -> Option<gdk::Cursor> {
 }
 
 /// Whether `event` comes from a stylus's eraser end: a tool of the eraser
-/// type, or - as some pens report it - a stylus with its eraser button
-/// (the second barrel button) held. `INKPDF_DEBUG_PEN` prints what the
+/// type, or a stylus with a barrel button held (the Surface Pen's reports
+/// as button 2, others' as button 3). `INKPDF_DEBUG_PEN` prints what the
 /// stylus reports, to see how a pen sends its eraser.
 fn is_eraser_end(event: Option<gdk::Event>, state: gdk::ModifierType) -> bool {
     let Some(tool) = event.and_then(|event| event.device_tool()) else {
@@ -8458,7 +8458,8 @@ fn is_eraser_end(event: Option<gdk::Event>, state: gdk::ModifierType) -> bool {
     if std::env::var_os("INKPDF_DEBUG_PEN").is_some() {
         eprintln!("inkpdf pen: tool {:?}, serial {}, state {:?}", tool.tool_type(), tool.serial(), state);
     }
-    tool.tool_type() == gdk::DeviceToolType::Eraser || state.contains(gdk::ModifierType::BUTTON3_MASK)
+    tool.tool_type() == gdk::DeviceToolType::Eraser
+        || state.intersects(gdk::ModifierType::BUTTON2_MASK | gdk::ModifierType::BUTTON3_MASK)
 }
 
 /// Eraser cursor: a ring whose diameter tracks the on-screen eraser size.
