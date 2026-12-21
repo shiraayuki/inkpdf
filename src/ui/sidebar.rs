@@ -535,6 +535,12 @@ impl SettingsTab {
         };
         saving.add(&autosave);
         saving.add(&interval.row);
+        let reopen = {
+            let ui = ui.clone();
+            switch_row("Reopen tabs on start", ui.restore_tabs(), move |on| ui.set_restore_tabs(on))
+        };
+        reopen.set_subtitle("The files and split views open when inkpdf closed");
+        saving.add(&reopen);
         page.add(&saving);
 
         // --- Pen

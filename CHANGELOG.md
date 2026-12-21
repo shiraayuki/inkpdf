@@ -6,13 +6,23 @@ All notable changes to inkpdf. The format follows
 
 ## [Unreleased]
 
+### Added
+- Reopen tabs on start (Settings → Saving): the files and split views open when inkpdf closed
+  come back, with their names, zoom and the active tab.
+- The stylus's eraser end, or a barrel button held, switches to the Eraser while in use.
+- Split views are named "Split View N" and can be renamed; Match zoom; the pen on a half's bar
+  picks the half to work on.
+
+### Fixed
+- Undo and redo keep working after switching tabs.
+
 ### Changed
 - Split view is a tab of its own: both documents share one tab, each half has a bar with its
   name, the halves can be swapped and scroll together (Match scroll), and closing the tab closes
   both.
 - Night mode moved into the ⋯ menu; the page and zoom bar folds away with its > button.
-- Bolder sidebar icons, with the active one filled in like the active tool.
-- Tabs that aren't selected are drawn as boxes of their own.
+- The sidebar's sections are in the top bar, over the sidebar; bolder icons.
+- Tabs that aren't selected have the selected one's shape, in a color of their own.
 - Zoom, page count and stroke widths use the UI's font and size.
 - New installs start with the sidebar closed and pages not growing while writing.
 

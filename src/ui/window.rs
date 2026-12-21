@@ -15,7 +15,7 @@ use crate::engine::document::{A4, Color, Document, FILE_EXTENSION, PagePattern};
 use crate::engine::pdf::PdfDocument;
 use crate::engine::storage;
 use crate::ui::canvas::{Caches, Canvas, Relative, SnapGrid};
-use crate::ui::settings::{self, AppSettings};
+use crate::ui::settings::{self, AppSettings, Session, SessionSplit, SessionTab};
 use crate::ui::shortcuts::{self, Command, Keymap};
 use crate::ui::tab_strip::TabStripLayout;
 use crate::ui::widgets::{flare, icon_button, figures, outline_button, separator, text_button};
@@ -468,6 +468,8 @@ pub struct WindowUi {
     /// Whether the file browser lists hidden folders and files, and how to
     /// make it list them again once that changes (set by the browser).
     show_hidden: Rc<Cell<bool>>,
+    /// Whether the open tabs come back at the next start.
+    restore_tabs: Rc<Cell<bool>>,
     browser_refresh: Rc<RefCell<Option<Action>>>,
     /// Opens the sidebar on its Settings tab; set once the sidebar exists.
     settings_opener: Rc<RefCell<Option<Action>>>,
@@ -853,6 +855,101 @@ impl WindowUi {
         self.refresh_browser();
     }
 
+    pub(crate) fn restore_tabs(&self) -> bool {
+        self.restore_tabs.get()
+    }
+
+    /// Whether the tabs open at close come back at the next start.
+    pub(crate) fn set_restore_tabs(&self, restore: bool) {
+        self.restore_tabs.set(restore);
+        self.persist_settings();
+    }
+
+    /// The open tabs that show a file, as kept for the next start. Tabs
+    /// without one (never saved) are left out.
+    fn current_session(&self) -> Session {
+        let active = self.active_tab.get();
+        let beside = self.beside_index();
+        let mut session = Session { splits_made: self.splits_made.get(), ..Session::default() };
+        let mut position = Vec::new();
+        for (i, tab) in self.tabs.borrow().iter().enumerate() {
+            let Some(path) = tab.save_path.clone().or_else(|| tab.opened_from.clone()) else {
+                position.push(None);
+                continue;
+            };
+            let zoom = if i == active {
+                self.canvas.zoom()
+            } else if Some(i) == beside {
+                self.beside.canvas.zoom()
+            } else {
+                tab.zoom
+            };
+            position.push(Some(session.tabs.len()));
+            session.tabs.push(SessionTab { path, label: tab.label.clone(), zoom });
+        }
+        session.active = position.get(active).copied().flatten().unwrap_or(0);
+        for split in self.splits.borrow().iter() {
+            let at = |id| self.index_of(id).and_then(|i| position[i]);
+            if let (Some(left), Some(right)) = (at(split.left), at(split.right)) {
+                session.splits.push(SessionSplit { left, right, edit_right: split.edit_right, name: split.name.clone() });
+            }
+        }
+        session
+    }
+
+    /// Opens the tabs and split views of `session` (files that are gone
+    /// are left out), the first in place of the blank tab a new window
+    /// starts with.
+    fn restore_session(&self, session: &Session) {
+        let mut ids: Vec<Option<Uuid>> = Vec::new();
+        for tab in &session.tabs {
+            if !tab.path.is_file() {
+                ids.push(None);
+                continue;
+            }
+            if !self.active_tab_is_untouched() {
+                self.new_tab();
+            }
+            self.load_path(&tab.path);
+            let idx = self.active_tab.get();
+            let loaded = self.tabs.borrow()[idx].save_path.is_some() || self.tabs.borrow()[idx].opened_from.is_some();
+            if !loaded {
+                ids.push(None);
+                continue;
+            }
+            if self.tabs.borrow()[idx].label != tab.label {
+                self.rename_tab(idx, &tab.label);
+            }
+            if tab.zoom.is_finite() && tab.zoom > 0.0 {
+                self.canvas.set_zoom(tab.zoom);
+            }
+            ids.push(Some(self.tab_id(idx)));
+        }
+        let id = |i: usize| ids.get(i).copied().flatten();
+        for split in &session.splits {
+            let (Some(left), Some(right)) = (id(split.left), id(split.right)) else {
+                continue;
+            };
+            if left == right || self.split_of(left).is_some() || self.split_of(right).is_some() {
+                continue;
+            }
+            let (Some(l), Some(r)) = (self.index_of(left), self.index_of(right)) else {
+                continue;
+            };
+            self.switch_to_tab(l);
+            self.show_beside(r);
+            self.change_split(left, |s| s.name = split.name.clone());
+            if split.edit_right {
+                self.edit_other_side(self.active_tab.get());
+            }
+        }
+        self.splits_made.set(self.splits_made.get().max(session.splits_made));
+        if let Some(idx) = id(session.active).and_then(|id| self.index_of(id)) {
+            self.switch_to_tab(idx);
+        }
+        self.rebuild_tab_bar();
+    }
+
     /// Lets the file browser know how to list its folder again.
     pub(crate) fn set_browser_refresh(&self, refresh: Action) {
         *self.browser_refresh.borrow_mut() = Some(refresh);
@@ -974,6 +1071,7 @@ impl WindowUi {
             places: self.places.borrow().clone(),
             recent: self.recent.borrow().clone(),
             show_hidden: self.show_hidden.get(),
+            restore_tabs: self.restore_tabs.get(),
             beside_share: self.beside.share.get(),
             match_scroll: self.beside.match_scroll.is_active(),
             match_zoom: self.beside.match_zoom.is_active(),
@@ -1828,6 +1926,7 @@ pub fn build(app: &adw::Application) -> WindowUi {
         recent: Rc::new(RefCell::new(saved.recent.clone())),
         palettes,
         show_hidden: Rc::new(Cell::new(saved.show_hidden)),
+        restore_tabs: Rc::new(Cell::new(saved.restore_tabs)),
         browser_refresh: Rc::new(RefCell::new(None)),
         settings_opener: Rc::new(RefCell::new(None)),
         presenter: Rc::new(RefCell::new(None)),
@@ -2027,6 +2126,11 @@ pub fn build(app: &adw::Application) -> WindowUi {
             }
 
             ui.persist_settings();
+            if ui.restore_tabs.get()
+                && let Err(err) = settings::save_session(&ui.current_session())
+            {
+                eprintln!("failed to save the open tabs: {err:#}");
+            }
             // Deliberate close (any unsaved changes were confirmed away above):
             // leftover autosaves would only trigger a bogus recovery prompt.
             ui.remove_all_autosaves();
@@ -2038,6 +2142,14 @@ pub fn build(app: &adw::Application) -> WindowUi {
     add_tool_keys(&ui, &overlay, pick_tool, picked_tool);
 
     window.present();
+
+    // The tabs open at the last close, in the first window only.
+    if saved.restore_tabs
+        && app.windows().len() == 1
+        && let Some(session) = settings::load_session()
+    {
+        ui.restore_session(&session);
+    }
 
     // Crash recovery: leftover autosaves mean the last session never reached
     // its clean-close cleanup. Ignoring the bar keeps the files for the next

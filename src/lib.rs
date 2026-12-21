@@ -43,7 +43,9 @@ pub fn run() -> gtk::glib::ExitCode {
         let path = files.first().and_then(|file| file.path());
         let ui = ui::window::build(app);
         if let Some(path) = path {
-            ui.load_path(&path);
+            // In a tab of its own beside any tabs reopened from last time
+            // (or back to the one it is already open in).
+            ui.open_from_browser(&path, false);
         }
     });
 

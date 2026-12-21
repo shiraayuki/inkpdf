@@ -75,6 +75,9 @@ pub struct AppSettings {
     pub match_scroll: bool,
     /// Whether the halves of a split view zoom together.
     pub match_zoom: bool,
+    /// Whether the tabs and split views open at the last close come back
+    /// at the next start (see `Session`).
+    pub restore_tabs: bool,
 }
 
 impl Default for AppSettings {
@@ -118,12 +121,60 @@ impl Default for AppSettings {
             status_folded: false,
             match_scroll: false,
             match_zoom: false,
+            restore_tabs: false,
         }
     }
 }
 
 fn path() -> PathBuf {
     glib::user_config_dir().join("inkpdf").join(FILE_NAME)
+}
+
+/// The tabs open when the window was last closed, for "Reopen tabs on
+/// start": the files they show, in order, which one was active and the
+/// split views among them (by position in `tabs`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Session {
+    pub tabs: Vec<SessionTab>,
+    pub active: usize,
+    pub splits: Vec<SessionSplit>,
+    /// How many split views had been made, to number the next one.
+    pub splits_made: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SessionTab {
+    pub path: PathBuf,
+    pub label: String,
+    pub zoom: f64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SessionSplit {
+    pub left: usize,
+    pub right: usize,
+    pub edit_right: bool,
+    pub name: String,
+}
+
+fn session_path() -> PathBuf {
+    glib::user_config_dir().join("inkpdf").join("session.json")
+}
+
+/// The session saved at the last close, if there is one.
+pub fn load_session() -> Option<Session> {
+    let data = std::fs::read_to_string(session_path()).ok()?;
+    serde_json::from_str(&data).ok()
+}
+
+pub fn save_session(session: &Session) -> Result<()> {
+    let path = session_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serde_json::to_string_pretty(session)?)?;
+    Ok(())
 }
 
 /// Loads settings from disk, falling back to defaults if the file is missing
