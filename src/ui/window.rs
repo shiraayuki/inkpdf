@@ -1085,12 +1085,14 @@ impl WindowUi {
             status_folded: self.status_folded.get(),
             pen_color: self.canvas.pen_color(),
             pen_width: self.canvas.pen_width(),
+            pen_dash: self.canvas.pen_dash(),
             marker_color: self.canvas.marker_color(),
             marker_width: self.canvas.marker_width(),
             shape_kind: self.canvas.shape_kind(),
             shape_color: self.canvas.shape_color(),
             shape_width: self.canvas.shape_width(),
             shape_fill: self.canvas.shape_fill(),
+            shape_dash: self.canvas.shape_dash(),
             eraser_width: self.canvas.eraser_width(),
             text_size: self.canvas.text_size(),
             text_color: self.canvas.text_color(),
@@ -1778,12 +1780,14 @@ pub fn build(app: &adw::Application) -> WindowUi {
     let canvas = Canvas::new();
     canvas.set_pen_color(saved.pen_color);
     canvas.set_pen_width(saved.pen_width);
+    canvas.set_pen_dash(saved.pen_dash);
     canvas.set_marker_color(saved.marker_color);
     canvas.set_marker_width(saved.marker_width);
     canvas.set_shape_kind(saved.shape_kind);
     canvas.set_shape_color(saved.shape_color);
     canvas.set_shape_width(saved.shape_width);
     canvas.set_shape_fill(saved.shape_fill);
+    canvas.set_shape_dash(saved.shape_dash);
     canvas.set_eraser_width(saved.eraser_width);
     canvas.set_text_size(saved.text_size);
     canvas.set_text_color(saved.text_color);

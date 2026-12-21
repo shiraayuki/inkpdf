@@ -18,7 +18,7 @@ use crate::engine::document::{
     A4, Annotation, AnnotationKind, Color, DEFAULT_PATTERN_SPACING, Document, ImageAnnotation, Layer, Margins,
     layer_editable, layer_rank, painted,
     LatexAnnotation, MarkdownAnnotation, Page, PageKind, PagePattern, PdfSource, ShapeAnnotation, ShapeFill,
-    ShapeKind, StrokeAnnotation, TextAnnotation, TextRun, TextStyle,
+    LineStyle, ShapeKind, StrokeAnnotation, TextAnnotation, TextRun, TextStyle,
 };
 use crate::engine::pdf::{CharBox, OutlineEntry, PageText, PdfDocument, RenderTicket, Urgency};
 use crate::ui::shortcuts::{Command, Keymap};
@@ -526,6 +526,7 @@ enum Draw {
         width: f64,
         model: Box<PenModel>,
         marker: bool,
+        dash: LineStyle,
         hold: Hold,
     },
     /// `origin`: where the press actually was, before `start` moved onto
@@ -539,6 +540,7 @@ enum Draw {
         color: Color,
         width: f64,
         fill: ShapeFill,
+        dash: LineStyle,
     },
     /// Erasing: `baseline` is the page snapshot before this drag, recorded on commit
     /// if anything was actually removed.
@@ -1106,12 +1108,15 @@ struct State {
     draw_origin: (f64, f64),
     pen_color: Color,
     pen_width: f64,
+    /// Solid, dashed or dotted, for pen strokes and the shapes held from them.
+    pen_dash: LineStyle,
     marker_color: Color,
     marker_width: f64,
     shape_kind: ShapeKind,
     shape_color: Color,
     shape_width: f64,
     shape_fill: ShapeFill,
+    shape_dash: LineStyle,
     eraser_width: f64,
     /// Ruling applied to newly inserted blank pages (and, when changed via
     /// `set_blank_pattern`/`set_pattern_spacing`, retroactively to the current
@@ -1420,11 +1425,13 @@ impl Canvas {
             draw_origin: (0.0, 0.0),
             pen_color: Color::BLACK,
             pen_width: PEN_WIDTH,
+            pen_dash: LineStyle::Solid,
             marker_color: MARKER_COLOR,
             marker_width: MARKER_WIDTH,
             shape_kind: ShapeKind::Rectangle,
             shape_color: Color::BLACK,
             shape_width: SHAPE_WIDTH,
+            shape_dash: LineStyle::Solid,
             shape_fill: ShapeFill::None,
             eraser_width: ERASER_WIDTH,
             blank_pattern: PagePattern::Plain,
@@ -2165,6 +2172,40 @@ impl Canvas {
 
     pub fn pen_width(&self) -> f64 {
         self.state.borrow().pen_width
+    }
+
+    /// How new pen strokes are drawn (and selected ones).
+    pub fn set_pen_dash(&self, dash: LineStyle) {
+        self.state.borrow_mut().pen_dash = dash;
+        self.apply_to_selected_if(
+            |k| matches!(k, AnnotationKind::Stroke(_)),
+            move |k| {
+                if let AnnotationKind::Stroke(s) = k {
+                    s.dash = dash;
+                }
+            },
+        );
+    }
+
+    pub fn pen_dash(&self) -> LineStyle {
+        self.state.borrow().pen_dash
+    }
+
+    /// How new shapes' outlines are drawn (and selected ones').
+    pub fn set_shape_dash(&self, dash: LineStyle) {
+        self.state.borrow_mut().shape_dash = dash;
+        self.apply_to_selected_if(
+            |k| matches!(k, AnnotationKind::Shape(_)),
+            move |k| {
+                if let AnnotationKind::Shape(s) = k {
+                    s.dash = dash;
+                }
+            },
+        );
+    }
+
+    pub fn shape_dash(&self) -> LineStyle {
+        self.state.borrow().shape_dash
     }
 
     pub fn set_marker_color(&self, color: Color) {
@@ -5624,12 +5665,25 @@ impl Canvas {
                         (st.pen_color, st.pen_width)
                     };
                     let marker = tool == Tool::Marker;
+                    // The highlighter is always solid.
+                    let dash = if marker { LineStyle::Solid } else { st.pen_dash };
                     // The highlighter keeps an even width.
                     let pressured = st.pressure_enabled && !marker;
                     let mut model = Box::new(PenModel::new((lx, ly)));
                     let fed = model.feed(ModelerInputEventType::Down, (lx, ly), 0.0, st.pressure);
                     let (points, pressures) = fed.into_iter().unzip();
-                    Draw::Stroke { page, points, pressures, pressured, color, width, model, marker, hold: Hold::new((x, y), 0, (lx, ly)) }
+                    Draw::Stroke {
+                        page,
+                        points,
+                        pressures,
+                        pressured,
+                        color,
+                        width,
+                        model,
+                        marker,
+                        dash,
+                        hold: Hold::new((x, y), 0, (lx, ly)),
+                    }
                 }
                 Tool::Shape => {
                     // A shape starts on the grid; where it ends is free, so
@@ -5648,6 +5702,7 @@ impl Canvas {
                         color: st.shape_color,
                         width: st.shape_width,
                         fill: st.shape_fill,
+                        dash: st.shape_dash,
                     }
                 }
                 _ => Draw::Erase {
@@ -5677,7 +5732,7 @@ impl Canvas {
         let tick = glib::timeout_add_local(HOLD_TICK, move || {
             let mut st = this.state.borrow_mut();
             let State { doc, draw_op, snap, alt, hold_tick, .. } = &mut *st;
-            let Some(Draw::Stroke { page, points, color, width, marker, hold, .. }) = draw_op.as_mut() else {
+            let Some(Draw::Stroke { page, points, color, width, marker, dash, hold, .. }) = draw_op.as_mut() else {
                 // Ended; the source goes away with this return.
                 *hold_tick = None;
                 return glib::ControlFlow::Break;
@@ -5694,7 +5749,8 @@ impl Canvas {
                 let grid = (snap.enabled && !*marker).then_some(*snap);
                 let mut drawn = points[..hold.drawn.min(points.len())].to_vec();
                 drawn.push(hold.rest);
-                hold.shape = recognize_shape(&drawn, grid, page_size, *color, *width);
+                hold.shape = recognize_shape(&drawn, grid, page_size, *color, *width)
+                    .map(|shape| ShapeAnnotation { dash: *dash, ..shape });
                 if hold.shape.is_some() {
                     drop(st);
                     this.area.queue_draw();
@@ -5818,7 +5874,7 @@ impl Canvas {
             return;
         };
         match op {
-            Draw::Stroke { page, mut points, mut pressures, pressured, color, width, mut model, marker, hold } => {
+            Draw::Stroke { page, mut points, mut pressures, pressured, color, width, mut model, marker, dash, hold } => {
                 // Held into a shape: the shape goes on the page instead.
                 if let Some(shape) = hold.shape {
                     self.record_change();
@@ -5876,9 +5932,10 @@ impl Canvas {
                     color,
                     width,
                     pressures: pressures.into(),
+                    dash,
                 }));
             }
-            Draw::Shape { page, shape, start, end, color, width, fill, .. } => {
+            Draw::Shape { page, shape, start, end, color, width, fill, dash, .. } => {
                 // Ignore accidental zero-size shapes.
                 if (start.0 - end.0).abs() < 1.0 && (start.1 - end.1).abs() < 1.0 {
                     return;
@@ -5896,6 +5953,7 @@ impl Canvas {
                         width,
                         fill,
                         corners: Vec::new(),
+                        dash,
                     }),
                 );
             }
@@ -6266,6 +6324,7 @@ fn recognize_shape(
         width,
         fill: ShapeFill::None,
         corners: Vec::new(),
+        dash: LineStyle::Solid,
     };
     let polygon = |corners: Vec<(f64, f64)>| {
         let (x, y, w, h) = bounds_of_points(&corners);
@@ -7276,7 +7335,13 @@ fn char_at(text: &PageText, x: f64, y: f64, exact: bool) -> Option<usize> {
 fn highlight_stroke((x, y, w, h): Rect, color: Color) -> StrokeAnnotation {
     let cy = y + h / 2.0;
     let inset = (h / 4.0).min(w / 2.0);
-    StrokeAnnotation { points: Arc::from([(x + inset, cy), (x + w - inset, cy)]), color, width: h, pressures: Arc::default() }
+    StrokeAnnotation {
+        points: Arc::from([(x + inset, cy), (x + w - inset, cy)]),
+        color,
+        width: h,
+        pressures: Arc::default(),
+        dash: LineStyle::Solid,
+    }
 }
 
 /// The boxes covering `chars`, one per line: characters whose boxes share
@@ -8408,7 +8473,9 @@ fn measure_latex(size: f64, source: &str) -> (f64, f64) {
 fn draw_annotation(c: &cairo::Context, kind: &AnnotationKind) {
     match kind {
         AnnotationKind::Text(t) => draw_glyphs_with_math(c, t.x, t.y, t.size, &ann_glyphs(t)),
-        AnnotationKind::Stroke(s) => draw_stroke(c, Joined::one(&s.points), Joined::one(&s.pressures), s.color, s.width),
+        AnnotationKind::Stroke(s) => {
+            draw_stroke(c, Joined::one(&s.points), Joined::one(&s.pressures), s.color, s.width, s.dash)
+        }
         AnnotationKind::Shape(s) => draw_shape(c, s),
         AnnotationKind::Markdown(m) => {
             let _ = layout_and_draw_markdown(c, m.x, m.y, m.size, &m.source, true);
@@ -8902,12 +8969,24 @@ impl<T> std::ops::Index<usize> for Joined<'_, T> {
     }
 }
 
-fn draw_stroke(c: &cairo::Context, points: Joined<(f64, f64)>, pressures: Joined<f64>, color: Color, width: f64) {
+fn draw_stroke(
+    c: &cairo::Context,
+    points: Joined<(f64, f64)>,
+    pressures: Joined<f64>,
+    color: Color,
+    width: f64,
+    dash: LineStyle,
+) {
     if points.is_empty() {
         return;
     }
+    let pattern = dash.pattern(width);
     if points.len() > 1 && pressures.len() == points.len() {
-        draw_pressure_stroke(c, points, pressures, color, width);
+        if pattern.is_empty() {
+            draw_pressure_stroke(c, points, pressures, color, width);
+        } else {
+            draw_dashed_samples(c, &pressure_samples(points, pressures, width), color, &pattern);
+        }
         return;
     }
     c.set_source_rgba(color.r, color.g, color.b, color.a);
@@ -8932,7 +9011,39 @@ fn draw_stroke(c: &cairo::Context, points: Joined<(f64, f64)>, pressures: Joined
         let c2 = (p2.0 - (p3.0 - p1.0) / 6.0, p2.1 - (p3.1 - p1.1) / 6.0);
         c.curve_to(c1.0, c1.1, c2.0, c2.1, p2.0, p2.1);
     }
+    c.set_dash(&pattern, 0.0);
     let _ = c.stroke();
+    c.set_dash(&[], 0.0);
+}
+
+/// Draws a broken line of varying width along `samples` (points with the
+/// width there): piece by piece, each piece taking up the dash pattern
+/// where the one before left off. A translucent line is drawn in one go
+/// so the pieces' overlapping ends don't darken.
+fn draw_dashed_samples(c: &cairo::Context, samples: &[((f64, f64), f64)], color: Color, pattern: &[f64]) {
+    let translucent = color.a < 1.0;
+    if translucent {
+        c.push_group();
+        c.set_source_rgb(color.r, color.g, color.b);
+    } else {
+        c.set_source_rgba(color.r, color.g, color.b, color.a);
+    }
+    c.set_line_cap(cairo::LineCap::Round);
+    let mut along = 0.0;
+    for pair in samples.windows(2) {
+        let [((ax, ay), wa), ((bx, by), wb)] = [pair[0], pair[1]];
+        c.set_line_width(((wa + wb) / 2.0).max(0.1));
+        c.set_dash(pattern, along);
+        c.move_to(ax, ay);
+        c.line_to(bx, by);
+        let _ = c.stroke();
+        along += (bx - ax).hypot(by - ay);
+    }
+    c.set_dash(&[], 0.0);
+    if translucent {
+        let _ = c.pop_group_to_source();
+        let _ = c.paint_with_alpha(color.a);
+    }
 }
 
 /// The width of a pressure stroke at `pressure`: the full width at full
@@ -9043,8 +9154,12 @@ fn draw_shape(c: &cairo::Context, s: &ShapeAnnotation) {
             c.line_to(x1, y1);
         }
         ShapeKind::Arrow => {
+            // The shaft takes the line style; the head stays whole.
             c.move_to(x0, y0);
             c.line_to(x1, y1);
+            c.set_dash(&s.dash.pattern(s.width), 0.0);
+            let _ = c.stroke();
+            c.set_dash(&[], 0.0);
             let [left, right] = arrow_barbs(s);
             c.move_to(left.0, left.1);
             c.line_to(x1, y1);
@@ -9065,7 +9180,11 @@ fn draw_shape(c: &cairo::Context, s: &ShapeAnnotation) {
         let _ = c.fill_preserve();
         c.set_source_rgba(s.color.r, s.color.g, s.color.b, s.color.a);
     }
+    if s.shape != ShapeKind::Arrow {
+        c.set_dash(&s.dash.pattern(s.width), 0.0);
+    }
     let _ = c.stroke();
+    c.set_dash(&[], 0.0);
 }
 
 /// Whether the page point (px, py) lies inside a closed shape's outline.
@@ -9417,7 +9536,7 @@ fn draw_overlay(c: &cairo::Context, page: &Page, index: usize, zoom: f64, overla
             Draw::Stroke { page, hold: Hold { shape: Some(shape), .. }, .. } if *page == index => {
                 draw_shape(c, shape);
             }
-            Draw::Stroke { page, points, pressures, pressured, color, width, model, .. } if *page == index => {
+            Draw::Stroke { page, points, pressures, pressured, color, width, model, dash, .. } if *page == index => {
                 // The predicted points (a few) after the ones drawn so far.
                 let tail: Vec<(f64, f64)> = model.prediction.iter().map(|(point, _)| *point).collect();
                 let tail_pressures: Vec<f64> =
@@ -9429,9 +9548,10 @@ fn draw_overlay(c: &cairo::Context, page: &Page, index: usize, zoom: f64, overla
                     Joined { head: pressures, tail: &tail_pressures },
                     *color,
                     *width,
+                    *dash,
                 );
             }
-            Draw::Shape { page, shape, start, end, color, width, fill, .. } if *page == index => {
+            Draw::Shape { page, shape, start, end, color, width, fill, dash, .. } if *page == index => {
                 draw_shape(
                     c,
                     &ShapeAnnotation {
@@ -9444,6 +9564,7 @@ fn draw_overlay(c: &cairo::Context, page: &Page, index: usize, zoom: f64, overla
                         width: *width,
                         fill: *fill,
                         corners: Vec::new(),
+                        dash: *dash,
                     },
                 );
             }
@@ -9579,6 +9700,7 @@ mod tests {
             color: Color::BLACK,
             width: 2.0,
             pressures: Arc::default(),
+            dash: LineStyle::Solid,
         });
         // A4: each turn swaps the page's width and height.
         let (mut kind, mut w, mut h) = (stroke.clone(), 595.0, 842.0);
@@ -9727,6 +9849,7 @@ mod tests {
                 color: Color::BLACK,
                 width: 2.0,
                 pressures: Arc::default(),
+                dash: LineStyle::Solid,
             }),
         });
         // (and the line's ink, a point beyond its middle).
@@ -10097,6 +10220,7 @@ mod tests {
             color: Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
             width: 2.0,
             pressures: Arc::default(),
+            dash: LineStyle::Solid,
         };
         page.annotations.push(Annotation { id: Uuid::new_v4(), layer: Uuid::nil(), kind: AnnotationKind::Stroke(stroke) });
         let snapshot = vec![page.clone()];
@@ -10187,6 +10311,7 @@ mod tests {
             color: Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
             width: 4.0,
             pressures: Arc::default(),
+            dash: LineStyle::Solid,
         });
         assert!(!cache.draw_onto(0, (pw, ph), 1.0, &line));
         // The page changes: put together from the same background.
@@ -10336,6 +10461,7 @@ mod tests {
                 color: Color::BLACK,
                 width: 2.0,
                 pressures: Arc::default(),
+                dash: LineStyle::Solid,
             }),
         });
         page.annotations.push(Annotation {
@@ -10351,6 +10477,7 @@ mod tests {
                 width: 1.0,
             fill: ShapeFill::None,
             corners: Vec::new(),
+            dash: LineStyle::Solid,
         }),
         });
         assert_eq!(annotation_at(&page, &[], 30.0, 10.0), Some(0), "inside the stroke's bounds");
@@ -10375,6 +10502,7 @@ mod tests {
                 width: 1.0,
                 fill: ShapeFill::None,
                 corners: Vec::new(),
+                dash: LineStyle::Solid,
             }),
         };
         let mut page = a4_page();
@@ -10523,6 +10651,7 @@ mod tests {
                     width: 6.0,
             fill: ShapeFill::None,
             corners: Vec::new(),
+            dash: LineStyle::Solid,
         }),
             }],
         };
@@ -10624,6 +10753,7 @@ mod tests {
             color: Color::BLACK,
             width: 3.0,
             pressures: Arc::default(),
+            dash: LineStyle::Solid,
         });
         let AnnotationKind::Stroke(scaled) = scale_annotation(&stroke, (10.0, 10.0), 2.0, 0.5) else {
             panic!("kind changed");
@@ -10711,6 +10841,72 @@ mod tests {
         // Drawn right to left, it still runs right to left.
         let reversed: Vec<(f64, f64)> = wobbly.iter().rev().copied().collect();
         assert_eq!(straighten_stroke(&reversed, Some(grid), page), Some(vec![(250.0, 200.0), (50.0, 200.0)]));
+    }
+
+    /// How many of the pixels along y = 50 from x = 10 to 190 are inked
+    /// (dark), with `kind` drawn on white.
+    fn inked_along_middle(kind: &AnnotationKind) -> usize {
+        let mut surface = cairo::ImageSurface::create(cairo::Format::Rgb24, 200, 100).unwrap();
+        let stride = surface.stride() as usize;
+        {
+            let c = cairo::Context::new(&surface).unwrap();
+            c.set_source_rgb(1.0, 1.0, 1.0);
+            let _ = c.paint();
+            draw_annotation(&c, kind);
+        }
+        surface.flush();
+        let data = surface.data().unwrap();
+        (10..190).filter(|x| data[50 * stride + x * 4 + 1] < 128).count()
+    }
+
+    #[test]
+    fn dashed_and_dotted_lines_leave_gaps_with_and_without_pressure() {
+        let points: Arc<[(f64, f64)]> = (0..=18).map(|i| (10.0 + i as f64 * 10.0, 50.0)).collect();
+        let stroke = |dash, pressured: bool| {
+            AnnotationKind::Stroke(StrokeAnnotation {
+                points: points.clone(),
+                color: Color::BLACK,
+                width: 4.0,
+                pressures: if pressured { points.iter().map(|_| 0.8).collect() } else { Arc::default() },
+                dash,
+            })
+        };
+        for pressured in [false, true] {
+            let solid = inked_along_middle(&stroke(LineStyle::Solid, pressured));
+            assert!(solid >= 175, "solid, pressure {pressured}: {solid}");
+            for dash in [LineStyle::Dashed, LineStyle::Dotted, LineStyle::DashDot] {
+                let inked = inked_along_middle(&stroke(dash, pressured));
+                assert!((30..solid * 3 / 4).contains(&inked), "{dash:?}, pressure {pressured}: {inked} of {solid}");
+            }
+        }
+        // Shapes too.
+        let line = |dash| {
+            AnnotationKind::Shape(ShapeAnnotation {
+                shape: ShapeKind::Line,
+                x0: 10.0,
+                y0: 50.0,
+                x1: 190.0,
+                y1: 50.0,
+                color: Color::BLACK,
+                width: 4.0,
+                fill: ShapeFill::None,
+                corners: Vec::new(),
+                dash,
+            })
+        };
+        assert!(inked_along_middle(&line(LineStyle::Dashed)) < inked_along_middle(&line(LineStyle::Solid)) * 3 / 4);
+    }
+
+    #[test]
+    fn a_line_style_is_kept_and_old_strokes_load_solid() {
+        let old = r#"{"points":[[1.0,2.0],[3.0,4.0]],"color":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"width":2.0}"#;
+        let stroke: StrokeAnnotation = serde_json::from_str(old).unwrap();
+        assert_eq!(stroke.dash, LineStyle::Solid);
+        assert!(!serde_json::to_string(&stroke).unwrap().contains("dash"));
+        let dotted = StrokeAnnotation { dash: LineStyle::Dotted, ..stroke.clone() };
+        let back: StrokeAnnotation = serde_json::from_str(&serde_json::to_string(&dotted).unwrap()).unwrap();
+        assert_eq!(back, dotted);
+        assert_ne!(back, stroke);
     }
 
     /// Points along the closed polygon through `corners`, a little wobbly.
@@ -10832,6 +11028,7 @@ mod tests {
             width: 1.0,
             fill: ShapeFill::None,
             corners: vec![(0.0, 10.0), (20.0, 10.0), (10.0, 0.0)],
+            dash: LineStyle::Solid,
         };
         let kind = AnnotationKind::Shape(triangle.clone());
         assert_eq!(annotation_bounds(&kind), (0.0, 0.0, 20.0, 10.0));
@@ -11356,6 +11553,7 @@ mod tests {
             color: Color::BLACK,
             width: 2.0,
             pressures: Arc::default(),
+            dash: LineStyle::Solid,
         });
         assert_eq!(annotation_bounds(&stroke), (2.0, 1.0, 6.0, 8.0));
 
@@ -11370,6 +11568,7 @@ mod tests {
             width: 1.0,
             fill: ShapeFill::None,
             corners: Vec::new(),
+            dash: LineStyle::Solid,
         });
         assert_eq!(annotation_bounds(&shape), (3.0, 4.0, 7.0, 6.0));
 
@@ -11399,6 +11598,7 @@ mod tests {
             color: Color::BLACK,
             width: 2.0,
             pressures: Arc::default(),
+            dash: LineStyle::Solid,
         });
         let AnnotationKind::Stroke(s) = translate_annotation(&stroke, 10.0, -1.0) else {
             unreachable!()
@@ -11415,6 +11615,7 @@ mod tests {
             width: 1.0,
             fill: ShapeFill::None,
             corners: Vec::new(),
+            dash: LineStyle::Solid,
         });
         let AnnotationKind::Shape(s) = translate_annotation(&shape, 2.0, 3.0) else {
             unreachable!()
@@ -11444,12 +11645,14 @@ mod tests {
             width: 1.0,
             fill: ShapeFill::None,
             corners: Vec::new(),
+            dash: LineStyle::Solid,
         });
         let b = AnnotationKind::Stroke(StrokeAnnotation {
             points: Arc::from([(10.0, 10.0), (20.0, 15.0)]),
             color: Color::BLACK,
             width: 1.0,
             pressures: Arc::default(),
+            dash: LineStyle::Solid,
         });
         assert_eq!(union_bounds(&[a, b]), (0.0, 0.0, 20.0, 15.0));
         assert_eq!(union_bounds(&[]), (0.0, 0.0, 0.0, 0.0));
@@ -11480,6 +11683,7 @@ mod tests {
             color: Color::BLACK,
             width: 2.0,
             pressures: Arc::default(),
+            dash: LineStyle::Solid,
         });
         assert!(eraser_hits(&stroke, 5.0, 1.0, 1.0), "within radius+halfwidth");
         assert!(!eraser_hits(&stroke, 5.0, 10.0, 1.0), "too far");
@@ -11494,6 +11698,7 @@ mod tests {
             width: 1.0,
             fill: ShapeFill::None,
             corners: Vec::new(),
+            dash: LineStyle::Solid,
         });
         assert!(eraser_hits(&rect, 0.0, 5.0, 1.0), "on the left edge");
         assert!(!eraser_hits(&rect, 5.0, 5.0, 1.0), "interior, not on the outline");
@@ -11518,6 +11723,7 @@ mod tests {
                 color: Color::BLACK,
                 width: 4.0,
                 pressures: Arc::default(),
+                dash: LineStyle::Solid,
             }),
         });
         let mut cache = PageCache::default();
@@ -11544,6 +11750,7 @@ mod tests {
             width: 2.0,
             fill: ShapeFill::None,
             corners: Vec::new(),
+            dash: LineStyle::Solid,
         };
         // The green channel at the middle, over white: 255 unfilled.
         let middle_green = |s: &ShapeAnnotation| {
@@ -11588,6 +11795,7 @@ mod tests {
             width: 2.0,
             fill: ShapeFill::None,
             corners: Vec::new(),
+            dash: LineStyle::Solid,
         };
         let line = ShapeAnnotation { shape: ShapeKind::Line, ..rect.clone() };
         let fill_of = |s: &ShapeAnnotation| match restyle_kind(&AnnotationKind::Shape(s.clone()), None, None, Some(ShapeFill::Solid)) {
@@ -11613,6 +11821,7 @@ mod tests {
             width: 2.0,
             fill: ShapeFill::None,
             corners: Vec::new(),
+            dash: LineStyle::Solid,
         };
         let ellipse = ShapeAnnotation { shape: ShapeKind::Ellipse, ..rect.clone() };
 

@@ -11,6 +11,8 @@ All notable changes to inkpdf. The format follows
   delete; new marks go on the chosen one, the selection can be moved to another, and hidden
   layers are left out of exported PDFs.
 - The shape tool draws arrows too.
+- Line styles for the pen and shapes: solid, dashed, dotted or dash-dot (in the tools' menus),
+  with pen pressure too; a shape held from a pen stroke takes the pen's.
 - Each tab keeps its place: switching back, or reopening tabs on start, shows the page it was
   scrolled to.
 - Hold to draw shapes: rest the pen (or highlighter) at the end of a stroke for half a second

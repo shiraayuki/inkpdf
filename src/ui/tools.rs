@@ -11,7 +11,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{cairo, gdk, gio};
 
-use crate::engine::document::{Color, ShapeFill, ShapeKind};
+use crate::engine::document::{Color, LineStyle, ShapeFill, ShapeKind};
 use crate::ui::canvas::{Canvas, LassoShape, Tool};
 use crate::ui::shortcuts::{self, Command, Keymap};
 use crate::ui::style;
@@ -776,7 +776,7 @@ fn slider(
 }
 
 /// A sample stroke on paper in the tool's current color and width.
-fn stroke_preview(look: impl Fn() -> (Color, f64) + 'static) -> gtk::DrawingArea {
+fn stroke_preview(look: impl Fn() -> (Color, f64, LineStyle) + 'static) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::builder().content_height(44).hexpand(true).build();
     area.set_draw_func(move |_, c, w, h| {
         let (w, h) = (w as f64, h as f64);
@@ -792,11 +792,12 @@ fn stroke_preview(look: impl Fn() -> (Color, f64) + 'static) -> gtk::DrawingArea
         let _ = c.fill_preserve();
         c.clip();
 
-        let (color, width) = look();
+        let (color, width, dash) = look();
         let sx = w / 236.0;
         c.set_source_rgba(color.r, color.g, color.b, color.a);
         c.set_line_width(width);
         c.set_line_cap(cairo::LineCap::Round);
+        c.set_dash(&dash.pattern(width), 0.0);
         c.move_to(22.0 * sx, 28.0);
         c.curve_to(70.0 * sx, 4.0, 120.0 * sx, 44.0, 214.0 * sx, 16.0);
         let _ = c.stroke();
@@ -918,7 +919,7 @@ fn pen_page(canvas: &Canvas, palettes: &SharedPalettes, redraw_dots: &Rc<dyn Fn(
     let page = page_box();
     let preview = {
         let canvas = canvas.clone();
-        stroke_preview(move || (canvas.pen_color(), canvas.pen_width()))
+        stroke_preview(move || (canvas.pen_color(), canvas.pen_width(), canvas.pen_dash()))
     };
     {
         let get = canvas.clone();
@@ -941,14 +942,72 @@ fn pen_page(canvas: &Canvas, palettes: &SharedPalettes, redraw_dots: &Rc<dyn Fn(
         width.append(&preview);
         page.append(&width);
     }
+    {
+        let canvas = canvas.clone();
+        let preview = preview.clone();
+        page.append(&line_style_row(canvas.pen_dash(), move |dash| {
+            canvas.set_pen_dash(dash);
+            preview.queue_draw();
+        }));
+    }
     page
+}
+
+/// "Line": solid, dashed, dotted or dash-dot, each button showing its line.
+fn line_style_row(active: LineStyle, on_pick: impl Fn(LineStyle) + 'static) -> gtk::Box {
+    const STYLES: [(LineStyle, &str); 4] = [
+        (LineStyle::Solid, "Solid"),
+        (LineStyle::Dashed, "Dashed"),
+        (LineStyle::Dotted, "Dotted"),
+        (LineStyle::DashDot, "Dash-dot"),
+    ];
+    let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    row.append(&caption("Line"));
+    let track = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+    track.set_homogeneous(true);
+    track.add_css_class("rl-seg");
+    let on_pick = Rc::new(on_pick);
+    let mut first: Option<gtk::ToggleButton> = None;
+    for (style, name) in STYLES {
+        let line = gtk::DrawingArea::builder().content_width(40).content_height(14).build();
+        line.set_draw_func(move |area, c, w, h| {
+            let ink = area.color();
+            c.set_source_rgba(ink.red().into(), ink.green().into(), ink.blue().into(), ink.alpha().into());
+            c.set_line_width(2.0);
+            c.set_line_cap(cairo::LineCap::Round);
+            c.set_dash(&style.pattern(2.0), 0.0);
+            let y = f64::from(h) / 2.0;
+            c.move_to(3.0, y);
+            c.line_to(f64::from(w) - 3.0, y);
+            let _ = c.stroke();
+        });
+        let button = gtk::ToggleButton::builder().child(&line).hexpand(true).focus_on_click(false).build();
+        button.add_css_class("rl-btn");
+        button.set_tooltip_text(Some(name));
+        button.update_property(&[gtk::accessible::Property::Label(name)]);
+        if let Some(first) = &first {
+            button.set_group(Some(first));
+        } else {
+            first = Some(button.clone());
+        }
+        button.set_active(style == active);
+        let on_pick = on_pick.clone();
+        button.connect_toggled(move |button| {
+            if button.is_active() {
+                on_pick(style);
+            }
+        });
+        track.append(&button);
+    }
+    row.append(&track);
+    row
 }
 
 fn marker_page(canvas: &Canvas, palettes: &SharedPalettes, redraw_dots: &Rc<dyn Fn()>) -> gtk::Box {
     let page = page_box();
     let preview = {
         let canvas = canvas.clone();
-        stroke_preview(move || (canvas.marker_color(), canvas.marker_width()))
+        stroke_preview(move || (canvas.marker_color(), canvas.marker_width(), LineStyle::Solid))
     };
     {
         let get = canvas.clone();
@@ -1034,7 +1093,7 @@ fn shape_page(
 
     let preview = {
         let canvas = canvas.clone();
-        stroke_preview(move || (canvas.shape_color(), canvas.shape_width()))
+        stroke_preview(move || (canvas.shape_color(), canvas.shape_width(), canvas.shape_dash()))
     };
     {
         let get = canvas.clone();
@@ -1056,6 +1115,14 @@ fn shape_page(
         });
         width.append(&preview);
         page.append(&width);
+    }
+    {
+        let canvas = canvas.clone();
+        let preview = preview.clone();
+        page.append(&line_style_row(canvas.shape_dash(), move |dash| {
+            canvas.set_shape_dash(dash);
+            preview.queue_draw();
+        }));
     }
     page.append(&fill_row);
     page

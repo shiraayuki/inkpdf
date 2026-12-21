@@ -143,6 +143,41 @@ pub struct StrokeAnnotation {
     /// length.
     #[serde(default, skip_serializing_if = "is_empty")]
     pub pressures: Arc<[f64]>,
+    /// Solid, dashed or dotted. Missing in files from before line styles.
+    #[serde(default, skip_serializing_if = "LineStyle::is_solid")]
+    pub dash: LineStyle,
+}
+
+/// How a stroke or shape outline is drawn: solid, or broken into dashes
+/// and/or dots, sized by its width.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LineStyle {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+    DashDot,
+}
+
+impl LineStyle {
+    pub fn is_solid(&self) -> bool {
+        *self == LineStyle::Solid
+    }
+
+    /// The on and off lengths for a line `width` wide drawn with round
+    /// caps (which add half the width to either end of each dash, and
+    /// make a dash of no length a dot). Empty for a solid line.
+    pub fn pattern(self, width: f64) -> Vec<f64> {
+        let unit = width.max(1.0);
+        match self {
+            LineStyle::Solid => Vec::new(),
+            LineStyle::Dashed => vec![2.5 * unit, 3.0 * unit],
+            // A dot is a dash of (almost) no length: cairo leaves out one of
+            // none at all in the middle of a pattern.
+            LineStyle::Dotted => vec![0.0, 2.5 * unit],
+            LineStyle::DashDot => vec![4.0 * unit, 2.5 * unit, 0.01, 2.5 * unit],
+        }
+    }
 }
 
 fn is_empty<T>(list: &Arc<[T]>) -> bool {
@@ -164,6 +199,7 @@ impl PartialEq for StrokeAnnotation {
             && self.width == other.width
             && same(&self.points, &other.points)
             && same(&self.pressures, &other.pressures)
+            && self.dash == other.dash
     }
 }
 
@@ -242,6 +278,8 @@ pub struct ShapeAnnotation {
     /// A polygon's corners, in order; the other shapes have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub corners: Vec<(f64, f64)>,
+    #[serde(default, skip_serializing_if = "LineStyle::is_solid")]
+    pub dash: LineStyle,
 }
 
 impl ShapeAnnotation {
@@ -626,7 +664,13 @@ mod tests {
     #[test]
     fn shared_parts_compare_equal_at_once_and_copies_by_content() {
         let points: Arc<[(f64, f64)]> = Arc::from([(1.0, 2.0), (3.0, 4.0)]);
-        let stroke = |points: Arc<[(f64, f64)]>| StrokeAnnotation { points, color: Color::BLACK, width: 2.0, pressures: Arc::default() };
+        let stroke = |points: Arc<[(f64, f64)]>| StrokeAnnotation {
+            points,
+            color: Color::BLACK,
+            width: 2.0,
+            pressures: Arc::default(),
+            dash: LineStyle::Solid,
+        };
         let a = stroke(points.clone());
         assert_eq!(a, stroke(points));
         assert_eq!(a, stroke(Arc::from([(1.0, 2.0), (3.0, 4.0)])));

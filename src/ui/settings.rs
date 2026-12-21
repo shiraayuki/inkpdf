@@ -8,7 +8,7 @@ use anyhow::Result;
 use gtk::glib;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::document::{Color, DEFAULT_PATTERN_SPACING, PagePattern, ShapeFill, ShapeKind, TextStyle};
+use crate::engine::document::{Color, DEFAULT_PATTERN_SPACING, LineStyle, PagePattern, ShapeFill, ShapeKind, TextStyle};
 
 const FILE_NAME: &str = "settings.json";
 
@@ -18,12 +18,14 @@ pub struct AppSettings {
     pub dark_mode: bool,
     pub pen_color: Color,
     pub pen_width: f64,
+    pub pen_dash: LineStyle,
     pub marker_color: Color,
     pub marker_width: f64,
     pub shape_kind: ShapeKind,
     pub shape_color: Color,
     pub shape_width: f64,
     pub shape_fill: ShapeFill,
+    pub shape_dash: LineStyle,
     pub eraser_width: f64,
     pub text_size: f64,
     pub text_color: Color,
@@ -89,12 +91,14 @@ impl Default for AppSettings {
             dark_mode: true,
             pen_color: Color::BLACK,
             pen_width: 3.0,
+            pen_dash: LineStyle::Solid,
             marker_color: Color { r: 1.0, g: 0.85, b: 0.2, a: 0.35 },
             marker_width: 12.0,
             shape_kind: ShapeKind::Rectangle,
             shape_color: Color::BLACK,
             shape_width: 3.0,
             shape_fill: ShapeFill::None,
+            shape_dash: LineStyle::Solid,
             eraser_width: 10.0,
             text_size: 16.0,
             text_color: text_style.color,
