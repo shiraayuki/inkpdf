@@ -176,6 +176,7 @@ fn split_head(buttons: &[&gtk::Widget]) -> (gtk::Box, gtk::Label) {
     head.add_css_class("rl-split-head");
     head.append(&title);
     for button in buttons {
+        button.set_valign(gtk::Align::Center);
         head.append(*button);
     }
     (head, title)
