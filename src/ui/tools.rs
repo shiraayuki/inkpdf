@@ -1002,16 +1002,16 @@ fn shape_page(
     let fill_row = gtk::Box::new(gtk::Orientation::Vertical, 2);
     fill_row.append(&caption("Fill"));
     fill_row.append(&fills);
-    fill_row.set_sensitive(canvas.shape_kind() != ShapeKind::Line);
+    fill_row.set_sensitive(canvas.shape_kind().closed());
 
-    let kinds = [ShapeKind::Rectangle, ShapeKind::Ellipse, ShapeKind::Line];
+    let kinds = [ShapeKind::Rectangle, ShapeKind::Ellipse, ShapeKind::Line, ShapeKind::Arrow];
     let initial = kinds.iter().position(|kind| *kind == canvas.shape_kind()).unwrap_or(0);
     let (modes, _) = {
         let canvas = canvas.clone();
         let fill_row = fill_row.clone();
-        segmented(&["Rectangle", "Ellipse", "Line"], initial, move |i| {
+        segmented(&["Rectangle", "Ellipse", "Line", "Arrow"], initial, move |i| {
             canvas.set_shape_kind(kinds[i]);
-            fill_row.set_sensitive(kinds[i] != ShapeKind::Line);
+            fill_row.set_sensitive(kinds[i].closed());
         })
     };
     page.append(&modes);

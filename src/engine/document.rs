@@ -186,8 +186,18 @@ pub enum ShapeKind {
     Rectangle,
     Ellipse,
     Line,
-    /// Corners at (x0, y0), (x1, y1) and the shape's `apex`.
-    Triangle,
+    /// A line from (x0, y0) with an arrowhead at (x1, y1).
+    Arrow,
+    /// A closed shape with straight sides through its `corners` (a
+    /// triangle, a tilted square); (x0, y0)-(x1, y1) is their box.
+    Polygon,
+}
+
+impl ShapeKind {
+    /// Whether the shape is closed, and so can be filled.
+    pub fn closed(self) -> bool {
+        matches!(self, ShapeKind::Rectangle | ShapeKind::Ellipse | ShapeKind::Polygon)
+    }
 }
 
 /// How a closed shape (rectangle, ellipse) is filled: not at all, lightly
@@ -215,8 +225,8 @@ fn is_unfilled(fill: &ShapeFill) -> bool {
     *fill == ShapeFill::None
 }
 
-/// A shape defined by two corner points (page points); a triangle has a
-/// third, its `apex`.
+/// A shape defined by two corner points (page points); a polygon also
+/// by its `corners`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ShapeAnnotation {
     pub shape: ShapeKind,
@@ -229,15 +239,15 @@ pub struct ShapeAnnotation {
     /// Lines are never filled. Missing in files from before fills existed.
     #[serde(default, skip_serializing_if = "is_unfilled")]
     pub fill: ShapeFill,
-    /// A triangle's third corner; the other shapes have none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub apex: Option<(f64, f64)>,
+    /// A polygon's corners, in order; the other shapes have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corners: Vec<(f64, f64)>,
 }
 
 impl ShapeAnnotation {
     /// Whether the shape is drawn with a fill: a closed one with a fill set.
     pub fn filled(&self) -> bool {
-        self.fill != ShapeFill::None && self.shape != ShapeKind::Line
+        self.fill != ShapeFill::None && self.shape.closed()
     }
 }
 
@@ -597,17 +607,18 @@ mod tests {
         let shape: ShapeAnnotation = serde_json::from_str(old).unwrap();
         assert_eq!(shape.fill, ShapeFill::None);
         assert!(!serde_json::to_string(&shape).unwrap().contains("fill"), "files stay as they were");
-        let filled = ShapeAnnotation { fill: ShapeFill::Light, ..shape };
+        let filled = ShapeAnnotation { fill: ShapeFill::Light, ..shape.clone() };
         let back: ShapeAnnotation = serde_json::from_str(&serde_json::to_string(&filled).unwrap()).unwrap();
         assert_eq!(back.fill, ShapeFill::Light);
-        assert!(!serde_json::to_string(&shape).unwrap().contains("apex"));
+        assert!(!serde_json::to_string(&shape).unwrap().contains("corners"));
     }
 
     #[test]
-    fn a_triangle_keeps_its_third_corner() {
+    fn a_polygon_keeps_its_corners() {
         let old = r#"{"shape":"Rectangle","x0":1.0,"y0":2.0,"x1":3.0,"y1":4.0,"color":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"width":2.0}"#;
         let shape: ShapeAnnotation = serde_json::from_str(old).unwrap();
-        let triangle = ShapeAnnotation { shape: ShapeKind::Triangle, apex: Some((5.0, 6.0)), ..shape };
+        let triangle =
+            ShapeAnnotation { shape: ShapeKind::Polygon, corners: vec![(1.0, 2.0), (3.0, 4.0), (5.0, 6.0)], ..shape };
         let back: ShapeAnnotation = serde_json::from_str(&serde_json::to_string(&triangle).unwrap()).unwrap();
         assert_eq!(back, triangle);
     }

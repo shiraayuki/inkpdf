@@ -77,6 +77,8 @@ const TEXT_MAX_SIZE: f64 = 400.0;
 /// from a horizontal or vertical line than `straight_tolerance` allows is
 /// straightened when it is finished.
 const STRAIGHT_MIN_LENGTH: f64 = 24.0;
+/// How far an arrow's barbs open from its shaft (radians).
+const ARROW_ANGLE: f64 = 0.5;
 /// How long the pen rests at a stroke's end before the stroke becomes a
 /// shape, and how far (widget pixels) it may drift meanwhile: a hand
 /// holding a pen "still" wanders a little.
@@ -2203,11 +2205,8 @@ impl Canvas {
             |k| matches!(k, AnnotationKind::Shape(_)),
             move |k| {
                 if let AnnotationKind::Shape(s) = k {
-                    // A triangle becomes the shape of its box.
-                    if s.apex.is_some() {
-                        let (x, y, w, h) = bounds_of_points(&triangle_corners(s));
-                        (s.x0, s.y0, s.x1, s.y1, s.apex) = (x, y, x + w, y + h, None);
-                    }
+                    // A polygon becomes the shape of its box.
+                    s.corners.clear();
                     s.shape = kind;
                 }
             },
@@ -4792,7 +4791,7 @@ impl Canvas {
         let st = self.state.borrow();
         st.doc.as_ref().and_then(|d| d.pages.get(page)).is_some_and(|p| {
             p.annotations.iter().any(|a| {
-                ids.contains(&a.id) && matches!(&a.kind, AnnotationKind::Shape(s) if s.shape != ShapeKind::Line)
+                ids.contains(&a.id) && matches!(&a.kind, AnnotationKind::Shape(s) if s.shape.closed())
             })
         })
     }
@@ -5896,7 +5895,7 @@ impl Canvas {
                         color,
                         width,
                         fill,
-                        apex: None,
+                        corners: Vec::new(),
                     }),
                 );
             }
@@ -6123,7 +6122,7 @@ fn scale_annotation(kind: &AnnotationKind, anchor: (f64, f64), sx: f64, sy: f64)
             let mut s = s.clone();
             (s.x0, s.y0) = map(s.x0, s.y0);
             (s.x1, s.y1) = map(s.x1, s.y1);
-            s.apex = s.apex.map(|(x, y)| map(x, y));
+            s.corners = s.corners.iter().map(|&(x, y)| map(x, y)).collect();
             AnnotationKind::Shape(s)
         }
         AnnotationKind::Markdown(m) => {
@@ -6179,7 +6178,7 @@ fn constrain_shape_end(
     // Space left on the page from `start` in the direction of `d`.
     let room = |start: f64, d: f64, max: f64| if d >= 0.0 { max - start } else { start };
     match shape {
-        ShapeKind::Line => {
+        ShapeKind::Line | ShapeKind::Arrow => {
             if rule.angle_steps {
                 let step = std::f64::consts::FRAC_PI_4;
                 let angle = (dy.atan2(dx) / step).round() * step;
@@ -6205,7 +6204,7 @@ fn constrain_shape_end(
         }
         // Not drawn with the shape tool; it is held into being (see
         // `recognize_shape`).
-        ShapeKind::Triangle => pointer,
+        ShapeKind::Polygon => pointer,
         ShapeKind::Rectangle | ShapeKind::Ellipse => {
             if !rule.equal_sides {
                 return pointer;
@@ -6257,7 +6256,7 @@ fn recognize_shape(
     color: Color,
     width: f64,
 ) -> Option<ShapeAnnotation> {
-    let shape = |shape, (x0, y0): (f64, f64), (x1, y1): (f64, f64), apex| ShapeAnnotation {
+    let shape = |shape, (x0, y0): (f64, f64), (x1, y1): (f64, f64)| ShapeAnnotation {
         shape,
         x0,
         y0,
@@ -6266,7 +6265,11 @@ fn recognize_shape(
         color,
         width,
         fill: ShapeFill::None,
-        apex,
+        corners: Vec::new(),
+    };
+    let polygon = |corners: Vec<(f64, f64)>| {
+        let (x, y, w, h) = bounds_of_points(&corners);
+        ShapeAnnotation { shape: ShapeKind::Polygon, corners, ..shape(ShapeKind::Polygon, (x, y), (x + w, y + h)) }
     };
     let (first, last) = (*points.first()?, *points.last()?);
     let (x, y, w, h) = bounds_of_points(points);
@@ -6282,8 +6285,11 @@ fn recognize_shape(
         let tolerance = straight_tolerance(chord);
         if points.iter().all(|&(px, py)| dist_point_segment(px, py, first, last) <= tolerance) {
             let line = straighten_stroke(points, grid, page).unwrap_or_else(|| vec![first, last]);
-            return Some(shape(ShapeKind::Line, line[0], line[1], None));
+            return Some(shape(ShapeKind::Line, line[0], line[1]));
         }
+    }
+    if let Some((tail, tip)) = arrow_ends(points, size) {
+        return Some(shape(ShapeKind::Arrow, tail, tip));
     }
     // The rest are closed: the stroke ends near where it began.
     if chord > 0.25 * size {
@@ -6302,9 +6308,9 @@ fn recognize_shape(
             // Nearly round: a circle, as wide as the box is on average.
             if (w - h).abs() <= 0.12 * w.max(h) {
                 let r = (rx + ry) / 2.0;
-                return Some(shape(ShapeKind::Ellipse, (cx - r, cy - r), (cx + r, cy + r), None));
+                return Some(shape(ShapeKind::Ellipse, (cx - r, cy - r), (cx + r, cy + r)));
             }
-            return Some(shape(ShapeKind::Ellipse, (x, y), (x + w, y + h), None));
+            return Some(shape(ShapeKind::Ellipse, (x, y), (x + w, y + h)));
         }
     }
 
@@ -6320,21 +6326,75 @@ fn recognize_shape(
             // Not a sliver: a fair part of a square on its longest side.
             let area = ((b.0 - a.0) * (c.1 - a.1) - (c.0 - a.0) * (b.1 - a.1)).abs() / 2.0;
             let longest = dist(a, b).max(dist(b, c)).max(dist(c, a));
-            (area >= 0.15 * longest * longest).then(|| shape(ShapeKind::Triangle, a, b, Some(c)))
+            (area >= 0.15 * longest * longest).then(|| polygon(vec![a, b, c]))
         }
         [_, _, _, _] => {
-            // Its sides run along the axes, give or take 20 degrees.
+            // Its sides run along the axes, give or take 12 degrees: a
+            // rectangle. Else a tilted one (a diamond, a parallelogram),
+            // as long as it bulges outwards all round.
             let upright = (0..4).all(|i| {
                 let (a, b) = (corners[i], corners[(i + 1) % 4]);
                 let angle = (b.1 - a.1).atan2(b.0 - a.0).abs().to_degrees();
                 let off = angle.min((angle - 90.0).abs()).min((180.0 - angle).abs());
-                off <= 20.0
+                off <= 12.0
             });
-            let (bx, by, bw, bh) = bounds_of_points(&corners);
-            upright.then(|| shape(ShapeKind::Rectangle, (bx, by), (bx + bw, by + bh), None))
+            if upright {
+                let (bx, by, bw, bh) = bounds_of_points(&corners);
+                return Some(shape(ShapeKind::Rectangle, (bx, by), (bx + bw, by + bh)));
+            }
+            let turns: Vec<f64> = (0..4)
+                .map(|i| {
+                    let (a, b, c) = (corners[i], corners[(i + 1) % 4], corners[(i + 2) % 4]);
+                    (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0)
+                })
+                .collect();
+            let convex = turns.iter().all(|&t| t > 0.0) || turns.iter().all(|&t| t < 0.0);
+            convex.then(|| polygon(corners))
         }
         _ => None,
     }
+}
+
+/// If `points` (a stroke `size` across) draw an arrow in one go - the
+/// shaft, then one barb out and back to the tip, then the other - its
+/// tail and tip. Drawn head first (barb, tip, barb, tip, shaft) it is
+/// one too.
+fn arrow_ends(points: &[(f64, f64)], size: f64) -> Option<((f64, f64), (f64, f64))> {
+    let dist = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
+    let epsilon = (0.04 * size).max(3.0);
+    let mut keep = vec![0];
+    simplify(points, 0, epsilon, &mut keep);
+    keep.push(points.len() - 1);
+    let mut turns: Vec<(f64, f64)> = keep.into_iter().map(|i| points[i]).collect();
+    turns.dedup_by(|b, a| dist(*a, *b) < epsilon);
+    let tolerance = (0.06 * size).max(4.0);
+    let fits = |turns: &[(f64, f64)]| {
+        points.iter().all(|&(px, py)| point_near_polyline(turns, false, px, py, tolerance))
+    };
+    let shaped = |&[tail, tip, barb_a, back, barb_b]: &[(f64, f64); 5]| {
+        let shaft = dist(tail, tip);
+        let (a, b) = (dist(tip, barb_a), dist(back, barb_b));
+        // Back at the tip, between barbs a fair share of the shaft long.
+        let back_at_tip = dist(tip, back) <= (0.4 * a.min(b)).max(6.0);
+        let sized = [a, b].iter().all(|&l| (0.08 * shaft..=0.6 * shaft).contains(&l));
+        // Each barb leans back along the shaft, one on either side.
+        let (ux, uy) = ((tail.0 - tip.0) / shaft, (tail.1 - tip.1) / shaft);
+        let lean = |barb: (f64, f64), from: (f64, f64)| {
+            let (bx, by) = (barb.0 - from.0, barb.1 - from.1);
+            let length = bx.hypot(by);
+            ((ux * bx + uy * by) / length, ux * by - uy * bx)
+        };
+        let ((cos_a, side_a), (cos_b, side_b)) = (lean(barb_a, tip), lean(barb_b, back));
+        let angled = [cos_a, cos_b].iter().all(|&c| (0.3..=0.98).contains(&c));
+        (shaft >= STRAIGHT_MIN_LENGTH && back_at_tip && sized && angled && side_a * side_b < 0.0)
+            .then(|| (tail, ((tip.0 + back.0) / 2.0, (tip.1 + back.1) / 2.0)))
+    };
+    let five: &[(f64, f64); 5] = turns.as_slice().try_into().ok()?;
+    if !fits(&turns) {
+        return None;
+    }
+    let reversed = [five[4], five[3], five[2], five[1], five[0]];
+    shaped(five).or_else(|| shaped(&reversed))
 }
 
 /// The corners of a closed stroke `size` across (the diagonal of its box),
@@ -6430,7 +6490,7 @@ fn restyle_kind(
             color: tint(s.color),
             width: width.unwrap_or(s.width),
             // A line has nothing to fill.
-            fill: fill.filter(|_| s.shape != ShapeKind::Line).unwrap_or(s.fill),
+            fill: fill.filter(|_| s.shape.closed()).unwrap_or(s.fill),
             ..s.clone()
         }),
         AnnotationKind::Text(t) => {
@@ -8576,7 +8636,7 @@ fn annotation_bounds(kind: &AnnotationKind) -> (f64, f64, f64, f64) {
             (t.x, t.y, w, h)
         }
         AnnotationKind::Stroke(s) => bounds_of_points(&s.points),
-        AnnotationKind::Shape(s) if s.shape == ShapeKind::Triangle => bounds_of_points(&triangle_corners(s)),
+        AnnotationKind::Shape(s) if s.shape == ShapeKind::Polygon => bounds_of_points(&polygon_corners(s)),
         AnnotationKind::Shape(s) => {
             (s.x0.min(s.x1), s.y0.min(s.y1), (s.x1 - s.x0).abs(), (s.y1 - s.y0).abs())
         }
@@ -8630,7 +8690,7 @@ fn rotate_annotation(kind: &AnnotationKind, clockwise: bool, w: f64, h: f64) -> 
         AnnotationKind::Shape(s) => {
             let mut s = s.clone();
             ((s.x0, s.y0), (s.x1, s.y1)) = (turn((s.x0, s.y0)), turn((s.x1, s.y1)));
-            s.apex = s.apex.map(turn);
+            s.corners = s.corners.iter().map(|&p| turn(p)).collect();
             AnnotationKind::Shape(s)
         }
         _ => {
@@ -8675,7 +8735,7 @@ fn translate_annotation(kind: &AnnotationKind, dx: f64, dy: f64) -> AnnotationKi
             s.x1 += dx;
             s.y0 += dy;
             s.y1 += dy;
-            s.apex = s.apex.map(|(x, y)| (x + dx, y + dy));
+            s.corners = s.corners.iter().map(|&(x, y)| (x + dx, y + dy)).collect();
             AnnotationKind::Shape(s)
         }
         AnnotationKind::Markdown(m) => {
@@ -8982,11 +9042,20 @@ fn draw_shape(c: &cairo::Context, s: &ShapeAnnotation) {
             c.move_to(x0, y0);
             c.line_to(x1, y1);
         }
-        ShapeKind::Triangle => {
-            let [a, b, apex] = triangle_corners(s);
-            c.move_to(a.0, a.1);
-            c.line_to(b.0, b.1);
-            c.line_to(apex.0, apex.1);
+        ShapeKind::Arrow => {
+            c.move_to(x0, y0);
+            c.line_to(x1, y1);
+            let [left, right] = arrow_barbs(s);
+            c.move_to(left.0, left.1);
+            c.line_to(x1, y1);
+            c.line_to(right.0, right.1);
+        }
+        ShapeKind::Polygon => {
+            let corners = polygon_corners(s);
+            c.move_to(corners[0].0, corners[0].1);
+            for &(x, y) in &corners[1..] {
+                c.line_to(x, y);
+            }
             c.close_path();
         }
     }
@@ -9013,26 +9082,34 @@ fn inside_shape(s: &ShapeAnnotation, px: f64, py: f64) -> bool {
             let (dx, dy) = ((px - (left + rx)) / rx, (py - (top + ry)) / ry);
             dx * dx + dy * dy <= 1.0
         }
-        ShapeKind::Line => false,
-        ShapeKind::Triangle => {
-            let [a, b, c] = triangle_corners(s);
-            let side = |p: (f64, f64), q: (f64, f64)| (q.0 - p.0) * (py - p.1) - (q.1 - p.1) * (px - p.0);
-            let (ab, bc, ca) = (side(a, b), side(b, c), side(c, a));
-            (ab >= 0.0 && bc >= 0.0 && ca >= 0.0) || (ab <= 0.0 && bc <= 0.0 && ca <= 0.0)
-        }
+        ShapeKind::Line | ShapeKind::Arrow => false,
+        ShapeKind::Polygon => point_in_polygon((px, py), &polygon_corners(s)),
     }
 }
 
-/// A triangle's three corners. One without an `apex` (made a triangle by
-/// changing a selected shape's kind) stands in its box, point up.
-fn triangle_corners(s: &ShapeAnnotation) -> [(f64, f64); 3] {
-    match s.apex {
-        Some(apex) => [(s.x0, s.y0), (s.x1, s.y1), apex],
-        None => {
-            let (top, bottom) = (s.y0.min(s.y1), s.y0.max(s.y1));
-            [(s.x0, bottom), (s.x1, bottom), ((s.x0 + s.x1) / 2.0, top)]
-        }
+/// A polygon's corners. One without any (none is made so, but a file
+/// could say so) is its box.
+fn polygon_corners(s: &ShapeAnnotation) -> Vec<(f64, f64)> {
+    if s.corners.len() >= 3 {
+        s.corners.clone()
+    } else {
+        vec![(s.x0, s.y0), (s.x1, s.y0), (s.x1, s.y1), (s.x0, s.y1)]
     }
+}
+
+/// The ends of an arrow's two barbs, which meet at its tip (x1, y1): a
+/// tenth of the arrow long, but at least a few line widths and at most a
+/// third of it.
+fn arrow_barbs(s: &ShapeAnnotation) -> [(f64, f64); 2] {
+    let (dx, dy) = (s.x0 - s.x1, s.y0 - s.y1);
+    let length = dx.hypot(dy).max(f64::EPSILON);
+    let barb = (0.1 * length).max(3.0 * s.width + 6.0).min(length / 3.0);
+    let (ux, uy) = (dx / length, dy / length);
+    let (sin, cos) = ARROW_ANGLE.sin_cos();
+    [
+        (s.x1 + barb * (ux * cos - uy * sin), s.y1 + barb * (ux * sin + uy * cos)),
+        (s.x1 + barb * (ux * cos + uy * sin), s.y1 + barb * (-ux * sin + uy * cos)),
+    ]
 }
 
 /// Whether the eraser (a disc of `radius` at px,py) touches this annotation's
@@ -9047,7 +9124,7 @@ fn eraser_hits(kind: &AnnotationKind, px: f64, py: f64, radius: f64) -> bool {
             point_near_polyline(&s.points, false, px, py, radius + s.width / 2.0)
         }
         AnnotationKind::Shape(s) => {
-            let closed = !matches!(s.shape, ShapeKind::Line);
+            let closed = s.shape.closed();
             // A filled shape is erased from inside too, as it is seen.
             (s.filled() && inside_shape(s, px, py))
                 || point_near_polyline(&shape_polyline(s), closed, px, py, radius + s.width / 2.0)
@@ -9060,7 +9137,11 @@ fn shape_polyline(s: &ShapeAnnotation) -> Vec<(f64, f64)> {
     match s.shape {
         ShapeKind::Rectangle => vec![(s.x0, s.y0), (s.x1, s.y0), (s.x1, s.y1), (s.x0, s.y1)],
         ShapeKind::Line => vec![(s.x0, s.y0), (s.x1, s.y1)],
-        ShapeKind::Triangle => triangle_corners(s).to_vec(),
+        ShapeKind::Polygon => polygon_corners(s),
+        ShapeKind::Arrow => {
+            let [left, right] = arrow_barbs(s);
+            vec![(s.x0, s.y0), (s.x1, s.y1), left, (s.x1, s.y1), right]
+        }
         ShapeKind::Ellipse => {
             let (cx, cy) = ((s.x0 + s.x1) / 2.0, (s.y0 + s.y1) / 2.0);
             let (rx, ry) = ((s.x1 - s.x0).abs() / 2.0, (s.y1 - s.y0).abs() / 2.0);
@@ -9362,7 +9443,7 @@ fn draw_overlay(c: &cairo::Context, page: &Page, index: usize, zoom: f64, overla
                         color: *color,
                         width: *width,
                         fill: *fill,
-                        apex: None,
+                        corners: Vec::new(),
                     },
                 );
             }
@@ -10269,7 +10350,7 @@ mod tests {
                 color: Color::BLACK,
                 width: 1.0,
             fill: ShapeFill::None,
-            apex: None,
+            corners: Vec::new(),
         }),
         });
         assert_eq!(annotation_at(&page, &[], 30.0, 10.0), Some(0), "inside the stroke's bounds");
@@ -10293,7 +10374,7 @@ mod tests {
                 color: Color::BLACK,
                 width: 1.0,
                 fill: ShapeFill::None,
-                apex: None,
+                corners: Vec::new(),
             }),
         };
         let mut page = a4_page();
@@ -10441,7 +10522,7 @@ mod tests {
                     color: Color::BLACK,
                     width: 6.0,
             fill: ShapeFill::None,
-            apex: None,
+            corners: Vec::new(),
         }),
             }],
         };
@@ -10667,13 +10748,38 @@ mod tests {
         let rect = held(&traced(&[(100.0, 100.0), (300.0, 100.0), (300.0, 200.0), (100.0, 200.0)], true)).unwrap();
         assert_eq!(rect.shape, ShapeKind::Rectangle);
         assert!((rect.x0 - 100.0).abs() < 4.0 && (rect.y1 - 200.0).abs() < 4.0, "{rect:?}");
-        let triangle = held(&traced(&[(100.0, 300.0), (300.0, 300.0), (180.0, 120.0)], true)).unwrap();
-        assert_eq!(triangle.shape, ShapeKind::Triangle);
-        let [a, b, c] = triangle_corners(&triangle);
-        for corner in [(100.0, 300.0), (300.0, 300.0), (180.0, 120.0)] {
-            let near = |p: (f64, f64)| (p.0 - corner.0).hypot(p.1 - corner.1) < 8.0;
-            assert!(near(a) || near(b) || near(c), "{corner:?} in {triangle:?}");
-        }
+        let corners_near = |shape: &ShapeAnnotation, expected: &[(f64, f64)]| {
+            assert_eq!(shape.shape, ShapeKind::Polygon);
+            assert_eq!(shape.corners.len(), expected.len(), "{shape:?}");
+            for corner in expected {
+                let near = |p: &(f64, f64)| (p.0 - corner.0).hypot(p.1 - corner.1) < 8.0;
+                assert!(shape.corners.iter().any(near), "{corner:?} in {shape:?}");
+            }
+        };
+        let triangle = [(100.0, 300.0), (300.0, 300.0), (180.0, 120.0)];
+        corners_near(&held(&traced(&triangle, true)).unwrap(), &triangle);
+        // A square on its corner, and a parallelogram.
+        let diamond = [(200.0, 100.0), (300.0, 200.0), (200.0, 300.0), (100.0, 200.0)];
+        corners_near(&held(&traced(&diamond, true)).unwrap(), &diamond);
+        let slanted = [(100.0, 100.0), (300.0, 200.0), (300.0, 340.0), (100.0, 240.0)];
+        corners_near(&held(&traced(&slanted, true)).unwrap(), &slanted);
+    }
+
+    #[test]
+    fn a_held_arrow_drawn_in_one_go_becomes_an_arrow() {
+        // Shaft, one barb out and back, the other barb.
+        let arrow = [(100.0, 300.0), (300.0, 200.0), (255.0, 196.0), (300.0, 200.0), (275.0, 238.0)];
+        let shape = held(&traced(&arrow, false)).unwrap();
+        assert_eq!(shape.shape, ShapeKind::Arrow);
+        assert!((shape.x0 - 100.0).abs() < 4.0 && (shape.y1 - 200.0).abs() < 4.0, "{shape:?}");
+        // Head first.
+        let reversed: Vec<(f64, f64)> = arrow.iter().rev().copied().collect();
+        let shape = held(&traced(&reversed, false)).unwrap();
+        assert_eq!(shape.shape, ShapeKind::Arrow);
+        assert!((shape.x0 - 100.0).abs() < 4.0, "the tail stays the tail: {shape:?}");
+        // Both barbs on one side: not an arrow.
+        let hook = [(100.0, 300.0), (300.0, 200.0), (255.0, 196.0), (300.0, 200.0), (262.0, 190.0)];
+        assert!(held(&traced(&hook, false)).is_none_or(|s| s.shape != ShapeKind::Arrow));
     }
 
     #[test]
@@ -10701,8 +10807,8 @@ mod tests {
         assert!(held(&[(10.0, 10.0), (14.0, 12.0), (18.0, 10.0)]).is_none());
         // A zigzag, open.
         assert!(held(&traced(&[(100.0, 100.0), (150.0, 200.0), (200.0, 100.0), (250.0, 200.0)], false)).is_none());
-        // A square on its corner.
-        assert!(held(&traced(&[(200.0, 100.0), (300.0, 200.0), (200.0, 300.0), (100.0, 200.0)], true)).is_none());
+        // A bow tie (four corners, crossing itself).
+        assert!(held(&traced(&[(100.0, 100.0), (300.0, 300.0), (300.0, 100.0), (100.0, 300.0)], true)).is_none());
         // A star (many corners).
         let star: Vec<(f64, f64)> = (0..10)
             .map(|i| {
@@ -10715,9 +10821,9 @@ mod tests {
     }
 
     #[test]
-    fn a_triangle_moves_scales_and_turns_with_its_third_corner() {
+    fn a_polygon_moves_scales_and_turns_with_its_corners() {
         let triangle = ShapeAnnotation {
-            shape: ShapeKind::Triangle,
+            shape: ShapeKind::Polygon,
             x0: 0.0,
             y0: 10.0,
             x1: 20.0,
@@ -10725,14 +10831,14 @@ mod tests {
             color: Color::BLACK,
             width: 1.0,
             fill: ShapeFill::None,
-            apex: Some((10.0, 0.0)),
+            corners: vec![(0.0, 10.0), (20.0, 10.0), (10.0, 0.0)],
         };
         let kind = AnnotationKind::Shape(triangle.clone());
         assert_eq!(annotation_bounds(&kind), (0.0, 0.0, 20.0, 10.0));
         let AnnotationKind::Shape(moved) = translate_annotation(&kind, 5.0, 5.0) else { panic!() };
-        assert_eq!(moved.apex, Some((15.0, 5.0)));
+        assert_eq!(moved.corners[2], (15.0, 5.0));
         let AnnotationKind::Shape(scaled) = scale_annotation(&kind, (0.0, 0.0), 2.0, 2.0) else { panic!() };
-        assert_eq!(scaled.apex, Some((20.0, 0.0)));
+        assert_eq!(scaled.corners[2], (20.0, 0.0));
         assert!(inside_shape(&triangle, 10.0, 8.0));
         assert!(!inside_shape(&triangle, 2.0, 2.0));
     }
@@ -11263,7 +11369,7 @@ mod tests {
             color: Color::BLACK,
             width: 1.0,
             fill: ShapeFill::None,
-            apex: None,
+            corners: Vec::new(),
         });
         assert_eq!(annotation_bounds(&shape), (3.0, 4.0, 7.0, 6.0));
 
@@ -11308,7 +11414,7 @@ mod tests {
             color: Color::BLACK,
             width: 1.0,
             fill: ShapeFill::None,
-            apex: None,
+            corners: Vec::new(),
         });
         let AnnotationKind::Shape(s) = translate_annotation(&shape, 2.0, 3.0) else {
             unreachable!()
@@ -11337,7 +11443,7 @@ mod tests {
             color: Color::BLACK,
             width: 1.0,
             fill: ShapeFill::None,
-            apex: None,
+            corners: Vec::new(),
         });
         let b = AnnotationKind::Stroke(StrokeAnnotation {
             points: Arc::from([(10.0, 10.0), (20.0, 15.0)]),
@@ -11387,7 +11493,7 @@ mod tests {
             color: Color::BLACK,
             width: 1.0,
             fill: ShapeFill::None,
-            apex: None,
+            corners: Vec::new(),
         });
         assert!(eraser_hits(&rect, 0.0, 5.0, 1.0), "on the left edge");
         assert!(!eraser_hits(&rect, 5.0, 5.0, 1.0), "interior, not on the outline");
@@ -11437,7 +11543,7 @@ mod tests {
             color: red,
             width: 2.0,
             fill: ShapeFill::None,
-            apex: None,
+            corners: Vec::new(),
         };
         // The green channel at the middle, over white: 255 unfilled.
         let middle_green = |s: &ShapeAnnotation| {
@@ -11453,9 +11559,9 @@ mod tests {
             let data = surface.data().unwrap();
             data[60 * stride + 60 * 4 + 1]
         };
-        let light = ShapeAnnotation { fill: ShapeFill::Light, ..rect };
-        let solid = ShapeAnnotation { fill: ShapeFill::Solid, ..rect };
-        let ellipse = ShapeAnnotation { shape: ShapeKind::Ellipse, ..solid };
+        let light = ShapeAnnotation { fill: ShapeFill::Light, ..rect.clone() };
+        let solid = ShapeAnnotation { fill: ShapeFill::Solid, ..rect.clone() };
+        let ellipse = ShapeAnnotation { shape: ShapeKind::Ellipse, ..solid.clone() };
         assert_eq!(middle_green(&rect), 255);
         assert!((195..=210).contains(&middle_green(&light)), "light: faint, {}", middle_green(&light));
         assert_eq!(middle_green(&solid), 0);
@@ -11466,7 +11572,7 @@ mod tests {
         assert!(erased_at_middle(&light) && erased_at_middle(&ellipse));
         // Near the ellipse's bounding box corner is outside it.
         assert!(!eraser_hits(&AnnotationKind::Shape(ellipse.clone()), 14.0, 14.0, 1.0));
-        let line = ShapeAnnotation { shape: ShapeKind::Line, x1: 110.0, y1: 10.0, ..solid };
+        let line = ShapeAnnotation { shape: ShapeKind::Line, x1: 110.0, y1: 10.0, ..solid.clone() };
         assert!(!line.filled());
     }
 
@@ -11481,9 +11587,9 @@ mod tests {
             color: Color::BLACK,
             width: 2.0,
             fill: ShapeFill::None,
-            apex: None,
+            corners: Vec::new(),
         };
-        let line = ShapeAnnotation { shape: ShapeKind::Line, ..rect };
+        let line = ShapeAnnotation { shape: ShapeKind::Line, ..rect.clone() };
         let fill_of = |s: &ShapeAnnotation| match restyle_kind(&AnnotationKind::Shape(s.clone()), None, None, Some(ShapeFill::Solid)) {
             AnnotationKind::Shape(s) => s.fill,
             _ => unreachable!(),
@@ -11506,9 +11612,9 @@ mod tests {
             color: Color::BLACK,
             width: 2.0,
             fill: ShapeFill::None,
-            apex: None,
+            corners: Vec::new(),
         };
-        let ellipse = ShapeAnnotation { shape: ShapeKind::Ellipse, ..rect };
+        let ellipse = ShapeAnnotation { shape: ShapeKind::Ellipse, ..rect.clone() };
 
         let corner_is_dark = |s: &ShapeAnnotation| {
             let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 120, 120).unwrap();

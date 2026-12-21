@@ -10,10 +10,12 @@ All notable changes to inkpdf. The format follows
 - Layers (a new sidebar section): document-wide layers to show, hide, lock, rename, reorder and
   delete; new marks go on the chosen one, the selection can be moved to another, and hidden
   layers are left out of exported PDFs.
+- The shape tool draws arrows too.
 - Each tab keeps its place: switching back, or reopening tabs on start, shows the page it was
   scrolled to.
 - Hold to draw shapes: rest the pen (or highlighter) at the end of a stroke for half a second
-  and it becomes a straight line at any angle, a rectangle, an ellipse or circle, or a triangle,
+  and it becomes a straight line at any angle, an arrow (shaft, then both barbs, in one go), a
+  rectangle, an ellipse or circle, a triangle, or a tilted four-sided shape such as a diamond,
   shown before you lift the pen. The pen may wander a little while resting, and a shape once
   made stays until the pen is lifted. Strokes like none of them stay as drawn; Alt or the new
   setting under Shapes turns it off.
