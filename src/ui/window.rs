@@ -1535,16 +1535,16 @@ pub fn build(app: &adw::Application) -> WindowUi {
 
     // --- top bar: sidebar toggle, tabs, menu. Wrapped in a WindowHandle so the
     // window can be dragged by any empty part of it.
-    // Sized and placed like a button of the tool rail below it, so the two
-    // read as one column.
-    let toggle_icon = gtk::Image::from_icon_name("sidebar-show-symbolic");
+    // Over the tool rail's column, and sized and placed like the sidebar's
+    // section buttons beside it (see the CSS), so their icons line up.
+    let toggle_icon = gtk::Image::from_icon_name("inkpdf-sidebar-symbolic");
     toggle_icon.set_pixel_size(20);
     let sidebar_toggle = gtk::ToggleButton::builder()
         .child(&toggle_icon)
         .tooltip_text("Sidebar: files, pages, settings")
         .focus_on_click(false)
-        .valign(gtk::Align::Center)
-        .margin_start(TOGGLE_LEFT)
+        .valign(gtk::Align::End)
+        .margin_start(TOGGLE_LEFT + 2)
         .build();
     sidebar_toggle.add_css_class("rl-btn");
     sidebar_toggle.add_css_class("rl-quiet");
@@ -1571,8 +1571,14 @@ pub fn build(app: &adw::Application) -> WindowUi {
     // over the canvas - the tabs belong to the canvas, so they start there.
     let topbar_side = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     topbar_side.add_css_class("rl-topbar-side");
+    // As wide as the sidebar while it is open (see `fit` below), however
+    // much room the section buttons in it would take.
+    topbar_side.set_hexpand(false);
     topbar_side.append(&gtk::WindowControls::new(gtk::PackType::Start));
     topbar_side.append(&sidebar_toggle);
+    // The sidebar's section buttons float over it, centred on the sidebar
+    // whatever is at its start.
+    let topbar_over_side = gtk::Overlay::builder().child(&topbar_side).build();
     let topbar_main = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     topbar_main.add_css_class("rl-topbar-main");
     topbar_main.set_hexpand(true);
@@ -1583,7 +1589,7 @@ pub fn build(app: &adw::Application) -> WindowUi {
 
     let topbar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     topbar.add_css_class("rl-topbar");
-    topbar.append(&topbar_side);
+    topbar.append(&topbar_over_side);
     topbar.append(&topbar_main);
     let handle = gtk::WindowHandle::new();
     handle.set_child(Some(&topbar));
@@ -1674,6 +1680,8 @@ pub fn build(app: &adw::Application) -> WindowUi {
     // into a tab), Pages and Settings.
     let sidebar = sidebar::build(&ui);
     split_view.set_sidebar(Some(&sidebar.widget));
+    sidebar.sections.set_visible(false);
+    topbar_over_side.add_overlay(&sidebar.sections);
     split_view
         .bind_property("show-sidebar", &sidebar_toggle, "active")
         .bidirectional()
@@ -1681,23 +1689,12 @@ pub fn build(app: &adw::Application) -> WindowUi {
         .build();
     split_view.set_show_sidebar(false);
     {
-        // The part of the top bar over the sidebar follows it. The sidebar
-        // button moves along with the tool rail: over it in the canvas's
-        // part of the bar while the sidebar is open, at the window's edge
-        // while it is closed.
-        let toggle = sidebar_toggle.clone();
+        // The part of the top bar over the sidebar follows it: as wide as
+        // the sidebar while it is open, with its section buttons after the
+        // sidebar button, which stays at the window's edge.
+        let sections = sidebar.sections.clone();
         let fit = move |shown: bool| {
-            let target = if shown { &topbar_main } else { &topbar_side };
-            if toggle.parent().as_ref() != Some(target.upcast_ref::<gtk::Widget>()) {
-                if let Some(parent) = toggle.parent().and_downcast::<gtk::Box>() {
-                    parent.remove(&toggle);
-                }
-                if shown {
-                    topbar_main.prepend(&toggle);
-                } else {
-                    topbar_side.append(&toggle);
-                }
-            }
+            sections.set_visible(shown);
             topbar_side.set_size_request(if shown { SIDEBAR_WIDTH as i32 } else { -1 }, -1);
             if shown {
                 topbar_side.add_css_class("open");

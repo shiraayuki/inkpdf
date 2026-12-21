@@ -3,7 +3,8 @@
 //! first and last child - the flares - are placed just outside it, before
 //! and after it along `orientation`, overlapping whatever is there. That
 //! lets the sidebar's section buttons sit close together while the active
-//! one still curves out into the rail's edge.
+//! one still curves out into the edge they stand on. A horizontal item has
+//! its flares left and right of it instead, at its bottom edge.
 
 use gtk::glib;
 use gtk::prelude::*;
@@ -50,13 +51,21 @@ mod imp {
             if let Some(main) = &parts.main {
                 main.size_allocate(&gtk::Allocation::new(0, 0, width, height), -1);
             }
-            // Vertical item: flares above and below, at the trailing edge.
+            // A vertical item has its flares above and below, at the trailing
+            // edge; a horizontal one left and right, at the bottom edge.
+            let horizontal = widget
+                .dynamic_cast_ref::<gtk::Orientable>()
+                .is_some_and(|o| o.orientation() == gtk::Orientation::Horizontal);
             for (flare, before) in [(&parts.before, true), (&parts.after, false)] {
                 let Some(flare) = flare else { continue };
                 let w = flare.measure(gtk::Orientation::Horizontal, -1).1;
                 let h = flare.measure(gtk::Orientation::Vertical, -1).1;
-                let y = if before { -h } else { height };
-                flare.size_allocate(&gtk::Allocation::new(width - w, y, w, h), -1);
+                let at = if horizontal {
+                    gtk::Allocation::new(if before { -w } else { width }, height - h, w, h)
+                } else {
+                    gtk::Allocation::new(width - w, if before { -h } else { height }, w, h)
+                };
+                flare.size_allocate(&at, -1);
             }
         }
     }
@@ -64,7 +73,8 @@ mod imp {
 
 glib::wrapper! {
     /// Lays out [flare above, item, flare below] with the flares outside
-    /// the item's bounds, at its trailing (right) edge.
+    /// the item's bounds, at its trailing (right) edge - or, for a
+    /// horizontal item, [flare left, item, flare right] at its bottom edge.
     pub struct FlareLayout(ObjectSubclass<imp::FlareLayout>) @extends gtk::LayoutManager;
 }
 

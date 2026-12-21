@@ -53,6 +53,8 @@ const PAGE_PATTERNS: [(&str, PagePattern); 4] = [
 
 pub struct Sidebar {
     pub widget: gtk::Box,
+    /// The section buttons, for the top bar over the sidebar.
+    pub sections: gtk::Box,
     /// Brings the Pages tab in line with the canvas; wire it to
     /// `Canvas::connect_changed`. Cheap while the tab is not on screen.
     pub refresh: Rc<dyn Fn()>,
@@ -85,17 +87,19 @@ pub fn build(ui: &WindowUi) -> Sidebar {
     title.set_margin_start(PAD);
     title.set_margin_end(PAD);
 
-    // A slim rail of section buttons down the sidebar's left edge. Like a
+    // The section buttons, for the top bar over the sidebar. Like a
     // document tab, the active one takes the panel's color and opens into
-    // it, curving out into the rail's edge above and below.
-    let rail = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    rail.add_css_class("rl-siderail");
+    // it, curving out into the bar's bottom edge on both sides.
+    let rail = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    rail.add_css_class("rl-sections");
+    // Centred over the sidebar.
+    rail.set_halign(gtk::Align::Center);
+    rail.set_valign(gtk::Align::End);
     let mut tabs: Vec<gtk::ToggleButton> = Vec::new();
     for (i, (name, label, icon)) in SECTIONS.into_iter().enumerate() {
         let face = gtk::Image::from_icon_name(icon);
         face.set_pixel_size(20);
         face.add_css_class("rl-rail-face");
-        face.set_halign(gtk::Align::Start);
         let button = gtk::ToggleButton::builder().child(&face).tooltip_text(label).focus_on_click(false).build();
         button.add_css_class("rl-btn");
         button.update_property(&[gtk::accessible::Property::Label(label)]);
@@ -104,10 +108,11 @@ pub fn build(ui: &WindowUi) -> Sidebar {
         }
         button.set_active(i == 0);
         // The flares take no room (`FlareLayout`), so the buttons sit close.
-        let item = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let item = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         item.set_layout_manager(Some(FlareLayout::default()));
         item.add_css_class("rl-rail-item");
-        let (above, below) = (flare("rl-flare-rt"), flare("rl-flare-rb"));
+        item.set_valign(gtk::Align::End);
+        let (above, below) = (flare("rl-flare-bl"), flare("rl-flare-br"));
         item.append(&above);
         item.append(&button);
         item.append(&below);
@@ -135,12 +140,6 @@ pub fn build(ui: &WindowUi) -> Sidebar {
                 _ => {}
             }
         });
-        // Settings sits apart, at the bottom of the rail.
-        if name == "settings" {
-            let gap = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            gap.set_vexpand(true);
-            rail.append(&gap);
-        }
         rail.append(&item);
         tabs.push(button);
     }
@@ -152,7 +151,6 @@ pub fn build(ui: &WindowUi) -> Sidebar {
 
     let widget = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     widget.add_css_class("rl-sidebar");
-    widget.append(&rail);
     widget.append(&content);
 
     let pages_button = tabs[1].clone();
@@ -175,7 +173,7 @@ pub fn build(ui: &WindowUi) -> Sidebar {
         })
     };
 
-    Sidebar { widget, refresh, show_pages, showing_pages, show_settings }
+    Sidebar { widget, sections: rail, refresh, show_pages, showing_pages, show_settings }
 }
 
 /// The "Contents" tab: the table of contents of the document's PDFs, an

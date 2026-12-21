@@ -65,8 +65,11 @@ const COMPONENTS: &str = "
   min-height: 48px;
 }
 .rl-topbar-side { }
+/* Sized and placed like the section buttons beside it (their 40x34 box,
+   2px above the bar's bottom edge), so the icons line up. */
 button.rl-btn.rl-quiet.rl-sidebar-toggle,
-button.rl-btn.rl-quiet.rl-sidebar-toggle:checked { min-width: 44px; min-height: 44px; }
+button.rl-btn.rl-quiet.rl-sidebar-toggle:checked { min-width: 40px; min-height: 34px; border-radius: 8px; margin-bottom: 2px; }
+button.rl-btn.rl-quiet.rl-sidebar-toggle { color: @rl_ink; }
 .rl-topbar-side.open { padding-right: 6px; }
 /* No padding on the left: the first tab's flare is the gap. */
 .rl-topbar-main { padding-right: 6px; }
@@ -184,29 +187,25 @@ button.rl-btn.rl-tab-close {
 .rl-tab.on button.rl-btn.rl-tab-close { opacity: 1; }
 .rl-dot { background-color: @rl_ink; border-radius: 50%; min-width: 7px; min-height: 7px; }
 
-/* The sidebar's section rail has the top bar's color and runs into it;
-   the active section's button takes the panel's (the canvas's) color and
-   runs into the panel. The icons
-   sit in boxes as big as the tool rail's. */
-.rl-siderail { background-color: @rl_chrome; padding: 12px 0 12px 6px; }
+/* The sidebar's section buttons stand in the top bar over it; like a
+   document tab, the active one takes the panel's (the canvas's) color and
+   runs into it. */
 .rl-rail-item button.rl-btn {
   min-width: 0;
   min-height: 0;
-  padding: 3px 6px;
-  border-radius: 14px 0 0 14px;
+  padding: 2px 2px 2px 2px;
+  border-radius: 10px 10px 0 0;
   color: @rl_ink;
 }
-.rl-rail-item:first-child button.rl-btn { padding-top: 6px; }
-.rl-rail-item:last-child button.rl-btn { padding-bottom: 6px; }
 .rl-rail-item button.rl-btn:hover,
 .rl-rail-item button.rl-btn:active { background: none; }
-.rl-rail-face { min-width: 44px; min-height: 44px; border-radius: 11px; }
+.rl-rail-face { min-width: 40px; min-height: 34px; border-radius: 8px; }
 .rl-rail-item button.rl-btn:hover .rl-rail-face { background-color: @rl_soft; }
 .rl-rail-item.on button.rl-btn,
 .rl-rail-item.on button.rl-btn:hover { background-color: @rl_desk; }
 .rl-rail-item.on button.rl-btn:hover .rl-rail-face { background: none; }
-.rl-rail-item.on .rl-flare-rt { background-image: radial-gradient(circle at 0 0, transparent 9.5px, @rl_desk 10.5px); }
-.rl-rail-item.on .rl-flare-rb { background-image: radial-gradient(circle at 0 100%, transparent 9.5px, @rl_desk 10.5px); }
+.rl-rail-item.on .rl-flare-bl { background-image: radial-gradient(circle at 0 0, transparent 9.5px, @rl_desk 10.5px); }
+.rl-rail-item.on .rl-flare-br { background-image: radial-gradient(circle at 100% 0, transparent 9.5px, @rl_desk 10.5px); }
 .rl-panel-title { font-size: 15px; font-weight: 600; }
 
 button.rl-btn.rl-row { min-height: 36px; padding: 0 8px; border-radius: 8px; }
