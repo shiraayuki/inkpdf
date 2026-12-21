@@ -1150,6 +1150,9 @@ struct State {
     pointer: Option<(f64, f64)>,
     /// The stylus pressure of the latest pointer event (1 for a mouse).
     pressure: f64,
+    /// While a stroke is made with the stylus's eraser end: the tool to go
+    /// back to after it.
+    eraser_end: Option<Tool>,
     /// Whether the snap grid is drawn over the pages (on screen only).
     show_grid: bool,
     /// Rectangles and ellipses are drawn with equal sides: squares, circles.
@@ -1387,6 +1390,7 @@ impl Canvas {
             hover_edge: false,
             edge_drag: None,
             pressure: 1.0,
+            eraser_end: None,
             touch_draws: false,
             live_zoom: None,
             presenting: None,
@@ -1511,6 +1515,14 @@ impl Canvas {
                 }
                 this.note_modifiers(gesture.current_event_state());
                 this.note_pressure(gesture.current_event());
+                // The stylus's eraser end erases, whatever tool is chosen.
+                if is_eraser_end(gesture.current_event(), gesture.current_event_state()) {
+                    let mut st = this.state.borrow_mut();
+                    if !st.read_only && st.tool != Tool::Eraser {
+                        st.eraser_end = Some(st.tool);
+                        st.tool = Tool::Eraser;
+                    }
+                }
                 this.on_drag_begin(x, y);
             });
         }
@@ -1539,7 +1551,11 @@ impl Canvas {
                     laser.pressed = None;
                     return;
                 }
-                this.on_drag_end()
+                this.on_drag_end();
+                let back = this.state.borrow_mut().eraser_end.take();
+                if let Some(tool) = back {
+                    this.state.borrow_mut().tool = tool;
+                }
             });
         }
         self.area.add_controller(drag);
@@ -8429,6 +8445,20 @@ fn text_cursor(height: i32) -> Option<gdk::Cursor> {
         c.line_to(cx + 3.0, bot);
         stroke_halo(c);
     })
+}
+
+/// Whether `event` comes from a stylus's eraser end: a tool of the eraser
+/// type, or - as some pens report it - a stylus with its eraser button
+/// (the second barrel button) held. `INKPDF_DEBUG_PEN` prints what the
+/// stylus reports, to see how a pen sends its eraser.
+fn is_eraser_end(event: Option<gdk::Event>, state: gdk::ModifierType) -> bool {
+    let Some(tool) = event.and_then(|event| event.device_tool()) else {
+        return false;
+    };
+    if std::env::var_os("INKPDF_DEBUG_PEN").is_some() {
+        eprintln!("inkpdf pen: tool {:?}, serial {}, state {:?}", tool.tool_type(), tool.serial(), state);
+    }
+    tool.tool_type() == gdk::DeviceToolType::Eraser || state.contains(gdk::ModifierType::BUTTON3_MASK)
 }
 
 /// Eraser cursor: a ring whose diameter tracks the on-screen eraser size.
