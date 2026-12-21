@@ -87,8 +87,7 @@ pub fn build(ui: &WindowUi) -> Sidebar {
 
     // A slim rail of section buttons down the sidebar's left edge. Like a
     // document tab, the active one takes the panel's color and opens into
-    // it, curving out into the rail's edge above and below; inside it, its
-    // icon is filled in like the active tool's in the tool rail.
+    // it, curving out into the rail's edge above and below.
     let rail = gtk::Box::new(gtk::Orientation::Vertical, 0);
     rail.add_css_class("rl-siderail");
     let mut tabs: Vec<gtk::ToggleButton> = Vec::new();

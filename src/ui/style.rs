@@ -185,8 +185,8 @@ button.rl-btn.rl-tab-close {
 .rl-dot { background-color: @rl_ink; border-radius: 50%; min-width: 7px; min-height: 7px; }
 
 /* The sidebar's section rail stands on the canvas color; the active
-   section's button takes the panel's color and runs into it, and its icon
-   is filled in like the active tool's (same box as in the tool rail). */
+   section's button takes the panel's color and runs into it. The icons
+   sit in boxes as big as the tool rail's. */
 .rl-siderail { background-color: @rl_desk; padding: 12px 0 12px 6px; }
 .rl-rail-item button.rl-btn {
   min-width: 0;
@@ -203,8 +203,7 @@ button.rl-btn.rl-tab-close {
 .rl-rail-item button.rl-btn:hover .rl-rail-face { background-color: @rl_soft; }
 .rl-rail-item.on button.rl-btn,
 .rl-rail-item.on button.rl-btn:hover { background-color: @rl_chrome; }
-.rl-rail-item.on .rl-rail-face,
-.rl-rail-item.on button.rl-btn:hover .rl-rail-face { background-color: @rl_ink; color: @rl_on_ink; }
+.rl-rail-item.on button.rl-btn:hover .rl-rail-face { background: none; }
 .rl-rail-item.on .rl-flare-rt { background-image: radial-gradient(circle at 0 0, transparent 9.5px, @rl_chrome 10.5px); }
 .rl-rail-item.on .rl-flare-rb { background-image: radial-gradient(circle at 0 100%, transparent 9.5px, @rl_chrome 10.5px); }
 .rl-panel-title { font-size: 15px; font-weight: 600; }
