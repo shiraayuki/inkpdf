@@ -192,6 +192,8 @@ struct LayersTab {
     refresh: Rc<dyn Fn()>,
 }
 
+type Action = Rc<dyn Fn()>;
+
 /// What the Layers tab was last built for: the layers, the active one,
 /// how many marks each has and whether something is selected.
 type LayersKey = (Vec<Layer>, uuid::Uuid, Vec<usize>, bool);
@@ -217,7 +219,7 @@ impl LayersTab {
         widget.append(&scroller);
 
         let built: Rc<RefCell<Option<LayersKey>>> = Rc::new(RefCell::new(None));
-        let refresh: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let refresh: Rc<RefCell<Option<Action>>> = Rc::new(RefCell::new(None));
         let again = {
             let refresh = refresh.clone();
             move || {
