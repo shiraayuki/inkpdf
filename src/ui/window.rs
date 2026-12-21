@@ -1702,15 +1702,16 @@ pub fn build(app: &adw::Application) -> WindowUi {
 
     // --- top bar: sidebar toggle, tabs, menu. Wrapped in a WindowHandle so the
     // window can be dragged by any empty part of it.
-    // Over the tool rail's column, and sized and placed like the sidebar's
-    // section buttons beside it (see the CSS), so their icons line up.
+    // Over the tool rail's column, and sized like the sidebar's section
+    // buttons beside it and in the middle of the bar's height like their
+    // icons (see the CSS), so they line up.
     let toggle_icon = gtk::Image::from_icon_name("inkpdf-sidebar-symbolic");
     toggle_icon.set_pixel_size(20);
     let sidebar_toggle = gtk::ToggleButton::builder()
         .child(&toggle_icon)
         .tooltip_text("Sidebar: files, pages, settings")
         .focus_on_click(false)
-        .valign(gtk::Align::End)
+        .valign(gtk::Align::Center)
         .margin_start(TOGGLE_LEFT + 2)
         .build();
     sidebar_toggle.add_css_class("rl-btn");

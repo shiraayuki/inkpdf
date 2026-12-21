@@ -65,10 +65,10 @@ const COMPONENTS: &str = "
   min-height: 48px;
 }
 .rl-topbar-side { }
-/* Sized and placed like the section buttons beside it (their 40x34 box,
-   2px above the bar's bottom edge), so the icons line up. */
+/* Sized like the section buttons beside it (their 40x34 box) and, like
+   their icons, in the middle of the bar's height. */
 button.rl-btn.rl-quiet.rl-sidebar-toggle,
-button.rl-btn.rl-quiet.rl-sidebar-toggle:checked { min-width: 40px; min-height: 34px; border-radius: 8px; margin-bottom: 2px; }
+button.rl-btn.rl-quiet.rl-sidebar-toggle:checked { min-width: 40px; min-height: 34px; border-radius: 8px; }
 button.rl-btn.rl-quiet.rl-sidebar-toggle { color: @rl_ink; }
 .rl-topbar-side.open { padding-right: 6px; }
 /* No padding on the left: the first tab's flare is the gap. */
@@ -191,11 +191,12 @@ button.rl-btn.rl-tab-close {
 
 /* The sidebar's section buttons stand in the top bar over it; like a
    document tab, the active one takes the panel's (the canvas's) color and
-   runs into it. */
+   runs into it. Their icons are in the middle of the bar's height (48px:
+   a 34px box 7px from the top). */
 .rl-rail-item button.rl-btn {
   min-width: 0;
   min-height: 0;
-  padding: 2px 2px 2px 2px;
+  padding: 2px 2px 7px 2px;
   border-radius: 10px 10px 0 0;
   color: @rl_ink;
 }
