@@ -491,6 +491,12 @@ struct Hold {
     /// Where (widget coordinates) and since when the pen has stayed.
     anchor: (f64, f64),
     since: Instant,
+    /// How many of the stroke's points were drawn before the rest, and
+    /// where (page-local) the pen came to rest: the shape is made of those
+    /// - not of the wandering while resting, nor of the smoothed points,
+    /// which trail the pen a little.
+    drawn: usize,
+    rest: (f64, f64),
     /// Whether this rest was already looked at for a shape.
     tried: bool,
     /// The shape the stroke has become, shown instead of it, and put on
@@ -499,8 +505,8 @@ struct Hold {
 }
 
 impl Hold {
-    fn new(anchor: (f64, f64)) -> Self {
-        Hold { anchor, since: Instant::now(), tried: false, shape: None }
+    fn new(anchor: (f64, f64), drawn: usize, rest: (f64, f64)) -> Self {
+        Hold { anchor, since: Instant::now(), drawn, rest, tried: false, shape: None }
     }
 }
 
@@ -5610,7 +5616,7 @@ impl Canvas {
                     let mut model = Box::new(PenModel::new((lx, ly)));
                     let fed = model.feed(ModelerInputEventType::Down, (lx, ly), 0.0, st.pressure);
                     let (points, pressures) = fed.into_iter().unzip();
-                    Draw::Stroke { page, points, pressures, pressured, color, width, model, marker, hold: Hold::new((x, y)) }
+                    Draw::Stroke { page, points, pressures, pressured, color, width, model, marker, hold: Hold::new((x, y), 0, (lx, ly)) }
                 }
                 Tool::Shape => {
                     // A shape starts on the grid; where it ends is free, so
@@ -5673,7 +5679,9 @@ impl Canvas {
             if !*alt {
                 // Like straightened lines, highlighter shapes stay off the grid.
                 let grid = (snap.enabled && !*marker).then_some(*snap);
-                hold.shape = recognize_shape(points, grid, page_size, *color, *width);
+                let mut drawn = points[..hold.drawn.min(points.len())].to_vec();
+                drawn.push(hold.rest);
+                hold.shape = recognize_shape(&drawn, grid, page_size, *color, *width);
                 if hold.shape.is_some() {
                     drop(st);
                     this.area.queue_draw();
@@ -5708,11 +5716,6 @@ impl Canvas {
                     && let Some(Draw::Stroke { points, pressures, model, hold, .. }) =
                         self.state.borrow_mut().draw_op.as_mut()
                 {
-                    // Moving on ends a rest. A shape, once made, stays: the
-                    // pen drifting as it is lifted must not undo it.
-                    if hold.shape.is_none() && (wx - hold.anchor.0).hypot(wy - hold.anchor.1) > HOLD_RADIUS {
-                        *hold = Hold::new((wx, wy));
-                    }
                     let raw = model.started.elapsed().as_secs_f64();
                     let time = model.cap_time(raw);
                     // The modeler requires strictly increasing timestamps.
@@ -5722,6 +5725,11 @@ impl Canvas {
                             pressures.push(p);
                         }
                         model.refresh_prediction();
+                    }
+                    // Moving on ends a rest. A shape, once made, stays: the
+                    // pen drifting as it is lifted must not undo it.
+                    if hold.shape.is_none() && (wx - hold.anchor.0).hypot(wy - hold.anchor.1) > HOLD_RADIUS {
+                        *hold = Hold::new((wx, wy), points.len(), (lx, ly));
                     }
                 }
             }
