@@ -92,7 +92,7 @@ button.rl-btn.rl-quiet.rl-sidebar-toggle { color: @rl_ink; }
    same height on both sides so their pages line up, in the canvas's color
    so the split view's tab runs into them. */
 .rl-beside { border-left: 1px solid @rl_line; background-color: @rl_desk; }
-.rl-split-head { background-color: @rl_desk; padding: 0 6px 0 14px; min-height: 40px; }
+.rl-split-head { background-color: @rl_desk; border-bottom: 1px solid @rl_line; padding: 0 6px 0 14px; min-height: 40px; }
 /* Square buttons, their icons as big as the rest of the UI's. */
 .rl-split-head button.rl-btn.rl-small { min-width: 34px; min-height: 34px; padding: 0; border-radius: 8px; }
 .rl-split-head button.rl-btn.rl-small image { -gtk-icon-size: 20px; }
