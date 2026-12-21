@@ -910,13 +910,22 @@ impl SettingsTab {
             let canvas = canvas.clone();
             switch_row("Perfect circles and squares", canvas.shape_regular(), move |on| canvas.set_shape_regular(on))
         };
-        let hold = {
+        // What a held stroke may become is shown rather than said, between
+        // the title and the switch.
+        let hold = gtk::Switch::builder().active(canvas.hold_shapes()).valign(gtk::Align::Center).build();
+        {
             let canvas = canvas.clone();
-            switch_row("Hold to draw shapes", canvas.hold_shapes(), move |on| canvas.set_hold_shapes(on))
-        };
-        hold.set_subtitle("Rest the pen at a stroke's end to make it a line, rectangle, ellipse or triangle");
+            hold.connect_active_notify(move |switch| canvas.set_hold_shapes(switch.is_active()));
+        }
+        let hold_row = adw::ActionRow::builder().title("Hold to draw").activatable_widget(&hold).build();
+        let held = held_shapes_strip();
+        held.set_tooltip_text(Some(
+            "Rest the pen at a stroke's end: it becomes a line, arrow, rectangle, ellipse, triangle or diamond",
+        ));
+        hold_row.add_suffix(&held);
+        hold_row.add_suffix(&hold);
         shapes.add(&regular);
-        shapes.add(&hold);
+        shapes.add(&hold_row);
         page.add(&shapes);
 
         // --- Keyboard shortcuts
@@ -1634,6 +1643,65 @@ impl PaperSection {
 
 /// A small live preview of a page pattern, drawn with the same code the
 /// canvas uses.
+/// Small drawings of the shapes a held stroke can become, in the text color.
+fn held_shapes_strip() -> gtk::Box {
+    const SIDE: i32 = 16;
+    let strip = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    strip.set_valign(gtk::Align::Center);
+    strip.set_margin_end(8);
+    let shapes: [fn(&cairo::Context, f64); 6] = [
+        // Line.
+        |c, s| {
+            c.move_to(1.5, s - 1.5);
+            c.line_to(s - 1.5, 1.5);
+        },
+        // Arrow.
+        |c, s| {
+            c.move_to(1.5, s - 1.5);
+            c.line_to(s - 1.5, 1.5);
+            c.move_to(s - 7.0, 1.5);
+            c.line_to(s - 1.5, 1.5);
+            c.line_to(s - 1.5, 7.0);
+        },
+        // Rectangle.
+        |c, s| c.rectangle(1.5, 3.5, s - 3.0, s - 7.0),
+        // Ellipse.
+        |c, s| {
+            let r = s / 2.0 - 1.5;
+            c.arc(s / 2.0, s / 2.0, r, 0.0, std::f64::consts::TAU);
+        },
+        // Triangle.
+        |c, s| {
+            c.move_to(s / 2.0, 1.5);
+            c.line_to(s - 1.5, s - 2.5);
+            c.line_to(1.5, s - 2.5);
+            c.close_path();
+        },
+        // Diamond.
+        |c, s| {
+            c.move_to(s / 2.0, 1.0);
+            c.line_to(s - 1.0, s / 2.0);
+            c.line_to(s / 2.0, s - 1.0);
+            c.line_to(1.0, s / 2.0);
+            c.close_path();
+        },
+    ];
+    for shape in shapes {
+        let area = gtk::DrawingArea::builder().content_width(SIDE).content_height(SIDE).build();
+        area.set_draw_func(move |area, c, w, _| {
+            let ink = area.color();
+            c.set_source_rgba(ink.red().into(), ink.green().into(), ink.blue().into(), ink.alpha().into());
+            c.set_line_width(1.5);
+            c.set_line_join(cairo::LineJoin::Round);
+            c.set_line_cap(cairo::LineCap::Round);
+            shape(c, f64::from(w));
+            let _ = c.stroke();
+        });
+        strip.append(&area);
+    }
+    strip
+}
+
 fn pattern_thumbnail(pattern: PagePattern) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::builder()
         .content_width(30)

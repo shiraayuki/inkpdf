@@ -494,9 +494,9 @@ struct Hold {
     anchor: (f64, f64),
     since: Instant,
     /// How many of the stroke's points were drawn before the rest, and
-    /// where (page-local) the pen came to rest: the shape is made of those
-    /// - not of the wandering while resting, nor of the smoothed points,
-    /// which trail the pen a little.
+    /// where (page-local) the pen came to rest: the shape is made of
+    /// those, not of the wandering while resting, nor of the smoothed
+    /// points, which trail the pen a little.
     drawn: usize,
     rest: (f64, f64),
     /// Whether this rest was already looked at for a shape.
