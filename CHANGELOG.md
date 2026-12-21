@@ -6,6 +6,10 @@ All notable changes to inkpdf. The format follows
 
 ## [Unreleased]
 
+### Added
+- Each tab keeps its place: switching back, or reopening tabs on start, shows the page it was
+  scrolled to.
+
 ## [0.1.1] - 2026-12-21
 
 ### Added

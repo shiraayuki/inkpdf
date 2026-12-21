@@ -14,7 +14,7 @@ use crate::engine::autosave::{self, AutosaveMeta};
 use crate::engine::document::{A4, Color, Document, FILE_EXTENSION, PagePattern};
 use crate::engine::pdf::PdfDocument;
 use crate::engine::storage;
-use crate::ui::canvas::{Caches, Canvas, Relative, SnapGrid};
+use crate::ui::canvas::{Caches, Canvas, Relative, SnapGrid, ViewPosition};
 use crate::ui::settings::{self, AppSettings, Session, SessionSplit, SessionTab};
 use crate::ui::shortcuts::{self, Command, Keymap};
 use crate::ui::tab_strip::TabStripLayout;
@@ -59,6 +59,8 @@ struct Tab {
     caches: Option<Caches>,
     /// Since when the tab is not shown (`None` while it is).
     hidden_at: Option<Instant>,
+    /// Where it was scrolled to when last shown.
+    view: ViewPosition,
 }
 
 /// The two documents of a split view (their tabs' `autosave_id`), which of
@@ -415,6 +417,7 @@ impl Tab {
             autosave_id: Uuid::new_v4(),
             autosaved_snapshot: None,
             caches: None,
+            view: ViewPosition::TOP,
             hidden_at: None,
         }
     }
@@ -877,15 +880,15 @@ impl WindowUi {
                 position.push(None);
                 continue;
             };
-            let zoom = if i == active {
-                self.canvas.zoom()
+            let (zoom, view) = if i == active {
+                (self.canvas.zoom(), self.canvas.view_position())
             } else if Some(i) == beside {
-                self.beside.canvas.zoom()
+                (self.beside.canvas.zoom(), self.beside.canvas.view_position())
             } else {
-                tab.zoom
+                (tab.zoom, tab.view)
             };
             position.push(Some(session.tabs.len()));
-            session.tabs.push(SessionTab { path, label: tab.label.clone(), zoom });
+            session.tabs.push(SessionTab { path, label: tab.label.clone(), zoom, view: Some(view) });
         }
         session.active = position.get(active).copied().flatten().unwrap_or(0);
         for split in self.splits.borrow().iter() {
@@ -922,6 +925,9 @@ impl WindowUi {
             }
             if tab.zoom.is_finite() && tab.zoom > 0.0 {
                 self.canvas.set_zoom(tab.zoom);
+            }
+            if let Some(view) = tab.view.filter(|v| v.y.is_finite() && v.x.is_finite()) {
+                self.canvas.set_view_position(view);
             }
             ids.push(Some(self.tab_id(idx)));
         }
@@ -1160,10 +1166,12 @@ impl WindowUi {
             self.put_back_beside();
         }
 
+        let view = self.canvas.view_position();
         if let Some((open, caches)) = self.canvas.take_open_document() {
             let zoom = self.canvas.zoom();
             let mut tabs = self.tabs.borrow_mut();
             let tab = &mut tabs[old_idx];
+            tab.view = view;
             tab.model = open.model;
             tab.pdf = open.pdf;
             tab.zoom = zoom;
@@ -1173,8 +1181,10 @@ impl WindowUi {
         }
 
         let (open, zoom, caches) = self.tabs.borrow_mut()[new_idx].take_for_canvas();
+        let view = self.tabs.borrow()[new_idx].view;
         self.active_tab.set(new_idx);
         self.canvas.set_open_document_with_caches(open, zoom, caches);
+        self.canvas.set_view_position(view);
         // The tab keeps its label: an opened PDF has no save path, but is
         // still named after its file.
         self.sync_title();
@@ -1233,7 +1243,9 @@ impl WindowUi {
             self.put_back_beside();
             if let Some(idx) = wanted.and_then(|id| self.index_of(id)) {
                 let (open, zoom, caches) = self.tabs.borrow_mut()[idx].take_for_canvas();
+                let view = self.tabs.borrow()[idx].view;
                 self.beside.canvas.set_open_document_with_caches(open, zoom, caches);
+                self.beside.canvas.set_view_position(view);
                 self.beside.tab.set(wanted);
                 if self.beside.match_zoom.is_active() {
                     self.beside.canvas.set_zoom(self.canvas.zoom());
@@ -1314,11 +1326,13 @@ impl WindowUi {
         let Some(id) = self.beside.tab.take() else {
             return;
         };
+        let view = self.beside.canvas.view_position();
         let Some((open, caches)) = self.beside.canvas.take_open_document() else {
             return;
         };
         let zoom = self.beside.canvas.zoom();
         if let Some(tab) = self.tabs.borrow_mut().iter_mut().find(|t| t.autosave_id == id) {
+            tab.view = view;
             // Only read in there: the tab's document is as it was.
             tab.pdf = open.pdf;
             tab.zoom = zoom;

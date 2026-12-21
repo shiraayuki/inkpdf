@@ -148,6 +148,9 @@ pub struct SessionTab {
     pub path: PathBuf,
     pub label: String,
     pub zoom: f64,
+    /// Where it was scrolled to (missing in sessions kept before 0.1.2).
+    #[serde(default)]
+    pub view: Option<crate::ui::canvas::ViewPosition>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

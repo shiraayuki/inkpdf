@@ -1155,6 +1155,9 @@ struct State {
     eraser_end: Option<Tool>,
     /// Whether the stylus's eraser was in use at the latest pointer event.
     eraser_held: bool,
+    /// A scroll position asked for (`set_view_position`) that the view
+    /// hasn't reached yet, because the layout hasn't caught up.
+    pending_view: Option<ViewPosition>,
     /// Whether the snap grid is drawn over the pages (on screen only).
     show_grid: bool,
     /// Rectangles and ellipses are drawn with equal sides: squares, circles.
@@ -1397,6 +1400,7 @@ impl Canvas {
             pressure: 1.0,
             eraser_end: None,
             eraser_held: false,
+            pending_view: None,
             touch_draws: false,
             live_zoom: None,
             presenting: None,
@@ -1635,6 +1639,12 @@ impl Canvas {
             });
         }
         {
+            // The middle of the view moves with its height too (a window
+            // still growing as it opens, say).
+            let this = self.clone();
+            self.root.vadjustment().connect_page_size_notify(move |_| this.recompute_current());
+        }
+        {
             let area = self.area.clone();
             self.root.hadjustment().connect_value_changed(move |_| area.queue_draw());
         }
@@ -1768,6 +1778,7 @@ impl Canvas {
             st.text_drag = None;
             st.selected = None;
             st.history = History::default();
+            st.pending_view = None;
             st.edit_baseline = None;
             st.draw_op = None;
             st.lasso_selected = None;
@@ -5060,6 +5071,65 @@ impl Canvas {
         }
     }
 
+    /// Where the view is scrolled to, in terms of the document: see
+    /// `ViewPosition`.
+    pub fn view_position(&self) -> ViewPosition {
+        let st = self.state.borrow();
+        if let Some(view) = st.pending_view {
+            return view;
+        }
+        let value = self.root.vadjustment().value();
+        let count = st.doc.as_ref().map_or(0, |d| d.pages.len());
+        let page = st.tops.iter().take(count).rposition(|&top| top <= value).unwrap_or(0);
+        let top = st.tops.get(page).copied().unwrap_or(0.0);
+        let zoom = if st.zoom > 0.0 { st.zoom } else { 1.0 };
+        ViewPosition { page, y: (value - top) / zoom, x: self.root.hadjustment().value() }
+    }
+
+    /// Scrolls back to `view` (from `view_position`). The scroll range
+    /// only grows with the next layout pass, so for a document just shown
+    /// this tries again shortly, unless the view was scrolled meanwhile.
+    pub fn set_view_position(&self, view: ViewPosition) {
+        let target = {
+            let st = self.state.borrow();
+            let count = st.doc.as_ref().map_or(0, |d| d.pages.len());
+            if count == 0 {
+                return;
+            }
+            st.tops.get(view.page.min(count - 1)).map_or(0.0, |&top| top + view.y * st.zoom)
+        };
+        let (hadj, vadj) = (self.root.hadjustment(), self.root.vadjustment());
+        let apply = move || {
+            vadj.set_value(target);
+            hadj.set_value(view.x);
+            (vadj.value(), hadj.value())
+        };
+        let got = Rc::new(Cell::new(apply()));
+        let reached = move |now: (f64, f64)| (now.0 - target).abs() < 0.5 && (now.1 - view.x).abs() < 0.5;
+        if reached(got.get()) {
+            return;
+        }
+        self.state.borrow_mut().pending_view = Some(view);
+        let epoch = self.state.borrow().doc_epoch;
+        for (n, delay) in [0, 60, 200].into_iter().enumerate() {
+            let (got, apply, root, state) = (got.clone(), apply.clone(), self.root.clone(), self.state.clone());
+            glib::timeout_add_local_once(std::time::Duration::from_millis(delay), move || {
+                if state.borrow().doc_epoch != epoch || state.borrow().pending_view != Some(view) {
+                    return;
+                }
+                let now = (root.vadjustment().value(), root.hadjustment().value());
+                // Scrolled meanwhile: that's where it is now.
+                let moved = now != got.get();
+                if !moved && !reached(now) {
+                    got.set(apply());
+                }
+                if moved || reached(got.get()) || n == 2 {
+                    state.borrow_mut().pending_view = None;
+                }
+            });
+        }
+    }
+
     /// Scrolls so that page `index` sits at the top of the viewport.
     pub fn scroll_to_page(&self, index: usize) {
         let top = {
@@ -6095,6 +6165,21 @@ impl State {
     fn render_zoom(&self) -> f64 {
         self.zoom * self.scale
     }
+}
+
+/// A scroll position that holds at any zoom: how far down page `page` the
+/// top of the view is (`y`, in points; negative in the gap above it), and
+/// the horizontal scroll position.
+#[derive(Clone, Copy, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub struct ViewPosition {
+    pub page: usize,
+    pub y: f64,
+    pub x: f64,
+}
+
+impl ViewPosition {
+    /// The top of the first page, with a little of the gap above it.
+    pub const TOP: ViewPosition = ViewPosition { page: 0, y: -PAGE_GAP, x: 0.0 };
 }
 
 /// What the canvas keeps for a document besides the document itself - its
