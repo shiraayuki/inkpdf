@@ -73,6 +73,8 @@ pub struct AppSettings {
     pub status_folded: bool,
     /// Whether the halves of a split view scroll together.
     pub match_scroll: bool,
+    /// Whether the halves of a split view zoom together.
+    pub match_zoom: bool,
 }
 
 impl Default for AppSettings {
@@ -115,6 +117,7 @@ impl Default for AppSettings {
             beside_share: 0.5,
             status_folded: false,
             match_scroll: false,
+            match_zoom: false,
         }
     }
 }

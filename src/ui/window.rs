@@ -61,23 +61,62 @@ struct Tab {
     hidden_at: Option<Instant>,
 }
 
-/// A split view: two documents side by side in one tab of the top bar. The
-/// left one is worked on in the main canvas; the right one is only read in
-/// (scrolling, zooming, copying its text) until the two are swapped. Each
-/// half has a bar with its document's name, so both start at the same
-/// height.
+/// The two documents of a split view (their tabs' `autosave_id`), which of
+/// them is worked on and the split view's name (its tab's label).
+#[derive(Clone)]
+struct Split {
+    left: Uuid,
+    right: Uuid,
+    edit_right: bool,
+    name: String,
+}
+
+impl Split {
+    fn has(&self, id: Uuid) -> bool {
+        self.left == id || self.right == id
+    }
+
+    /// The document worked on.
+    fn worked(&self) -> Uuid {
+        if self.edit_right { self.right } else { self.left }
+    }
+
+    /// The document read in.
+    fn read(&self) -> Uuid {
+        if self.edit_right { self.left } else { self.right }
+    }
+}
+
+/// A split view: two documents side by side in one tab of the top bar.
+/// One of them is worked on in the main canvas; the other is only read in
+/// (scrolling, zooming, copying its text) - which one can be changed
+/// without the two changing places. Each half has a bar with its
+/// document's name, so both start at the same height.
 struct Beside {
     canvas: Canvas,
-    /// The right half: its bar and the reading canvas.
+    /// The reading half: its bar and the reading canvas.
     pane: gtk::Box,
     title: gtk::Label,
-    /// The left half's bar, shown only while split.
+    /// The worked-on half's bar, shown only while split.
     main_head: gtk::Box,
     main_title: gtk::Label,
+    /// Where the controls of each bar go: the one on the worked-on half,
+    /// and the one on the reading half.
+    main_end: gtk::Box,
+    reader_end: gtk::Box,
+    /// The controls of the bar on the left (swap) and on the right (match
+    /// scroll, match zoom, close), whichever half is on that side.
+    left_controls: gtk::Box,
+    right_controls: gtk::Box,
+    /// "Work on this one", on the reading half's bar.
+    edit_here: gtk::Button,
     swap: gtk::Button,
     match_scroll: gtk::ToggleButton,
+    match_zoom: gtk::ToggleButton,
     close: gtk::Button,
     paned: gtk::Paned,
+    /// Whether the worked-on half is on the right.
+    flipped: Rc<Cell<bool>>,
     /// The tab shown there (its `autosave_id`), while one is.
     tab: Cell<Option<Uuid>>,
     /// The left half's share of the width.
@@ -93,7 +132,28 @@ struct Beside {
 impl Beside {
     /// Puts the halves where `share` says.
     fn place(&self) {
-        place_halves(&self.paned, &self.pane, &self.share, &self.placing);
+        place_halves(&self.paned, &self.pane, &self.share, &self.placing, self.flipped.get());
+    }
+
+    /// Puts the worked-on half on the right (`true`) or the left, with the
+    /// bar controls of each side where they belong.
+    fn set_flipped(&self, flipped: bool) {
+        if self.flipped.get() != flipped {
+            self.flipped.set(flipped);
+            // Right to left, the paned puts its first half (the worked-on
+            // one) on the right; the halves themselves stay left to right.
+            self.paned.set_direction(if flipped { gtk::TextDirection::Rtl } else { gtk::TextDirection::Ltr });
+            self.place();
+        }
+        let (left, right) = if flipped { (&self.reader_end, &self.main_end) } else { (&self.main_end, &self.reader_end) };
+        for (controls, end) in [(&self.left_controls, left), (&self.right_controls, right)] {
+            if controls.parent().as_ref() != Some(end.upcast_ref::<gtk::Widget>()) {
+                if let Some(parent) = controls.parent().and_downcast::<gtk::Box>() {
+                    parent.remove(controls);
+                }
+                end.append(controls);
+            }
+        }
     }
 }
 
@@ -151,12 +211,15 @@ impl ScrollLink {
     }
 }
 
-fn place_halves(paned: &gtk::Paned, pane: &gtk::Box, share: &Cell<f64>, placing: &Cell<bool>) {
-    // GTK keeps the position where both halves have their least room.
+fn place_halves(paned: &gtk::Paned, pane: &gtk::Box, share: &Cell<f64>, placing: &Cell<bool>, flipped: bool) {
+    // GTK keeps the position where both halves have their least room. The
+    // position is the first (worked-on) half's width, on the right when
+    // flipped; `share` is the left half's.
     let width = paned.width();
     if pane.is_visible() && width > 0 {
+        let first = if flipped { 1.0 - share.get() } else { share.get() };
         placing.set(true);
-        paned.set_position((f64::from(width) * share.get()).round() as i32);
+        paned.set_position((f64::from(width) * first).round() as i32);
         placing.set(false);
     }
 }
@@ -164,27 +227,44 @@ fn place_halves(paned: &gtk::Paned, pane: &gtk::Box, share: &Cell<f64>, placing:
 /// How far the halves of a split view can be moved apart (left share).
 const BESIDE_SHARES: (f64, f64) = (0.2, 0.8);
 
-/// The bar over a half of a split view: the document's name, then
-/// `buttons`.
-fn split_head(buttons: &[&gtk::Widget]) -> (gtk::Box, gtk::Label) {
+/// The bar over a half of a split view: the document's name, then `button`
+/// and room for more (the returned box).
+fn split_head(button: &gtk::Widget) -> (gtk::Box, gtk::Label, gtk::Box) {
     let title = gtk::Label::new(None);
     title.set_xalign(0.0);
     title.set_hexpand(true);
     title.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
     title.add_css_class("rl-split-title");
+    let end = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     let head = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     head.add_css_class("rl-split-head");
     head.append(&title);
-    for button in buttons {
-        button.set_valign(gtk::Align::Center);
-        head.append(*button);
-    }
-    (head, title)
+    button.set_valign(gtk::Align::Center);
+    head.append(button);
+    head.append(&end);
+    (head, title, end)
+}
+
+/// A square icon button for a split view's bar.
+fn split_button(icon: &str, tip: &str) -> gtk::Button {
+    let button = icon_button(icon, tip);
+    button.add_css_class("rl-small");
+    button.set_valign(gtk::Align::Center);
+    button
+}
+
+fn split_toggle(icon: &str, name: &str, tip: &str, active: bool) -> gtk::ToggleButton {
+    let toggle = gtk::ToggleButton::builder().icon_name(icon).tooltip_text(tip).focus_on_click(false).active(active).build();
+    toggle.add_css_class("rl-btn");
+    toggle.add_css_class("rl-small");
+    toggle.set_valign(gtk::Align::Center);
+    toggle.update_property(&[gtk::accessible::Property::Label(name)]);
+    toggle
 }
 
 /// Builds the split view around `main` (the canvas with its controls) with
 /// the reading half hidden; `share` is the left half's share of the width.
-fn build_beside(main: &gtk::Overlay, share: f64, match_scroll: bool) -> Rc<Beside> {
+fn build_beside(main: &gtk::Overlay, share: f64, match_scroll: bool, match_zoom: bool) -> Rc<Beside> {
     let canvas = Canvas::new_reader();
     let status = build_status_chip(&canvas);
     {
@@ -199,32 +279,40 @@ fn build_beside(main: &gtk::Overlay, share: f64, match_scroll: bool) -> Rc<Besid
     reader.set_hexpand(true);
     reader.set_vexpand(true);
 
-    let toggle = gtk::ToggleButton::builder()
-        .icon_name("inkpdf-match-scroll-symbolic")
-        .tooltip_text("Match scroll: both documents scroll together")
-        .focus_on_click(false)
-        .active(match_scroll)
-        .build();
-    toggle.add_css_class("rl-btn");
-    toggle.add_css_class("rl-small");
-    toggle.update_property(&[gtk::accessible::Property::Label("Match scroll")]);
-    let swap = icon_button("object-flip-horizontal-symbolic", "Swap sides");
-    swap.add_css_class("rl-small");
-    let close = icon_button("window-close-symbolic", "Close split view (both stay open in tabs)");
-    close.add_css_class("rl-small");
-    let (head, title) = split_head(&[toggle.upcast_ref(), close.upcast_ref()]);
+    let match_scroll =
+        split_toggle("inkpdf-match-scroll-symbolic", "Match scroll", "Match scroll: both documents scroll together", match_scroll);
+    let match_zoom =
+        split_toggle("inkpdf-match-zoom-symbolic", "Match zoom", "Match zoom: both documents at the same zoom", match_zoom);
+    let swap = split_button("inkpdf-swap-symbolic", "Swap sides");
+    let close = split_button("inkpdf-close-symbolic", "Close split view (both stay open in tabs)");
+    let left_controls = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    left_controls.append(&swap);
+    let right_controls = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    right_controls.append(&match_scroll);
+    right_controls.append(&match_zoom);
+    right_controls.append(&close);
 
+    // The pen marks the half that is worked on; on the other half it is
+    // the way to work on that one instead.
+    let editing = split_toggle("inkpdf-pen-symbolic", "Working on this document", "Working on this document", true);
+    editing.set_can_target(false);
+    let edit_here = split_button("inkpdf-pen-symbolic", "Work on this document");
+
+    let (head, title, reader_end) = split_head(edit_here.upcast_ref());
     let pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
     pane.add_css_class("rl-beside");
     pane.append(&head);
     pane.append(&reader);
     pane.set_visible(false);
 
-    let (main_head, main_title) = split_head(&[swap.upcast_ref()]);
+    let (main_head, main_title, main_end) = split_head(editing.upcast_ref());
     main_head.set_visible(false);
     let left = gtk::Box::new(gtk::Orientation::Vertical, 0);
     left.append(&main_head);
     left.append(main);
+    // Whichever side the paned puts them on, they read left to right.
+    left.set_direction(gtk::TextDirection::Ltr);
+    pane.set_direction(gtk::TextDirection::Ltr);
 
     let paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -238,6 +326,7 @@ fn build_beside(main: &gtk::Overlay, share: f64, match_scroll: bool) -> Rc<Besid
         .build();
     let share = Rc::new(Cell::new(share.clamp(BESIDE_SHARES.0, BESIDE_SHARES.1)));
     let placing = Rc::new(Cell::new(false));
+    let flipped = Rc::new(Cell::new(false));
     // A move while a button or finger is down is the user's dragging the
     // halves apart: kept, as a share of the width. Any other change of
     // width (the window, the sidebar: they change the largest position
@@ -260,38 +349,50 @@ fn build_beside(main: &gtk::Overlay, share: f64, match_scroll: bool) -> Rc<Besid
         paned.add_controller(presses);
     }
     {
-        let (pane, share, placing, pressed) = (pane.clone(), share.clone(), placing.clone(), pressed.clone());
+        let (pane, share, placing, pressed, flipped) =
+            (pane.clone(), share.clone(), placing.clone(), pressed.clone(), flipped.clone());
         paned.connect_max_position_notify(move |paned| {
             if !pressed.get() {
-                place_halves(paned, &pane, &share, &placing);
+                place_halves(paned, &pane, &share, &placing, flipped.get());
             }
         });
     }
     {
-        let (pane, share, placing) = (pane.clone(), share.clone(), placing.clone());
+        let (pane, share, placing, flipped) = (pane.clone(), share.clone(), placing.clone(), flipped.clone());
         paned.connect_position_notify(move |paned| {
             let width = paned.width();
             if pane.is_visible() && pressed.get() && !placing.get() && width > 0 {
-                share.set((f64::from(paned.position()) / f64::from(width)).clamp(BESIDE_SHARES.0, BESIDE_SHARES.1));
+                let first = f64::from(paned.position()) / f64::from(width);
+                let left = if flipped.get() { 1.0 - first } else { first };
+                share.set(left.clamp(BESIDE_SHARES.0, BESIDE_SHARES.1));
             }
         });
     }
-    Rc::new(Beside {
+    let beside = Rc::new(Beside {
         canvas,
         pane,
         title,
         main_head,
         main_title,
+        main_end,
+        reader_end,
+        left_controls,
+        right_controls,
+        edit_here,
         swap,
-        match_scroll: toggle,
+        match_scroll,
+        match_zoom,
         close,
         paned,
+        flipped,
         tab: Cell::new(None),
         share,
         placing,
         link: Rc::new(ScrollLink::default()),
         fold_status: status.set_folded.clone(),
-    })
+    });
+    beside.set_flipped(false);
+    beside
 }
 
 /// How long a tab may stay in the background before its PDF workers are
@@ -374,9 +475,10 @@ pub struct WindowUi {
     presenter: Rc<RefCell<Option<Action>>>,
     /// The split view's reading half.
     beside: Rc<Beside>,
-    /// The split views: the tabs (`autosave_id`) of the document worked on
-    /// and of the one read in.
-    splits: Rc<RefCell<Vec<(Uuid, Uuid)>>>,
+    /// The split views.
+    splits: Rc<RefCell<Vec<Split>>>,
+    /// How many split views were made, to number the next one's name.
+    splits_made: Rc<Cell<u32>>,
     search_bar: SearchBar,
     /// The keyboard shortcuts in force.
     keymap: Rc<RefCell<Keymap>>,
@@ -492,7 +594,7 @@ impl WindowUi {
     /// Brings the active tab's unsaved-changes dot in line with the document.
     fn refresh_dirty(&self) {
         let active = self.active_tab.get();
-        let read_half = self.split_of(self.tab_id(active)).and_then(|(_, b)| self.index_of(b));
+        let read_half = self.split_of(self.tab_id(active)).and_then(|split| self.index_of(split.read()));
         let dirty = self.tab_has_changes(active) || read_half.is_some_and(|r| self.tab_has_changes(r));
         if let Some(dot) = self.active_dot.borrow().as_ref() {
             dot.set_visible(dirty);
@@ -811,7 +913,14 @@ impl WindowUi {
         let Some(label) = self.tabs.borrow().get(idx).map(|t| t.label.clone()) else {
             return;
         };
-        let entry = gtk::Entry::builder().text(label.as_str()).width_chars(26).build();
+        self.name_popover(anchor, &label, move |ui, name| ui.rename_tab(idx, name));
+    }
+
+    /// A field under `anchor` to type a new name in, `current` to start
+    /// with; Enter hands it to `apply`.
+    fn name_popover(&self, anchor: &gtk::Box, current: &str, apply: impl Fn(&WindowUi, &str) + 'static) {
+        let apply = Rc::new(apply);
+        let entry = gtk::Entry::builder().text(current).width_chars(26).build();
         entry.add_css_class("rl-entry");
         entry.update_property(&[gtk::accessible::Property::Label("Tab name")]);
         let popover = gtk::Popover::builder().child(&entry).autohide(true).has_arrow(false).build();
@@ -826,8 +935,8 @@ impl WindowUi {
                 popover.popdown();
                 // Renaming rebuilds the tab strip, this popover's anchor
                 // included - so only once the popover is gone.
-                let ui = ui.clone();
-                glib::idle_add_local_once(move || ui.rename_tab(idx, &name));
+                let (ui, apply) = (ui.clone(), apply.clone());
+                glib::idle_add_local_once(move || apply(&ui, &name));
             });
         }
         popover.popup();
@@ -867,6 +976,7 @@ impl WindowUi {
             show_hidden: self.show_hidden.get(),
             beside_share: self.beside.share.get(),
             match_scroll: self.beside.match_scroll.is_active(),
+            match_zoom: self.beside.match_zoom.is_active(),
             status_folded: self.status_folded.get(),
             pen_color: self.canvas.pen_color(),
             pen_width: self.canvas.pen_width(),
@@ -986,24 +1096,23 @@ impl WindowUi {
         self.tabs.borrow().iter().position(|t| t.autosave_id == id)
     }
 
-    /// The split view (worked on, read) the tab `id` is part of, if any.
-    fn split_of(&self, id: Uuid) -> Option<(Uuid, Uuid)> {
-        self.splits.borrow().iter().copied().find(|&(a, b)| a == id || b == id)
+    /// The split view the tab `id` is part of, if any.
+    fn split_of(&self, id: Uuid) -> Option<Split> {
+        self.splits.borrow().iter().find(|split| split.has(id)).cloned()
     }
 
-    /// Whether tab `idx` is the reading half of a split view (it has no
-    /// tab of its own in the top bar then).
-    fn is_read_half(&self, idx: usize) -> bool {
-        let id = self.tab_id(idx);
-        self.splits.borrow().iter().any(|&(_, b)| b == id)
+    /// Changes the split view the tab `id` is part of, if any.
+    fn change_split(&self, id: Uuid, change: impl FnOnce(&mut Split)) {
+        if let Some(split) = self.splits.borrow_mut().iter_mut().find(|split| split.has(id)) {
+            change(split);
+        }
     }
 
-    /// The tab that stands for tab `idx` in the top bar: the worked-on half
-    /// of its split view, or itself.
+    /// The tab that stands for tab `idx`: the worked-on half of its split
+    /// view, or itself.
     fn shown_as(&self, idx: usize) -> usize {
-        let id = self.tab_id(idx);
-        match self.split_of(id) {
-            Some((left, _)) => self.index_of(left).unwrap_or(idx),
+        match self.split_of(self.tab_id(idx)) {
+            Some(split) => self.index_of(split.worked()).unwrap_or(idx),
             None => idx,
         }
     }
@@ -1011,14 +1120,16 @@ impl WindowUi {
     /// Takes the tab `id` out of its split view; the other half becomes a
     /// tab of its own again.
     fn unsplit(&self, id: Uuid) {
-        self.splits.borrow_mut().retain(|&(a, b)| a != id && b != id);
+        self.splits.borrow_mut().retain(|split| !split.has(id));
     }
 
     /// Brings the reading half in line with the active tab: shows the other
-    /// half of its split view, or hides the reading half if it has none.
+    /// half of its split view, on its side, or hides the reading half if
+    /// it has none.
     fn sync_beside(&self) {
         let active = self.tab_id(self.active_tab.get());
-        let wanted = self.splits.borrow().iter().find(|&&(a, _)| a == active).map(|&(_, b)| b);
+        let split = self.split_of(active).filter(|split| split.worked() == active);
+        let wanted = split.as_ref().map(Split::read);
         if self.beside.tab.get() != wanted {
             self.beside.link.pause(&self.canvas, &self.beside.canvas);
             self.put_back_beside();
@@ -1026,17 +1137,21 @@ impl WindowUi {
                 let (open, zoom, caches) = self.tabs.borrow_mut()[idx].take_for_canvas();
                 self.beside.canvas.set_open_document_with_caches(open, zoom, caches);
                 self.beside.tab.set(wanted);
+                if self.beside.match_zoom.is_active() {
+                    self.beside.canvas.set_zoom(self.canvas.zoom());
+                }
             }
         }
-        let split = self.beside.tab.get().is_some();
-        if split != self.beside.pane.is_visible() {
-            self.beside.pane.set_visible(split);
-            self.beside.main_head.set_visible(split);
+        self.beside.set_flipped(split.as_ref().is_some_and(|split| split.edit_right));
+        let shown = self.beside.tab.get().is_some();
+        if shown != self.beside.pane.is_visible() {
+            self.beside.pane.set_visible(shown);
+            self.beside.main_head.set_visible(shown);
             // The page and zoom chips are folded away while split, to keep
             // the halves clear; after, the main one is as it was.
-            (self.fold_status)(split || self.status_folded.get());
+            (self.fold_status)(shown || self.status_folded.get());
             (self.beside.fold_status)(true);
-            if split {
+            if shown {
                 self.beside.place();
                 // And once laid out with both halves, in case that changed the room.
                 let beside = self.beside.clone();
@@ -1070,7 +1185,9 @@ impl WindowUi {
         if let Some(active) = self.index_of(left) {
             self.active_tab.set(active);
         }
-        self.splits.borrow_mut().push((left, right));
+        let number = self.splits_made.get() + 1;
+        self.splits_made.set(number);
+        self.splits.borrow_mut().push(Split { left, right, edit_right: false, name: format!("Split View {number}") });
         self.sync_beside();
     }
 
@@ -1120,24 +1237,55 @@ impl WindowUi {
         self.sync_beside();
     }
 
-    /// Swaps the halves of the split view tab `idx` stands for: the
-    /// document read in is worked on, and the other one is read in.
+    /// Swaps the halves of the split view tab `idx` stands for: the two
+    /// documents change places, and the one now on the worked-on side is
+    /// worked on.
     fn swap_sides(&self, idx: usize) {
         let id = self.tab_id(idx);
-        let Some(at) = self.splits.borrow().iter().position(|&(a, b)| a == id || b == id) else {
+        self.change_split(id, |split| std::mem::swap(&mut split.left, &mut split.right));
+        self.follow_split(id);
+    }
+
+    /// Works on the other document of the split view tab `idx` stands for,
+    /// where it is: the halves' roles change, not their places.
+    fn edit_other_side(&self, idx: usize) {
+        let id = self.tab_id(idx);
+        self.change_split(id, |split| split.edit_right = !split.edit_right);
+        self.follow_split(id);
+    }
+
+    /// Brings the canvases in line with the split view of tab `id` after
+    /// which of its documents is worked on changed.
+    fn follow_split(&self, id: Uuid) {
+        let Some(split) = self.split_of(id) else {
             return;
         };
-        let (left, right) = self.splits.borrow()[at];
-        self.splits.borrow_mut()[at] = (right, left);
-        if self.tab_id(self.active_tab.get()) != left {
+        let active = self.tab_id(self.active_tab.get());
+        if !split.has(active) {
             self.rebuild_tab_bar();
             return;
         }
         self.beside.link.pause(&self.canvas, &self.beside.canvas);
         self.put_back_beside();
-        if let Some(idx) = self.index_of(right) {
-            self.switch_to_tab(idx);
+        match self.index_of(split.worked()) {
+            Some(idx) if split.worked() != active => self.switch_to_tab(idx),
+            _ => self.sync_beside(),
         }
+    }
+
+    /// Asks for a new name for the split view tab `idx` stands for.
+    fn rename_split_popover(&self, anchor: &gtk::Box, idx: usize) {
+        let id = self.tab_id(idx);
+        let Some(split) = self.split_of(id) else {
+            return;
+        };
+        self.name_popover(anchor, &split.name, move |ui, name| {
+            let name = name.trim();
+            if !name.is_empty() {
+                ui.change_split(id, |split| split.name = name.to_string());
+            }
+            ui.rebuild_tab_bar();
+        });
     }
 
     /// Stops the PDF workers of the tab `id` names and lets go of its caches
@@ -1166,7 +1314,7 @@ impl WindowUi {
         // The reading half first, so that it isn't brought into the canvas
         // when the other one goes.
         let ids: Vec<Uuid> = match self.split_of(id) {
-            Some((left, right)) => vec![right, left],
+            Some(split) => vec![split.read(), split.worked()],
             None => vec![id],
         };
         if ids.len() == 1 && self.tabs.borrow().len() <= 1 {
@@ -1271,25 +1419,31 @@ impl WindowUi {
             self.beside.main_title.set_text(&self.tabs.borrow()[active].label);
         }
         for i in 0..count {
-            if self.is_read_half(i) {
+            // A split view has one tab, where the first of its documents is.
+            let split = self.split_of(self.tab_id(i));
+            let other = split.as_ref().and_then(|split| {
+                let id = self.tab_id(i);
+                self.index_of(if split.left == id { split.right } else { split.left })
+            });
+            if other.is_some_and(|o| o < i) {
                 continue;
             }
-            let read_half = self.split_of(self.tab_id(i)).and_then(|(_, b)| self.index_of(b));
             let (label, path) = {
                 let tabs = self.tabs.borrow();
                 let name = |i: usize| tabs[i].save_path.clone().or_else(|| tabs[i].opened_from.clone());
-                match read_half {
-                    Some(r) => (
-                        format!("{}  |  {}", tabs[i].label, tabs[r].label),
+                match (&split, other) {
+                    (Some(split), Some(o)) => (
+                        split.name.clone(),
                         Some(
-                            [i, r]
+                            [i, o]
                                 .map(|i| name(i).map_or_else(|| tabs[i].label.clone(), |p| p.display().to_string()))
                                 .join("\n"),
                         ),
                     ),
-                    None => (tabs[i].label.clone(), tabs[i].save_path.as_ref().map(|p| p.display().to_string())),
+                    _ => (tabs[i].label.clone(), tabs[i].save_path.as_ref().map(|p| p.display().to_string())),
                 }
             };
+            let read_half = other;
 
             let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             dot.add_css_class("rl-dot");
@@ -1333,7 +1487,7 @@ impl WindowUi {
             chip.append(&flare("rl-flare-bl"));
             chip.append(&body);
             chip.append(&flare("rl-flare-br"));
-            if i == active {
+            if i == active || read_half == Some(active) {
                 chip.add_css_class("on");
                 *self.active_dot.borrow_mut() = Some(dot);
             }
@@ -1360,7 +1514,13 @@ impl WindowUi {
                     let closable = ui.tabs.borrow().len() > 1;
                     let items: Vec<MenuItem> = if read_half.is_some() {
                         let (ui2, ui3) = (ui.clone(), ui.clone());
+                        let rename = {
+                            let ui = ui.clone();
+                            let anchor = anchor.clone();
+                            move || ui.rename_split_popover(&anchor, i)
+                        };
                         vec![
+                            ("Rename…", true, Box::new(rename)),
                             ("Swap sides", true, Box::new(move || ui2.swap_sides(i))),
                             ("Close split view", true, Box::new(move || ui3.close_split(i))),
                             ("Close both", true, Box::new(close)),
@@ -1623,7 +1783,7 @@ pub fn build(app: &adw::Application) -> WindowUi {
     // The sidebar is attached once `ui` exists below (the file browser needs
     // it to open files). AdwOverlaySplitView owns the sidebar's width,
     // animation and collapsing instead of hand-rolled layout math.
-    let beside = build_beside(&overlay, saved.beside_share, saved.match_scroll);
+    let beside = build_beside(&overlay, saved.beside_share, saved.match_scroll, saved.match_zoom);
     let split_view = adw::OverlaySplitView::builder()
         .content(&beside.paned)
         .sidebar_position(gtk::PackType::Start)
@@ -1671,6 +1831,7 @@ pub fn build(app: &adw::Application) -> WindowUi {
         presenter: Rc::new(RefCell::new(None)),
         beside: beside.clone(),
         splits: Rc::new(RefCell::new(Vec::new())),
+        splits_made: Rc::new(Cell::new(0)),
         search_bar,
         keymap: Rc::new(RefCell::new(Keymap::with_changes(saved.shortcuts.clone()))),
         show_tool_keys: tool_ui.show_keys.clone(),
@@ -1736,6 +1897,31 @@ pub fn build(app: &adw::Application) -> WindowUi {
         let toggle = beside.match_scroll.clone();
         let pane = beside.pane.clone();
         beside.link.connect(&canvas, &beside.canvas, move || toggle.is_active() && pane.is_visible());
+    }
+    {
+        let ui = ui.clone();
+        beside.edit_here.connect_clicked(move |_| ui.edit_other_side(ui.active_tab.get()));
+    }
+    {
+        // Match zoom: either half zoomed, the other follows.
+        let busy = Rc::new(Cell::new(false));
+        for (from, to) in [(canvas.clone(), beside.canvas.clone()), (beside.canvas.clone(), canvas.clone())] {
+            let (busy, toggle, pane, from2) = (busy.clone(), beside.match_zoom.clone(), beside.pane.clone(), from.clone());
+            from.connect_zoomed(move || {
+                if toggle.is_active() && pane.is_visible() && !busy.get() {
+                    busy.set(true);
+                    to.set_zoom(from2.zoom());
+                    busy.set(false);
+                }
+            });
+        }
+        let ui2 = ui.clone();
+        beside.match_zoom.connect_toggled(move |toggle| {
+            if toggle.is_active() && ui2.beside.pane.is_visible() {
+                ui2.beside.canvas.set_zoom(ui2.canvas.zoom());
+            }
+            ui2.persist_settings();
+        });
     }
     {
         let split_view = split_view.clone();

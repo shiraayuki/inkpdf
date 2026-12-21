@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- a magnifier with an equals sign: both halves at the same zoom -->
+<svg xmlns="http://www.w3.org/2000/svg" height="16px" viewBox="0 0 16 16" width="16px"><g fill="#2e3436"><path fill-rule="evenodd" d="M 6.5 0.5 a 6 6 0 1 1 0 12 a 6 6 0 1 1 0 -12 z M 6.5 2.75 a 3.75 3.75 0 1 0 0 7.5 a 3.75 3.75 0 1 0 0 -7.5 z"/><path d="M 10.2 11.8 l 1.6 -1.6 l 3.9 3.9 l -1.6 1.6 z"/><rect x="4.25" y="4.9" width="4.5" height="1.3" rx="0.4"/><rect x="4.25" y="6.8" width="4.5" height="1.3" rx="0.4"/></g></svg>
