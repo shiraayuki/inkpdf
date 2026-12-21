@@ -10,6 +10,10 @@ All notable changes to inkpdf. The format follows
 - Each tab keeps its place: switching back, or reopening tabs on start, shows the page it was
   scrolled to.
 
+### Fixed
+- Markdown and LaTeX boxes no longer take on the plain text's color, font or bold/italic while
+  being typed, and the style shortcuts leave them alone.
+
 ## [0.1.1] - 2026-12-21
 
 ### Added

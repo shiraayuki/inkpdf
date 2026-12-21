@@ -2255,6 +2255,9 @@ impl Canvas {
     /// selected glyph already has it (then off), editor-style. Without a selection:
     /// flips it for newly typed characters.
     fn toggle_style(&self, get: impl Fn(&TextStyle) -> bool, set: impl Fn(&mut TextStyle, bool)) {
+        if self.editing_source() {
+            return;
+        }
         {
             let mut st = self.state.borrow_mut();
             let State { editing, text_style, .. } = &mut *st;
@@ -2279,6 +2282,9 @@ impl Canvas {
     /// all of it is highlighted already. Selection-only: with nothing
     /// selected this does nothing.
     pub fn toggle_highlight(&self, color: Color) {
+        if self.editing_source() {
+            return;
+        }
         {
             let mut st = self.state.borrow_mut();
             if let Some(ed) = st.editing.as_mut()
@@ -2292,16 +2298,31 @@ impl Canvas {
         self.area.queue_draw();
     }
 
-    /// Updates the current typing style and applies the same change to the selection.
+    /// Updates the current typing style and applies the same change to the
+    /// selection (of plain text: a Markdown or LaTeX box has no styles).
     fn apply_style(&self, f: impl Fn(&mut TextStyle)) {
         {
             let mut st = self.state.borrow_mut();
             f(&mut st.text_style);
-            if let Some(ed) = st.editing.as_mut() {
+            if let Some(ed) = st.editing.as_mut().filter(|ed| ed.kind == TextEditKind::Text) {
                 ed.style_selection(&f);
             }
         }
         self.area.queue_draw();
+    }
+
+    /// Whether a Markdown or LaTeX box is being typed in: its text is
+    /// source, rendered when done, so colors, fonts and inline styles
+    /// don't apply to it.
+    fn editing_source(&self) -> bool {
+        self.state.borrow().editing.as_ref().is_some_and(|ed| ed.kind != TextEditKind::Text)
+    }
+
+    /// The style newly typed characters get: the chosen one for plain text,
+    /// the plain default in a Markdown or LaTeX box (as its source is shown
+    /// when edited again).
+    fn typing_style(&self) -> TextStyle {
+        if self.editing_source() { TextStyle::default() } else { self.state.borrow().text_style.clone() }
     }
 
     pub fn select_touching(&self) -> bool {
@@ -3600,7 +3621,7 @@ impl Canvas {
                 return;
             };
             let text = text.replace("\r\n", "\n").replace('\r', "\n");
-            let style = this.state.borrow().text_style.clone();
+            let style = this.typing_style();
             this.edit_mut(move |ed| {
                 for ch in text.chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()) {
                     ed.insert(ch, style.clone());
@@ -3723,7 +3744,7 @@ impl Canvas {
                 if commits {
                     self.commit_editing();
                 } else {
-                    let style = self.state.borrow().text_style.clone();
+                    let style = self.typing_style();
                     self.edit_mut(move |ed| ed.insert('\n', style));
                 }
             }
@@ -3745,7 +3766,7 @@ impl Canvas {
             gdk::Key::v | gdk::Key::V if ctrl => self.paste_from_clipboard(),
             _ => match keyval.to_unicode() {
                 Some(ch) if !ch.is_control() => {
-                    let style = self.state.borrow().text_style.clone();
+                    let style = self.typing_style();
                     self.edit_mut(move |ed| ed.insert(ch, style));
                 }
                 _ => return glib::Propagation::Proceed,
