@@ -99,7 +99,7 @@ impl Default for AppSettings {
             snap_offset: 0.0,
             straighten_lines: true,
             pressure_enabled: false,
-            grow_pages: true,
+            grow_pages: false,
             touch_draws: false,
             show_grid: false,
             night_pages: false,

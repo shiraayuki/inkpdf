@@ -1237,9 +1237,8 @@ impl WindowUi {
     }
 }
 
-/// Builds and presents the main window. `browse`: start with the sidebar
-/// open on the file browser (a start without a file to open).
-pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
+/// Builds and presents the main window, its sidebar closed.
+pub fn build(app: &adw::Application) -> WindowUi {
     style::install();
 
     // Persisted tool defaults and the theme go onto the canvas before any
@@ -1429,7 +1428,7 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
         .bidirectional()
         .sync_create()
         .build();
-    split_view.set_show_sidebar(browse);
+    split_view.set_show_sidebar(false);
     {
         // The part of the top bar over the sidebar follows it. The sidebar
         // button moves along with the tool rail: over it in the canvas's
@@ -1455,7 +1454,7 @@ pub fn build(app: &adw::Application, browse: bool) -> WindowUi {
                 topbar_side.remove_css_class("open");
             }
         };
-        fit(browse);
+        fit(false);
         split_view.connect_show_sidebar_notify(move |split_view| fit(split_view.shows_sidebar()));
     }
     *ui.presenter.borrow_mut() =

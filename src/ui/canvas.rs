@@ -1380,7 +1380,7 @@ impl Canvas {
             snap: SnapGrid::default(),
             straighten: true,
             pressure_enabled: false,
-            grow_pages: true,
+            grow_pages: false,
             keymap: Keymap::default(),
             hover_edge: false,
             edge_drag: None,

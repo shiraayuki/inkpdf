@@ -36,13 +36,12 @@ pub fn run() -> gtk::glib::ExitCode {
         .build();
 
     app.connect_activate(|app| {
-        ui::window::build(app, true);
+        ui::window::build(app);
     });
 
     app.connect_open(|app, files, _hint| {
         let path = files.first().and_then(|file| file.path());
-        // With a file to work on, the file browser stays closed.
-        let ui = ui::window::build(app, path.is_none());
+        let ui = ui::window::build(app);
         if let Some(path) = path {
             ui.load_path(&path);
         }
