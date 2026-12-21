@@ -82,6 +82,8 @@ const ARROW_ANGLE: f64 = 0.5;
 /// How long the pen rests at a stroke's end before the stroke becomes a
 /// shape, and how far (widget pixels) it may drift meanwhile: a hand
 /// holding a pen "still" wanders a little.
+/// How far (widget px) a press may move and still be a tap.
+const TAP_SLOP: f64 = 4.0;
 const HOLD_DELAY: Duration = Duration::from_millis(500);
 const HOLD_RADIUS: f64 = 12.0;
 /// How often a stroke being drawn is checked for a resting pen.
@@ -541,6 +543,8 @@ enum Draw {
         width: f64,
         fill: ShapeFill,
         dash: LineStyle,
+        /// Whether the pointer has gone further from `origin` than a tap.
+        moved: bool,
     },
     /// Erasing: `baseline` is the page snapshot before this drag, recorded on commit
     /// if anything was actually removed.
@@ -5717,6 +5721,7 @@ impl Canvas {
                         width: st.shape_width,
                         fill: st.shape_fill,
                         dash: st.shape_dash,
+                        moved: false,
                     }
                 }
                 _ => Draw::Erase {
@@ -5826,8 +5831,10 @@ impl Canvas {
                         angle_steps: st.shift,
                         axis_lock: (st.snap.enabled && !st.alt).then(|| st.snap.size.clamp(6.0, 12.0)),
                     };
-                    if let Some(Draw::Shape { shape, origin, start, end, .. }) = st.draw_op.as_mut() {
+                    let slop = TAP_SLOP / st.zoom.max(0.01);
+                    if let Some(Draw::Shape { shape, origin, start, end, moved, .. }) = st.draw_op.as_mut() {
                         *end = constrain_shape_end(*shape, *origin, *start, pointer, rule, page_size);
+                        *moved |= (pointer.0 - origin.0).hypot(pointer.1 - origin.1) > slop;
                     }
                 }
             }
@@ -5976,7 +5983,16 @@ impl Canvas {
                     dash,
                 }));
             }
-            Draw::Shape { page, shape, start, end, color, width, fill, dash, .. } => {
+            Draw::Shape { page, shape, origin, start, end, color, width, fill, dash, moved } => {
+                // A tap (a press that barely moved) with a fill chosen
+                // fills the shape under it instead of drawing a new one.
+                if !moved
+                    && fill != ShapeFill::None
+                    && shape.closed()
+                    && self.fill_shape_at(page, origin, fill)
+                {
+                    return;
+                }
                 // Ignore accidental zero-size shapes.
                 if (start.0 - end.0).abs() < 1.0 && (start.1 - end.1).abs() < 1.0 {
                     return;
@@ -6005,6 +6021,29 @@ impl Canvas {
             }
         }
         self.area.queue_draw();
+    }
+
+    /// Fills the closed shape under the page point with `fill` (one step
+    /// to undo); false if there is none, or it is filled so already.
+    fn fill_shape_at(&self, page: usize, point: (f64, f64), fill: ShapeFill) -> bool {
+        let filled = {
+            let st = self.state.borrow();
+            st.doc.as_ref().and_then(|d| Some((d.pages.get(page)?, &d.layers))).and_then(|(p, layers)| {
+                filled_at(&p.annotations, layers, point, fill)
+            })
+        };
+        let Some(annotations) = filled else {
+            return false;
+        };
+        self.record_change();
+        let mut st = self.state.borrow_mut();
+        if let Some(p) = st.doc.as_mut().and_then(|d| d.pages.get_mut(page)) {
+            p.annotations = annotations;
+        }
+        st.cache.remove(&page);
+        drop(st);
+        self.area.queue_draw();
+        true
     }
 
     fn push_annotation(&self, page: usize, kind: AnnotationKind) {
@@ -9228,6 +9267,89 @@ fn draw_shape(c: &cairo::Context, s: &ShapeAnnotation) {
     c.set_dash(&[], 0.0);
 }
 
+/// A closed shape's area, in square points.
+fn shape_area(s: &ShapeAnnotation) -> f64 {
+    let (w, h) = ((s.x1 - s.x0).abs(), (s.y1 - s.y0).abs());
+    match s.shape {
+        ShapeKind::Rectangle => w * h,
+        ShapeKind::Ellipse => std::f64::consts::FRAC_PI_4 * w * h,
+        ShapeKind::Line | ShapeKind::Arrow => 0.0,
+        ShapeKind::Polygon => {
+            let corners = polygon_corners(s);
+            let twice: f64 = corners
+                .iter()
+                .zip(corners.iter().cycle().skip(1))
+                .map(|(a, b)| a.0 * b.1 - b.0 * a.1)
+                .sum();
+            twice.abs() / 2.0
+        }
+    }
+}
+
+/// The page's annotations with the closed shape under `point` filled with
+/// `fill`, or None if there is no such shape or it is filled so already.
+///
+/// Of shapes inside one another, the innermost one under the point is
+/// filled: the smallest. So that its fill hides nothing, it then moves
+/// below what overlaps it on its layer (strokes, text, the shapes inside
+/// it), but stays above filled shapes around it and pictures, which would
+/// otherwise hide it.
+fn filled_at(
+    annotations: &[Annotation],
+    layers: &[Layer],
+    point: (f64, f64),
+    fill: ShapeFill,
+) -> Option<Vec<Annotation>> {
+    let mut best: Option<(usize, f64)> = None;
+    for (i, a) in painted(layers, annotations) {
+        let AnnotationKind::Shape(s) = &a.kind else { continue };
+        if !layer_editable(layers, a.layer) || !s.shape.closed() || !inside_shape(s, point.0, point.1) {
+            continue;
+        }
+        // Painted bottom first: of equal ones, the topmost wins.
+        let area = shape_area(s);
+        if best.is_none_or(|(_, smallest)| area <= smallest) {
+            best = Some((i, area));
+        }
+    }
+    let (index, area) = best?;
+    let mut annotations = annotations.to_vec();
+    let mut picked = annotations.remove(index);
+    let AnnotationKind::Shape(s) = &mut picked.kind else { return None };
+    if s.fill == fill {
+        return None;
+    }
+    s.fill = fill;
+    let bounds = annotation_bounds(&picked.kind);
+    // Where it goes, as an index into the list without it.
+    let mut at = index;
+    let overlapping = annotations
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.layer == picked.layer && rects_intersect(annotation_bounds(&a.kind), bounds));
+    let (mut lowest_above, mut highest_below) = (None, None);
+    for (i, a) in overlapping {
+        let under = match &a.kind {
+            AnnotationKind::Image(_) => true,
+            AnnotationKind::Shape(other) => other.filled() && shape_area(other) > area,
+            _ => false,
+        };
+        if under {
+            highest_below = Some(i);
+        } else if lowest_above.is_none() {
+            lowest_above = Some(i);
+        }
+    }
+    if let Some(i) = lowest_above {
+        at = at.min(i);
+    }
+    if let Some(i) = highest_below {
+        at = at.max(i + 1);
+    }
+    annotations.insert(at, picked);
+    Some(annotations)
+}
+
 /// Whether the page point (px, py) lies inside a closed shape's outline.
 fn inside_shape(s: &ShapeAnnotation, px: f64, py: f64) -> bool {
     let (left, right) = (s.x0.min(s.x1), s.x0.max(s.x1));
@@ -10991,6 +11113,77 @@ mod tests {
         // Drawn right to left, it still runs right to left.
         let reversed: Vec<(f64, f64)> = wobbly.iter().rev().copied().collect();
         assert_eq!(straighten_stroke(&reversed, Some(grid), page), Some(vec![(250.0, 200.0), (50.0, 200.0)]));
+    }
+
+    #[test]
+    fn a_tap_fills_the_innermost_shape_and_keeps_what_is_inside_it_visible() {
+        let layer = Uuid::new_v4();
+        let layers = vec![Layer { id: layer, name: "Layer".into(), visible: true, locked: false }];
+        let shape = |kind, (x0, y0, x1, y1), fill| Annotation {
+            id: Uuid::new_v4(),
+            layer,
+            kind: AnnotationKind::Shape(ShapeAnnotation {
+                shape: kind,
+                x0,
+                y0,
+                x1,
+                y1,
+                color: Color::BLACK,
+                width: 2.0,
+                fill,
+                corners: Vec::new(),
+                dash: LineStyle::Solid,
+            }),
+        };
+        let fill_of = |a: &Annotation| match &a.kind {
+            AnnotationKind::Shape(s) => s.fill,
+            _ => unreachable!(),
+        };
+        // Written first, then a box drawn round it, a circle in the box,
+        // and a line across the box.
+        let note = Annotation {
+            id: Uuid::new_v4(),
+            layer,
+            kind: AnnotationKind::Stroke(StrokeAnnotation {
+                points: Arc::from([(20.0, 20.0), (40.0, 25.0)]),
+                color: Color::BLACK,
+                width: 2.0,
+                pressures: Arc::from([]),
+                dash: LineStyle::Solid,
+            }),
+        };
+        let boxed = shape(ShapeKind::Rectangle, (0.0, 0.0, 200.0, 200.0), ShapeFill::None);
+        let circle = shape(ShapeKind::Ellipse, (100.0, 100.0, 180.0, 180.0), ShapeFill::None);
+        let line = shape(ShapeKind::Line, (0.0, 0.0, 200.0, 200.0), ShapeFill::None);
+        let page = vec![note.clone(), boxed.clone(), circle.clone(), line.clone()];
+        let order = |list: &[Annotation]| list.iter().map(|a| a.id).collect::<Vec<_>>();
+
+        // In the circle: the circle, not the box round it; it goes under
+        // what crosses it (the box's outline is no fill to hide it).
+        let filled = filled_at(&page, &layers, (140.0, 140.0), ShapeFill::Solid).unwrap();
+        assert_eq!(order(&filled), [note.id, circle.id, boxed.id, line.id]);
+        assert_eq!(fill_of(&filled[1]), ShapeFill::Solid);
+        assert_eq!(fill_of(&filled[2]), ShapeFill::None);
+        // Once more the same: nothing to do.
+        assert!(filled_at(&filled, &layers, (140.0, 140.0), ShapeFill::Solid).is_none());
+
+        // In the box, beside the circle: the box, which goes under the
+        // writing in it, while the filled circle stays above it.
+        let both = filled_at(&filled, &layers, (60.0, 150.0), ShapeFill::Light).unwrap();
+        assert_eq!(order(&both), [boxed.id, note.id, circle.id, line.id]);
+        assert_eq!(fill_of(&both[0]), ShapeFill::Light);
+
+        // Filled the other way round, the circle moves up over the box.
+        let outer = filled_at(&page, &layers, (60.0, 150.0), ShapeFill::Solid).unwrap();
+        assert_eq!(order(&outer), [boxed.id, note.id, circle.id, line.id]);
+        let low = vec![circle.clone(), outer[0].clone(), note.clone(), line.clone()];
+        let inner = filled_at(&low, &layers, (140.0, 140.0), ShapeFill::Solid).unwrap();
+        assert_eq!(order(&inner), [boxed.id, circle.id, note.id, line.id]);
+
+        // Outside everything, and on a line: nothing.
+        assert!(filled_at(&page, &layers, (300.0, 300.0), ShapeFill::Solid).is_none());
+        let locked = vec![Layer { locked: true, ..layers[0].clone() }];
+        assert!(filled_at(&page, &locked, (140.0, 140.0), ShapeFill::Solid).is_none());
     }
 
     #[test]

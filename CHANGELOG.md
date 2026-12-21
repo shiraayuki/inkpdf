@@ -11,6 +11,8 @@ All notable changes to inkpdf. The format follows
   delete; new marks go on the chosen one, the selection can be moved to another, and hidden
   layers are left out of exported PDFs.
 - The shape tool draws arrows too.
+- With the shape tool and a fill chosen, a tap inside a shape fills it. Of shapes inside one
+  another the innermost is filled, and its fill goes under the writing and shapes on it.
 - Line styles for the pen and shapes: solid, dashed, dotted or dash-dot (in the tools' menus),
   with pen pressure too; a shape held from a pen stroke takes the pen's.
 - A partial eraser (in the eraser's menu, beside erasing whole strokes): it cuts away only
