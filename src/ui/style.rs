@@ -89,9 +89,10 @@ button.rl-btn.rl-quiet.rl-sidebar-toggle { color: @rl_ink; }
 .rl-night { filter: invert(1) hue-rotate(180deg); }
 .rl-night-desk { background-color: @rl_desk; }
 /* The split view: a bar with the document's name over either half, the
-   same height on both sides so their pages line up. */
+   same height on both sides so their pages line up, in the canvas's color
+   so the split view's tab runs into them. */
 .rl-beside { border-left: 1px solid @rl_line; background-color: @rl_desk; }
-.rl-split-head { background-color: @rl_chrome; border-bottom: 1px solid @rl_line; padding: 0 6px 0 14px; min-height: 40px; }
+.rl-split-head { background-color: @rl_desk; padding: 0 6px 0 14px; min-height: 40px; }
 .rl-split-title { font-weight: 600; }
 button.rl-btn.rl-small:checked { color: @rl_on_ink; }
 
