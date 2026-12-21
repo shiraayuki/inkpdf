@@ -135,6 +135,12 @@ pub fn build(ui: &WindowUi) -> Sidebar {
                 _ => {}
             }
         });
+        // Settings sits apart, at the bottom of the rail.
+        if name == "settings" {
+            let gap = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            gap.set_vexpand(true);
+            rail.append(&gap);
+        }
         rail.append(&item);
         tabs.push(button);
     }
