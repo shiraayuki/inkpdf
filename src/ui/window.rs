@@ -86,6 +86,8 @@ struct Beside {
     placing: Rc<Cell<bool>>,
     /// Keeps the halves scrolling together while "Match scroll" is on.
     link: Rc<ScrollLink>,
+    /// Folds the reading half's page and zoom chip away or brings it back.
+    fold_status: Rc<dyn Fn(bool)>,
 }
 
 impl Beside {
@@ -287,6 +289,7 @@ fn build_beside(main: &gtk::Overlay, share: f64, match_scroll: bool) -> Rc<Besid
         share,
         placing,
         link: Rc::new(ScrollLink::default()),
+        fold_status: status.set_folded.clone(),
     })
 }
 
@@ -378,8 +381,11 @@ pub struct WindowUi {
     keymap: Rc<RefCell<Keymap>>,
     /// Shows the shortcuts in force in the tool rail's tooltips.
     show_tool_keys: Rc<dyn Fn(&Keymap)>,
-    /// Whether the page and zoom chip is folded away.
+    /// Whether the page and zoom chip is folded away (as chosen; a split
+    /// view folds it for as long as it is shown).
     status_folded: Rc<Cell<bool>>,
+    /// Folds the page and zoom chip away or brings it back.
+    fold_status: Rc<dyn Fn(bool)>,
 }
 
 impl WindowUi {
@@ -1025,6 +1031,10 @@ impl WindowUi {
         if split != self.beside.pane.is_visible() {
             self.beside.pane.set_visible(split);
             self.beside.main_head.set_visible(split);
+            // The page and zoom chips are folded away while split, to keep
+            // the halves clear; after, the main one is as it was.
+            (self.fold_status)(split || self.status_folded.get());
+            (self.beside.fold_status)(true);
             if split {
                 self.beside.place();
                 // And once laid out with both halves, in case that changed the room.
@@ -1664,6 +1674,7 @@ pub fn build(app: &adw::Application) -> WindowUi {
         keymap: Rc::new(RefCell::new(Keymap::with_changes(saved.shortcuts.clone()))),
         show_tool_keys: tool_ui.show_keys.clone(),
         status_folded: Rc::new(Cell::new(saved.status_folded)),
+        fold_status: status.set_folded.clone(),
     };
 
     // Start on the first (blank) tab.
