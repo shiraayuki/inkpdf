@@ -1094,6 +1094,7 @@ impl WindowUi {
             shape_fill: self.canvas.shape_fill(),
             shape_dash: self.canvas.shape_dash(),
             eraser_width: self.canvas.eraser_width(),
+            eraser_partial: self.canvas.eraser_partial(),
             text_size: self.canvas.text_size(),
             text_color: self.canvas.text_color(),
             text_font: self.canvas.text_font(),
@@ -1789,6 +1790,7 @@ pub fn build(app: &adw::Application) -> WindowUi {
     canvas.set_shape_fill(saved.shape_fill);
     canvas.set_shape_dash(saved.shape_dash);
     canvas.set_eraser_width(saved.eraser_width);
+    canvas.set_eraser_partial(saved.eraser_partial);
     canvas.set_text_size(saved.text_size);
     canvas.set_text_color(saved.text_color);
     canvas.set_text_font(saved.text_font);

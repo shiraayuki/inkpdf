@@ -1035,6 +1035,15 @@ fn marker_page(canvas: &Canvas, palettes: &SharedPalettes, redraw_dots: &Rc<dyn 
 
 fn eraser_page(canvas: &Canvas) -> gtk::Box {
     let page = page_box();
+    let (modes, buttons) = {
+        let canvas = canvas.clone();
+        segmented(&["Whole stroke", "Partial"], usize::from(canvas.eraser_partial()), move |i| {
+            canvas.set_eraser_partial(i == 1)
+        })
+    };
+    buttons[0].set_tooltip_text(Some("Erase every stroke and shape the eraser touches, whole"));
+    buttons[1].set_tooltip_text(Some("Erase only what the eraser goes over; shapes become strokes"));
+    page.append(&modes);
     let canvas = canvas.clone();
     page.append(&slider("Size", (1.0, 40.0, 0.5), canvas.eraser_width(), move |size| {
         canvas.set_eraser_width(size);

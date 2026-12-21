@@ -13,6 +13,8 @@ All notable changes to inkpdf. The format follows
 - The shape tool draws arrows too.
 - Line styles for the pen and shapes: solid, dashed, dotted or dash-dot (in the tools' menus),
   with pen pressure too; a shape held from a pen stroke takes the pen's.
+- A partial eraser (in the eraser's menu, beside erasing whole strokes): it cuts away only
+  what it goes over; a shape it cuts becomes a stroke along its outline.
 - Each tab keeps its place: switching back, or reopening tabs on start, shows the page it was
   scrolled to.
 - Hold to draw shapes: rest the pen (or highlighter) at the end of a stroke for half a second

@@ -27,6 +27,8 @@ pub struct AppSettings {
     pub shape_fill: ShapeFill,
     pub shape_dash: LineStyle,
     pub eraser_width: f64,
+    /// Whether the eraser cuts away only what it touches.
+    pub eraser_partial: bool,
     pub text_size: f64,
     pub text_color: Color,
     pub text_font: String,
@@ -100,6 +102,7 @@ impl Default for AppSettings {
             shape_fill: ShapeFill::None,
             shape_dash: LineStyle::Solid,
             eraser_width: 10.0,
+            eraser_partial: false,
             text_size: 16.0,
             text_color: text_style.color,
             text_font: text_style.font,

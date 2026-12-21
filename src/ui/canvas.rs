@@ -1118,6 +1118,9 @@ struct State {
     shape_fill: ShapeFill,
     shape_dash: LineStyle,
     eraser_width: f64,
+    /// Whether the eraser cuts away only what it touches, rather than
+    /// taking whole strokes and shapes.
+    eraser_partial: bool,
     /// Ruling applied to newly inserted blank pages (and, when changed via
     /// `set_blank_pattern`/`set_pattern_spacing`, retroactively to the current
     /// blank page).
@@ -1434,6 +1437,7 @@ impl Canvas {
             shape_dash: LineStyle::Solid,
             shape_fill: ShapeFill::None,
             eraser_width: ERASER_WIDTH,
+            eraser_partial: false,
             blank_pattern: PagePattern::Plain,
             blank_pattern_spacing: DEFAULT_PATTERN_SPACING,
             lasso_selected: None,
@@ -2314,6 +2318,16 @@ impl Canvas {
 
     pub fn eraser_width(&self) -> f64 {
         self.state.borrow().eraser_width
+    }
+
+    /// Whether the eraser cuts strokes apart (shapes become strokes for
+    /// it) rather than taking them whole.
+    pub fn set_eraser_partial(&self, partial: bool) {
+        self.state.borrow_mut().eraser_partial = partial;
+    }
+
+    pub fn eraser_partial(&self) -> bool {
+        self.state.borrow().eraser_partial
     }
 
     /// Sets the font color: becomes the color for newly typed characters and, while
@@ -5849,6 +5863,7 @@ impl Canvas {
     fn erase_at(&self, page: usize, lx: f64, ly: f64) {
         let radius = self.state.borrow().eraser_width / 2.0;
         let mut st = self.state.borrow_mut();
+        let partial = st.eraser_partial;
         let State { doc, draw_op, cache, .. } = &mut *st;
         let Some(Document { pages, layers, .. }) = doc.as_mut() else {
             return;
@@ -5856,9 +5871,35 @@ impl Canvas {
         let Some(p) = pages.get_mut(page) else {
             return;
         };
-        let before = p.annotations.len();
-        p.annotations.retain(|a| !(layer_editable(layers, a.layer) && eraser_hits(&a.kind, lx, ly, radius)));
-        if p.annotations.len() != before {
+        let mut changed = false;
+        let mut kept = Vec::with_capacity(p.annotations.len());
+        for a in p.annotations.drain(..) {
+            // Cutting, only the line itself counts: a filled shape's inside
+            // has nothing to cut.
+            let hit = match &a.kind {
+                AnnotationKind::Shape(s) if partial => {
+                    point_near_polyline(&shape_polyline(s), s.shape.closed(), lx, ly, radius + s.width / 2.0)
+                }
+                kind => eraser_hits(kind, lx, ly, radius),
+            };
+            if !layer_editable(layers, a.layer) || !hit {
+                kept.push(a);
+                continue;
+            }
+            changed = true;
+            // Cut apart, the pieces take the annotation's place (and so
+            // its place in the stacking order).
+            if partial && let Some(stroke) = erasable_stroke(&a.kind) {
+                let pieces = erase_from_stroke(&stroke, (lx, ly), radius);
+                kept.extend(pieces.into_iter().map(|piece| Annotation {
+                    id: Uuid::new_v4(),
+                    layer: a.layer,
+                    kind: AnnotationKind::Stroke(piece),
+                }));
+            }
+        }
+        p.annotations = kept;
+        if changed {
             cache.remove(&page);
             if let Some(Draw::Erase { changed, .. }) = draw_op {
                 *changed = true;
@@ -9251,6 +9292,115 @@ fn eraser_hits(kind: &AnnotationKind, px: f64, py: f64, radius: f64) -> bool {
     }
 }
 
+/// What the partial eraser cuts from `kind`: a stroke as it is, a shape
+/// as a stroke along its outline; nothing for the rest (text, pictures),
+/// which the eraser leaves alone anyway.
+fn erasable_stroke(kind: &AnnotationKind) -> Option<StrokeAnnotation> {
+    match kind {
+        AnnotationKind::Stroke(s) => Some(s.clone()),
+        AnnotationKind::Shape(s) => {
+            let mut points = shape_polyline(s);
+            if s.shape == ShapeKind::Ellipse {
+                // Finer than for hit-testing: it is drawn from these now.
+                let (cx, cy) = ((s.x0 + s.x1) / 2.0, (s.y0 + s.y1) / 2.0);
+                let (rx, ry) = ((s.x1 - s.x0).abs() / 2.0, (s.y1 - s.y0).abs() / 2.0);
+                points = (0..96)
+                    .map(|i| {
+                        let a = i as f64 / 96.0 * std::f64::consts::TAU;
+                        (cx + rx * a.cos(), cy + ry * a.sin())
+                    })
+                    .collect();
+            }
+            if s.shape.closed() {
+                points.push(points[0]);
+            }
+            // Straight between corners: a spline through the corners
+            // alone would round them, so each side gets its own points.
+            let points = subdivide(&points, 2.0);
+            Some(StrokeAnnotation {
+                points: points.into(),
+                color: s.color,
+                width: s.width,
+                pressures: Arc::default(),
+                dash: s.dash,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `points` with points put in between so that none lies more than
+/// `step` from the next.
+fn subdivide(points: &[(f64, f64)], step: f64) -> Vec<(f64, f64)> {
+    subdivide_with(points, &[], step).0
+}
+
+/// `subdivide`, carrying `pressures` (one per point, or none) along.
+fn subdivide_with(points: &[(f64, f64)], pressures: &[f64], step: f64) -> (Vec<(f64, f64)>, Vec<f64>) {
+    let pressured = pressures.len() == points.len();
+    let (mut out, mut out_pressures) = (Vec::new(), Vec::new());
+    for i in 0..points.len() {
+        if i > 0 {
+            let (a, b) = (points[i - 1], points[i]);
+            let parts = ((b.0 - a.0).hypot(b.1 - a.1) / step).ceil().max(1.0) as usize;
+            for k in 1..parts {
+                let t = k as f64 / parts as f64;
+                out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+                if pressured {
+                    out_pressures.push(pressures[i - 1] + (pressures[i] - pressures[i - 1]) * t);
+                }
+            }
+        }
+        out.push(points[i]);
+        if pressured {
+            out_pressures.push(pressures[i]);
+        }
+    }
+    (out, out_pressures)
+}
+
+/// What is left of `stroke` once the eraser (a disc of `radius` at
+/// `center`) has gone over it: the runs of it the disc doesn't touch,
+/// each a stroke of its own. The stroke is first given points closely
+/// enough that the cut lands where the disc's edge is.
+fn erase_from_stroke(stroke: &StrokeAnnotation, center: (f64, f64), radius: f64) -> Vec<StrokeAnnotation> {
+    let (points, pressures) = subdivide_with(&stroke.points, &stroke.pressures, (radius / 3.0).max(0.5));
+    let reach = radius + stroke.width / 2.0;
+    let outside: Vec<bool> = points.iter().map(|p| (p.0 - center.0).hypot(p.1 - center.1) > reach).collect();
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut start = None;
+    for i in 0..=points.len() {
+        match (start, outside.get(i).copied().unwrap_or(false)) {
+            (None, true) => start = Some(i),
+            (Some(from), false) => {
+                runs.push(from..i);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    let piece = |indexes: Vec<usize>| StrokeAnnotation {
+        points: indexes.iter().map(|&i| points[i]).collect(),
+        pressures: if pressures.is_empty() { Arc::default() } else { indexes.iter().map(|&i| pressures[i]).collect() },
+        ..stroke.clone()
+    };
+    // A closed stroke (an outline) cut once is one piece, not two that
+    // meet where the loop began.
+    let closed = points.len() > 2 && points.first() == points.last();
+    let mut wrapped = None;
+    if closed && runs.len() >= 2 && runs[0].start == 0 && runs.last().is_some_and(|r| r.end == points.len()) {
+        let (first, last) = (runs.remove(0), runs.pop().unwrap());
+        wrapped = Some(last.chain(first.skip(1)).collect::<Vec<_>>());
+    }
+    // A lone point left over is a speck, not worth keeping.
+    wrapped
+        .into_iter()
+        .chain(runs.into_iter().map(|run| run.collect()))
+        .filter(|indexes: &Vec<usize>| indexes.len() >= 2)
+        .map(piece)
+        .collect()
+}
+
 /// A shape's outline sampled as a polyline (for hit-testing).
 fn shape_polyline(s: &ShapeAnnotation) -> Vec<(f64, f64)> {
     match s.shape {
@@ -10841,6 +10991,48 @@ mod tests {
         // Drawn right to left, it still runs right to left.
         let reversed: Vec<(f64, f64)> = wobbly.iter().rev().copied().collect();
         assert_eq!(straighten_stroke(&reversed, Some(grid), page), Some(vec![(250.0, 200.0), (50.0, 200.0)]));
+    }
+
+    #[test]
+    fn the_partial_eraser_cuts_strokes_and_turns_shapes_into_strokes() {
+        let line = StrokeAnnotation {
+            points: Arc::from([(0.0, 0.0), (100.0, 0.0)]),
+            color: Color::BLACK,
+            width: 2.0,
+            pressures: Arc::from([0.2, 1.0]),
+            dash: LineStyle::Dashed,
+        };
+        let pieces = erase_from_stroke(&line, (50.0, 0.0), 5.0);
+        assert_eq!(pieces.len(), 2);
+        let (left, right) = (&pieces[0], &pieces[1]);
+        assert!(left.points.last().unwrap().0 < 44.5 && left.points.last().unwrap().0 > 40.0, "{:?}", left.points.last());
+        assert!(right.points[0].0 > 55.5 && right.points[0].0 < 60.0);
+        assert_eq!(left.points.len(), left.pressures.len(), "pressures follow the points");
+        assert_eq!((left.dash, left.width), (LineStyle::Dashed, 2.0));
+        // At an end, one piece; across it all, none.
+        assert_eq!(erase_from_stroke(&line, (0.0, 0.0), 5.0).len(), 1);
+        assert!(erase_from_stroke(&line, (50.0, 0.0), 80.0).is_empty());
+
+        // A rectangle cut through one side: one stroke round the rest.
+        let rect = ShapeAnnotation {
+            shape: ShapeKind::Rectangle,
+            x0: 0.0,
+            y0: 0.0,
+            x1: 100.0,
+            y1: 50.0,
+            color: Color::BLACK,
+            width: 2.0,
+            fill: ShapeFill::None,
+            corners: Vec::new(),
+            dash: LineStyle::Solid,
+        };
+        let outline = erasable_stroke(&AnnotationKind::Shape(rect)).unwrap();
+        // Corners stay corners: points close together all the way round.
+        assert!(outline.points.windows(2).all(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1) <= 2.0 + 1e-9));
+        let pieces = erase_from_stroke(&outline, (50.0, 50.0), 5.0);
+        assert_eq!(pieces.len(), 1, "one cut leaves one stroke round the rest");
+        assert_eq!(pieces[0].points.first().unwrap().1, 50.0, "it starts and ends at the cut");
+        assert_eq!(erase_from_stroke(&pieces[0], (50.0, 0.0), 5.0).len(), 2);
     }
 
     /// How many of the pixels along y = 50 from x = 10 to 190 are inked
