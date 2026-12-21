@@ -71,6 +71,8 @@ pub struct AppSettings {
     pub beside_share: f64,
     /// Whether the page and zoom chip in the corner is folded away.
     pub status_folded: bool,
+    /// Whether the halves of a split view scroll together.
+    pub match_scroll: bool,
 }
 
 impl Default for AppSettings {
@@ -112,6 +114,7 @@ impl Default for AppSettings {
             show_hidden: false,
             beside_share: 0.5,
             status_folded: false,
+            match_scroll: false,
         }
     }
 }
