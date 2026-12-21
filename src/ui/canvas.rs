@@ -1755,13 +1755,17 @@ impl Canvas {
             for (_, (_, ticket)) in st.rendering.drain() {
                 ticket.cancel();
             }
-            // Renders kept at another zoom (or screen scale) would be the
-            // wrong size.
-            if let Some(caches) = caches.filter(|c| c.render_zoom == zoom * st.scale) {
-                st.cache = caches.cache;
-                st.page_texts = caches.page_texts;
-                st.search_texts = caches.search_texts;
-                st.outlines = caches.outlines;
+            if let Some(caches) = caches {
+                // Undo and redo go on where they left off.
+                st.history = caches.history;
+                // Renders kept at another zoom (or screen scale) would be
+                // the wrong size.
+                if caches.render_zoom == zoom * st.scale {
+                    st.cache = caches.cache;
+                    st.page_texts = caches.page_texts;
+                    st.search_texts = caches.search_texts;
+                    st.outlines = caches.outlines;
+                }
             }
             st.doc_epoch += 1;
         }
@@ -1851,6 +1855,7 @@ impl Canvas {
             page_texts: std::mem::take(&mut st.page_texts),
             search_texts: std::mem::take(&mut st.search_texts),
             outlines: std::mem::take(&mut st.outlines),
+            history: std::mem::take(&mut st.history),
         };
         Some((OpenDocument { model, pdf }, caches))
     }
@@ -6033,14 +6038,31 @@ impl State {
 }
 
 /// What the canvas keeps for a document besides the document itself - its
-/// pages' renders, PDF texts and contents - handed out with it when another
-/// one is shown (see `Canvas::take_open_document`), to show it again at once.
+/// pages' renders, PDF texts and contents, and its undo history - handed
+/// out with it when another one is shown (see `Canvas::take_open_document`),
+/// to show it again at once and undo from where it was.
 pub struct Caches {
     render_zoom: f64,
     cache: PageCache,
     page_texts: TextCache,
     search_texts: HashMap<(usize, usize), Rc<SearchText>>,
     outlines: HashMap<usize, Rc<Vec<OutlineEntry>>>,
+    history: History,
+}
+
+impl Caches {
+    /// Lets go of everything but the undo history (to free memory while
+    /// the document isn't shown).
+    pub fn history_only(self) -> Caches {
+        Caches {
+            render_zoom: 0.0,
+            cache: PageCache::default(),
+            page_texts: TextCache::default(),
+            search_texts: HashMap::new(),
+            outlines: HashMap::new(),
+            history: self.history,
+        }
+    }
 }
 
 /// What a frame left to do: show pages sharper next frame (`unsharp`),

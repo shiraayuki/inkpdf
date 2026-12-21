@@ -1299,7 +1299,8 @@ impl WindowUi {
                 && tab.hidden_at.is_some_and(|since| since.elapsed() >= TAB_IDLE)
             {
                 tab.pdf = None;
-                tab.caches = None;
+                // Its undo history stays.
+                tab.caches = tab.caches.take().map(Caches::history_only);
                 drop(tabs);
                 crate::ui::canvas::release_freed_memory();
             }
