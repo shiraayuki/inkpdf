@@ -1297,6 +1297,8 @@ pub struct Canvas {
     area: gtk::DrawingArea,
     state: Rc<RefCell<State>>,
     listeners: Listeners,
+    /// Callbacks run right after the zoom changed - see `connect_zoomed`.
+    zoom_listeners: Listeners,
 }
 
 impl Canvas {
@@ -1462,7 +1464,7 @@ impl Canvas {
             });
         }
 
-        let canvas = Self { root, area, state, listeners };
+        let canvas = Self { root, area, state, listeners, zoom_listeners: Rc::new(RefCell::new(Vec::new())) };
         canvas.attach_input();
         canvas
     }
@@ -1776,6 +1778,11 @@ impl Canvas {
     /// whatever it shows back from the canvas.
     pub fn connect_changed(&self, f: impl Fn() + 'static) {
         self.listeners.borrow_mut().push(Rc::new(f));
+    }
+
+    /// Runs `f` right after every change of the zoom (once a pinch ends).
+    pub fn connect_zoomed(&self, f: impl Fn() + 'static) {
+        self.zoom_listeners.borrow_mut().push(Rc::new(f));
     }
 
     /// Whether the document on the canvas differs from `other`. Unlike
@@ -2710,7 +2717,18 @@ impl Canvas {
     /// Zooms to `zoom` and scrolls so that `spot` (a page and a point on
     /// it, in points) shows at (`x`, `y`) in the visible area - in the same
     /// frame, so nothing jumps.
-    fn zoom_keeping(&self, zoom: f64, spot: Option<(usize, f64, f64)>, (x, y): (f64, f64)) {
+    fn zoom_keeping(&self, zoom: f64, spot: Option<(usize, f64, f64)>, at: (f64, f64)) {
+        let before = self.zoom();
+        self.zoom_keeping_quietly(zoom, spot, at);
+        if (self.zoom() - before).abs() >= f64::EPSILON {
+            let current: Vec<Rc<dyn Fn()>> = self.zoom_listeners.borrow().clone();
+            for f in current {
+                f();
+            }
+        }
+    }
+
+    fn zoom_keeping_quietly(&self, zoom: f64, spot: Option<(usize, f64, f64)>, (x, y): (f64, f64)) {
         // Presenting, the page is fitted to the view.
         if self.is_presenting() {
             return;
