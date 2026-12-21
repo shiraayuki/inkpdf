@@ -15,7 +15,8 @@ use uuid::Uuid;
 
 use crate::engine::OpenDocument;
 use crate::engine::document::{
-    A4, Annotation, AnnotationKind, Color, DEFAULT_PATTERN_SPACING, Document, ImageAnnotation, Margins,
+    A4, Annotation, AnnotationKind, Color, DEFAULT_PATTERN_SPACING, Document, ImageAnnotation, Layer, Margins,
+    layer_editable, layer_rank, painted,
     LatexAnnotation, MarkdownAnnotation, Page, PageKind, PagePattern, PdfSource, ShapeAnnotation, ShapeFill,
     ShapeKind, StrokeAnnotation, TextAnnotation, TextRun, TextStyle,
 };
@@ -119,6 +120,8 @@ struct TextEdit {
     id: Uuid,
     /// The annotation this edit replaces (restored if the edit is abandoned).
     original: Option<Annotation>,
+    /// The layer the box goes on (or stays on).
+    layer: Uuid,
     kind: TextEditKind,
     /// Where typed lines wrap, in points from the box's left edge: Markdown
     /// and LaTeX sources wrap at the page's right edge while being typed (the
@@ -565,6 +568,7 @@ struct Overlay<'a> {
     drawing: Option<&'a Draw>,
     lasso_selected: Option<&'a (usize, Vec<Uuid>)>,
     lasso_op: Option<&'a LassoOp>,
+    layers: &'a [Layer],
 }
 
 /// A search through the document's PDF text: the hits found so far and
@@ -1158,6 +1162,8 @@ struct State {
     /// A scroll position asked for (`set_view_position`) that the view
     /// hasn't reached yet, because the layout hasn't caught up.
     pending_view: Option<ViewPosition>,
+    /// The layer new marks go on (see `active_layer`).
+    active_layer: Uuid,
     /// Whether the snap grid is drawn over the pages (on screen only).
     show_grid: bool,
     /// Rectangles and ellipses are drawn with equal sides: squares, circles.
@@ -1401,6 +1407,7 @@ impl Canvas {
             eraser_end: None,
             eraser_held: false,
             pending_view: None,
+            active_layer: Uuid::nil(),
             touch_draws: false,
             live_zoom: None,
             presenting: None,
@@ -1779,6 +1786,8 @@ impl Canvas {
             st.selected = None;
             st.history = History::default();
             st.pending_view = None;
+            // Not one of its layers: the top one is active (see `active_layer`).
+            st.active_layer = Uuid::new_v4();
             st.edit_baseline = None;
             st.draw_op = None;
             st.lasso_selected = None;
@@ -1798,8 +1807,9 @@ impl Canvas {
                 ticket.cancel();
             }
             if let Some(caches) = caches {
-                // Undo and redo go on where they left off.
+                // Undo and redo go on where they left off, on the same layer.
                 st.history = caches.history;
+                st.active_layer = caches.active_layer;
                 // Renders kept at another zoom (or screen scale) would be
                 // the wrong size.
                 if caches.render_zoom == zoom * st.scale {
@@ -1927,6 +1937,7 @@ impl Canvas {
             search_texts: std::mem::take(&mut st.search_texts),
             outlines: std::mem::take(&mut st.outlines),
             history: std::mem::take(&mut st.history),
+            active_layer: st.active_layer,
         };
         Some((OpenDocument { model, pdf }, caches))
     }
@@ -2308,6 +2319,193 @@ impl Canvas {
                 ed.style_selection(&f);
             }
         }
+        self.area.queue_draw();
+    }
+
+    /// The document's layers, the first at the bottom.
+    pub fn layers(&self) -> Vec<Layer> {
+        self.state.borrow().doc.as_ref().map(|d| d.layers.clone()).unwrap_or_default()
+    }
+
+    /// The layer new marks go on: the one chosen, or the top one if that
+    /// isn't there (a document just opened).
+    pub fn active_layer(&self) -> Uuid {
+        let st = self.state.borrow();
+        let Some(doc) = st.doc.as_ref() else {
+            return Uuid::nil();
+        };
+        if doc.layers.iter().any(|l| l.id == st.active_layer) {
+            st.active_layer
+        } else {
+            doc.layers.last().map_or(Uuid::nil(), |l| l.id)
+        }
+    }
+
+    /// The active layer, if marks can go on it (shown and not locked).
+    fn drawing_layer(&self) -> Option<Uuid> {
+        let id = self.active_layer();
+        let st = self.state.borrow();
+        layer_editable(&st.doc.as_ref()?.layers, id).then_some(id)
+    }
+
+    pub fn set_active_layer(&self, id: Uuid) {
+        self.state.borrow_mut().active_layer = id;
+        self.layers_changed(false);
+    }
+
+    /// Adds a layer above the others and makes it the active one.
+    pub fn add_layer(&self) -> Uuid {
+        let id = Uuid::new_v4();
+        {
+            let mut st = self.state.borrow_mut();
+            let Some(doc) = st.doc.as_mut() else {
+                return id;
+            };
+            let taken = |n: usize| doc.layers.iter().any(|l| l.name == format!("Layer {n}"));
+            let n = (doc.layers.len() + 1..).find(|&n| !taken(n)).unwrap_or(1);
+            doc.layers.push(Layer { id, name: format!("Layer {n}"), visible: true, locked: false });
+            st.active_layer = id;
+        }
+        self.layers_changed(false);
+        id
+    }
+
+    /// Changes the layer `id` (its name, visibility or lock) with `f`.
+    pub fn change_layer(&self, id: Uuid, f: impl FnOnce(&mut Layer)) {
+        let shows_differently = {
+            let mut st = self.state.borrow_mut();
+            let Some(layer) = st.doc.as_mut().and_then(|d| d.layers.iter_mut().find(|l| l.id == id)) else {
+                return;
+            };
+            let visible = layer.visible;
+            f(layer);
+            layer.visible != visible
+        };
+        self.layers_changed(shows_differently);
+    }
+
+    /// Moves the layer `id` one up (over the next) or down.
+    pub fn move_layer(&self, id: Uuid, up: bool) {
+        {
+            let mut st = self.state.borrow_mut();
+            let Some(doc) = st.doc.as_mut() else {
+                return;
+            };
+            let Some(i) = doc.layers.iter().position(|l| l.id == id) else {
+                return;
+            };
+            let j = if up { i + 1 } else { i.wrapping_sub(1) };
+            if j >= doc.layers.len() {
+                return;
+            }
+            doc.layers.swap(i, j);
+        }
+        self.layers_changed(true);
+    }
+
+    /// How many marks are on layer `id`.
+    pub fn layer_mark_count(&self, id: Uuid) -> usize {
+        let st = self.state.borrow();
+        let Some(doc) = st.doc.as_ref() else {
+            return 0;
+        };
+        let rank = layer_rank(&doc.layers, id);
+        doc.pages.iter().flat_map(|p| &p.annotations).filter(|a| layer_rank(&doc.layers, a.layer) == rank).count()
+    }
+
+    /// Deletes the layer `id` with its marks (the marks can be brought back
+    /// with Undo, onto the first layer); the last layer stays.
+    pub fn delete_layer(&self, id: Uuid) {
+        self.commit_editing();
+        {
+            let mut st = self.state.borrow_mut();
+            let Some(doc) = st.doc.as_mut() else {
+                return;
+            };
+            if doc.layers.len() < 2 || !doc.layers.iter().any(|l| l.id == id) {
+                return;
+            }
+            let rank = layer_rank(&doc.layers, id);
+            let has_marks = doc.pages.iter().flat_map(|p| &p.annotations).any(|a| layer_rank(&doc.layers, a.layer) == rank);
+            let snapshot = has_marks.then(|| doc.pages.clone());
+            let layers = doc.layers.clone();
+            for page in &mut doc.pages {
+                page.annotations.retain(|a| layer_rank(&layers, a.layer) != rank);
+            }
+            doc.layers.retain(|l| l.id != id);
+            if let Some(snapshot) = snapshot {
+                st.history.record(snapshot);
+            }
+        }
+        self.layers_changed(true);
+    }
+
+    /// Whether there is a selection to move to another layer.
+    pub fn has_selection(&self) -> bool {
+        let st = self.state.borrow();
+        st.selected.is_some() || st.lasso_selected.is_some()
+    }
+
+    /// Moves the selected marks onto the layer `id` (one undo step).
+    pub fn move_selection_to_layer(&self, id: Uuid) {
+        self.commit_editing();
+        {
+            let mut st = self.state.borrow_mut();
+            let (page, ids): (usize, Vec<Uuid>) = match (&st.lasso_selected, st.selected) {
+                (Some((page, ids)), _) => (*page, ids.clone()),
+                (None, Some((page, id))) => (page, vec![id]),
+                (None, None) => return,
+            };
+            let Some(doc) = st.doc.as_mut() else {
+                return;
+            };
+            if !doc.layers.iter().any(|l| l.id == id) {
+                return;
+            }
+            let snapshot = doc.pages.clone();
+            let mut moved = false;
+            if let Some(p) = doc.pages.get_mut(page) {
+                for a in p.annotations.iter_mut().filter(|a| ids.contains(&a.id) && a.layer != id) {
+                    a.layer = id;
+                    moved = true;
+                }
+            }
+            if moved {
+                st.history.record(snapshot);
+            }
+        }
+        self.layers_changed(true);
+    }
+
+    /// After the layers changed: a selection on a layer that can't be
+    /// changed now is let go, and if what is shown changed (`redraw`), the
+    /// pages and their thumbnails are put together again.
+    fn layers_changed(&self, redraw: bool) {
+        {
+            let mut st = self.state.borrow_mut();
+            let State { doc, selected, lasso_selected, lasso_op, cache, doc_epoch, .. } = &mut *st;
+            if let Some(doc) = doc.as_ref() {
+                let editable = |page: usize, id: Uuid| {
+                    doc.pages
+                        .get(page)
+                        .and_then(|p| p.annotations.iter().find(|a| a.id == id))
+                        .is_some_and(|a| layer_editable(&doc.layers, a.layer))
+                };
+                if selected.is_some_and(|(page, id)| !editable(page, id)) {
+                    *selected = None;
+                }
+                if lasso_selected.as_ref().is_some_and(|(page, ids)| !ids.iter().all(|id| editable(*page, *id))) {
+                    *lasso_selected = None;
+                    *lasso_op = None;
+                }
+            }
+            if redraw {
+                cache.clear();
+                // Thumbnails follow the epoch.
+                *doc_epoch += 1;
+            }
+        }
+        self.update_cursor();
         self.area.queue_draw();
     }
 
@@ -3301,7 +3499,7 @@ impl Canvas {
         let (page, lx, ly) = self.page_hit(x, y)?;
         let st = self.state.borrow();
         let doc = st.doc.as_ref()?;
-        let index = annotation_at(doc.pages.get(page)?, lx, ly)?;
+        let index = annotation_at(doc.pages.get(page)?, &doc.layers, lx, ly)?;
         Some((page, index))
     }
 
@@ -3487,6 +3685,9 @@ impl Canvas {
     }
 
     fn start_new_edit(&self, page: usize, lx: f64, ly: f64, kind: TextEditKind) {
+        let Some(layer) = self.drawing_layer() else {
+            return;
+        };
         self.begin_edit_session();
         {
             let mut st = self.state.borrow_mut();
@@ -3513,6 +3714,7 @@ impl Canvas {
                 anchor: None,
                 id: Uuid::new_v4(),
                 original: None,
+                layer,
                 kind,
                 wrap,
             });
@@ -3562,6 +3764,7 @@ impl Canvas {
                 cursor,
                 anchor: None,
                 id,
+                layer: annotation.layer,
                 original: Some(annotation),
                 kind,
                 wrap,
@@ -3812,7 +4015,7 @@ impl Canvas {
                 let (bx, _, bw, _) = annotation_bounds(&kind);
                 let over = (bx + bw + EDIT_EDGE_GAP - page.width).min(bx);
                 let kind = if over > 0.0 { translate_annotation(&kind, -over, 0.0) } else { kind };
-                page.annotations.push(Annotation { id: ed.id, kind });
+                page.annotations.push(Annotation { id: ed.id, layer: ed.layer, kind });
             }
             st.cache.remove(&ed.page);
             // Record the session as one undo entry, but only if it changed the pages.
@@ -4088,8 +4291,11 @@ impl Canvas {
         };
         let hit = {
             let st = self.state.borrow();
-            st.doc.as_ref().and_then(|doc| doc.pages.get(page)).and_then(|p| {
-                p.annotations.iter().enumerate().rev().find_map(|(index, a)| {
+            st.doc.as_ref().and_then(|doc| doc.pages.get(page).map(|p| (doc, p))).and_then(|(doc, p)| {
+                painted(&doc.layers, &p.annotations).into_iter().rev().find_map(|(index, a)| {
+                    if !layer_editable(&doc.layers, a.layer) {
+                        return None;
+                    }
                     // Only kinds with a meaningful uniform scale are resizable;
                     // for images the factor works on width/height directly, so
                     // `orig_size` is unused (0.0).
@@ -4398,10 +4604,11 @@ impl Canvas {
                 let ids: Vec<Uuid> = st
                     .doc
                     .as_ref()
-                    .and_then(|d| d.pages.get(page))
-                    .map(|p| {
+                    .and_then(|d| d.pages.get(page).map(|p| (d, p)))
+                    .map(|(d, p)| {
                         p.annotations
                             .iter()
+                            .filter(|a| layer_editable(&d.layers, a.layer))
                             .filter(|a| {
                                 let bounds = annotation_bounds(&a.kind);
                                 if touching { rects_intersect(bounds, rect) } else { rect_contains(rect, bounds) }
@@ -4420,10 +4627,11 @@ impl Canvas {
                 let ids: Vec<Uuid> = st
                     .doc
                     .as_ref()
-                    .and_then(|d| d.pages.get(page))
-                    .map(|p| {
+                    .and_then(|d| d.pages.get(page).map(|p| (d, p)))
+                    .map(|(d, p)| {
                         p.annotations
                             .iter()
+                            .filter(|a| layer_editable(&d.layers, a.layer))
                             .filter(|a| polygon_selects(&points, annotation_bounds(&a.kind), touching))
                             .map(|a| a.id)
                             .collect()
@@ -5222,9 +5430,10 @@ impl Canvas {
                 None => None,
             };
             let st = canvas.state.borrow();
-            let page = st.doc.as_ref()?.pages.get(index)?;
+            let doc = st.doc.as_ref()?;
+            let page = doc.pages.get(index)?;
             if BackgroundKey::of(page, width, height) == key {
-                let surface = with_annotations(&compose_background(page, zoom, width, height, raster)?, page, zoom)?;
+                let surface = with_annotations(&compose_background(page, zoom, width, height, raster)?, page, &doc.layers, zoom)?;
                 return Some((page.clone(), surface));
             }
             // The page changed under the render (turned, resized): drawn
@@ -5247,7 +5456,7 @@ impl Canvas {
         let zoom = width as f64 / page.width;
         let height = (page.height * zoom).ceil() as i32;
         let mut scratch = PageCache::default();
-        page_surface(st.pdf.as_ref(), &mut scratch, index, page, zoom, width, height)
+        page_surface(st.pdf.as_ref(), &mut scratch, index, page, &st.doc.as_ref()?.layers, zoom, width, height)
     }
 
     /// Which shape a new Lasso-tool drag builds (rectangle marquee or freeform).
@@ -5332,6 +5541,11 @@ impl Canvas {
         let Some((page, lx, ly)) = self.page_hit(x, y) else {
             return;
         };
+        // Nothing is drawn on a hidden or locked layer (the eraser works
+        // across the layers it may change).
+        if tool != Tool::Eraser && self.drawing_layer().is_none() {
+            return;
+        }
         {
             let mut st = self.state.borrow_mut();
             st.draw_origin = (x, y);
@@ -5467,11 +5681,14 @@ impl Canvas {
         let radius = self.state.borrow().eraser_width / 2.0;
         let mut st = self.state.borrow_mut();
         let State { doc, draw_op, cache, .. } = &mut *st;
-        let Some(p) = doc.as_mut().and_then(|d| d.pages.get_mut(page)) else {
+        let Some(Document { pages, layers, .. }) = doc.as_mut() else {
+            return;
+        };
+        let Some(p) = pages.get_mut(page) else {
             return;
         };
         let before = p.annotations.len();
-        p.annotations.retain(|a| !eraser_hits(&a.kind, lx, ly, radius));
+        p.annotations.retain(|a| !(layer_editable(layers, a.layer) && eraser_hits(&a.kind, lx, ly, radius)));
         if p.annotations.len() != before {
             cache.remove(&page);
             if let Some(Draw::Erase { changed, .. }) = draw_op {
@@ -5571,18 +5788,26 @@ impl Canvas {
     }
 
     fn push_annotation(&self, page: usize, kind: AnnotationKind) {
+        let Some(layer) = self.drawing_layer() else {
+            return;
+        };
         let mut st = self.state.borrow_mut();
         let zoom = st.render_zoom();
         let State { doc, cache, .. } = &mut *st;
-        let Some(p) = doc.as_mut().and_then(|d| d.pages.get_mut(page)) else {
+        let Some(Document { pages, layers, .. }) = doc.as_mut() else {
+            return;
+        };
+        // Drawn over the page's render only if nothing shown is above it.
+        let on_top = layers.iter().skip(layer_rank(layers, layer) + 1).all(|l| !l.visible);
+        let Some(p) = pages.get_mut(page) else {
             return;
         };
         // Drawn onto the page's render as it is, if it has one of the
         // right size; else the page is put together again.
-        if !cache.draw_onto(page, page_pixels(p, zoom), zoom, &kind) {
+        if !(on_top && cache.draw_onto(page, page_pixels(p, zoom), zoom, &kind)) {
             cache.remove(&page);
         }
-        p.annotations.push(Annotation { id: Uuid::new_v4(), kind });
+        p.annotations.push(Annotation { id: Uuid::new_v4(), layer, kind });
     }
 
     /// Inserts encoded image bytes (PNG/JPEG/... kept verbatim) as a new
@@ -6015,8 +6240,12 @@ fn arrange(annotations: &mut Vec<Annotation>, ids: &[Uuid], to_front: bool) {
 
 /// Topmost annotation (any kind) whose bounding box contains the page-local
 /// point (in points).
-fn annotation_at(page: &Page, lx: f64, ly: f64) -> Option<usize> {
-    for (i, annotation) in page.annotations.iter().enumerate().rev() {
+/// Marks on hidden or locked layers can't be hit.
+fn annotation_at(page: &Page, layers: &[Layer], lx: f64, ly: f64) -> Option<usize> {
+    for (i, annotation) in painted(layers, &page.annotations).into_iter().rev() {
+        if !layer_editable(layers, annotation.layer) {
+            continue;
+        }
         let (x, y, w, h) = annotation_bounds(&annotation.kind);
         if lx >= x && lx <= x + w && ly >= y && ly <= y + h {
             return Some(i);
@@ -6214,6 +6443,7 @@ pub struct Caches {
     search_texts: HashMap<(usize, usize), Rc<SearchText>>,
     outlines: HashMap<usize, Rc<Vec<OutlineEntry>>>,
     history: History,
+    active_layer: Uuid,
 }
 
 impl Caches {
@@ -6227,6 +6457,7 @@ impl Caches {
             search_texts: HashMap::new(),
             outlines: HashMap::new(),
             history: self.history,
+            active_layer: self.active_layer,
         }
     }
 }
@@ -6384,6 +6615,7 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32, view: (f64
         drawing: draw_op.as_ref(),
         lasso_selected: lasso_selected.as_ref(),
         lasso_op: lasso_op.as_ref(),
+        layers: &doc.layers,
     };
 
     // The visible band, in the coordinates the pages are laid out in.
@@ -6441,7 +6673,7 @@ fn draw(state: &Rc<RefCell<State>>, ctx: &cairo::Context, width: i32, view: (f64
                             if before.is_some() {
                                 budget -= 1;
                             }
-                            page_surface(pdf.as_ref(), cache, i, page, rz, pwi, phi).map(|surface| (surface, z / rz))
+                            page_surface(pdf.as_ref(), cache, i, page, &doc.layers, rz, pwi, phi).map(|surface| (surface, z / rz))
                         }
                     }
                 }
@@ -6816,6 +7048,7 @@ fn page_surface(
     cache: &mut PageCache,
     index: usize,
     page: &Page,
+    layers: &[Layer],
     zoom: f64,
     pw: i32,
     ph: i32,
@@ -6835,15 +7068,16 @@ fn page_surface(
             background
         }
     };
-    let surface = with_annotations(&background, page, zoom)?;
+    let surface = with_annotations(&background, page, layers, zoom)?;
     cache.insert(index, surface.clone());
     Some(surface)
 }
 
 /// `page` at `zoom`: its `background` with its annotations drawn over it,
 /// on a copy - or the background itself, for a page without any.
-fn with_annotations(background: &cairo::ImageSurface, page: &Page, zoom: f64) -> Option<cairo::ImageSurface> {
-    if page.annotations.is_empty() {
+fn with_annotations(background: &cairo::ImageSurface, page: &Page, layers: &[Layer], zoom: f64) -> Option<cairo::ImageSurface> {
+    let shown = painted(layers, &page.annotations);
+    if shown.is_empty() {
         return Some(background.clone());
     }
     let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, background.width(), background.height()).ok()?;
@@ -6854,7 +7088,7 @@ fn with_annotations(background: &cairo::ImageSurface, page: &Page, zoom: f64) ->
         c.paint().ok()?;
         c.set_operator(cairo::Operator::Over);
         c.scale(zoom, zoom);
-        for annotation in &page.annotations {
+        for (_, annotation) in shown {
             draw_annotation(&c, &annotation.kind);
         }
     }
@@ -7023,7 +7257,8 @@ pub(crate) fn render_document_to_pdf<W: std::io::Write + 'static>(doc: &Document
                 draw_page_pattern(&c, *pattern, *pattern_spacing, page.width, page.height);
             }
         }
-        for annotation in &page.annotations {
+        // Hidden layers stay out of the PDF.
+        for (_, annotation) in painted(&doc.layers, &page.annotations) {
             draw_annotation(&c, &annotation.kind);
         }
         c.show_page()?;
@@ -8670,7 +8905,7 @@ fn draw_overlay(c: &cairo::Context, page: &Page, index: usize, zoom: f64, overla
     // Outline every box the active Text/Markdown/Latex tool could edit, so
     // the user can see where a click will land.
     if let Some(kind) = overlay.place_kind {
-        for annotation in &page.annotations {
+        for annotation in page.annotations.iter().filter(|a| layer_editable(overlay.layers, a.layer)) {
             let matches = matches!(
                 (&annotation.kind, kind),
                 (AnnotationKind::Text(_), TextEditKind::Text)
@@ -9080,6 +9315,7 @@ mod tests {
         assert_eq!(least_margins(&page).right, 0.0);
         page.annotations.push(Annotation {
             id: Uuid::new_v4(),
+            layer: Uuid::nil(),
             kind: AnnotationKind::Stroke(StrokeAnnotation {
                 points: Arc::from([(A4.0 - 10.0, 100.0), (A4.0 + 60.0, 100.0)]),
                 color: Color::BLACK,
@@ -9350,6 +9586,7 @@ mod tests {
         let mut page = a4_page();
         page.annotations.push(Annotation {
             id: Uuid::new_v4(),
+            layer: Uuid::nil(),
             kind: AnnotationKind::Text(TextAnnotation {
                 x,
                 y,
@@ -9376,6 +9613,7 @@ mod tests {
             anchor: None,
             id: Uuid::new_v4(),
             original: None,
+            layer: Uuid::nil(),
             kind: TextEditKind::Text,
             wrap: f64::INFINITY,
         }
@@ -9454,7 +9692,7 @@ mod tests {
             width: 2.0,
             pressures: Arc::default(),
         };
-        page.annotations.push(Annotation { id: Uuid::new_v4(), kind: AnnotationKind::Stroke(stroke) });
+        page.annotations.push(Annotation { id: Uuid::new_v4(), layer: Uuid::nil(), kind: AnnotationKind::Stroke(stroke) });
         let snapshot = vec![page.clone()];
         let points = |pages: &[Page]| match &pages[0].annotations[0].kind {
             AnnotationKind::Stroke(s) => s.points.clone(),
@@ -9534,7 +9772,7 @@ mod tests {
         let (pw, ph) = (A4.0.ceil() as i32, A4.1.ceil() as i32);
         let mut cache = PageCache::default();
         // An empty page is its background.
-        let bare = page_surface(None, &mut cache, 0, &page, 1.0, pw, ph).unwrap();
+        let bare = page_surface(None, &mut cache, 0, &page, &[], 1.0, pw, ph).unwrap();
         let background = cache.background(0, &BackgroundKey::of(&page, pw, ph)).unwrap();
         assert_eq!(bare.to_raw_none(), background.to_raw_none());
         // Drawing onto it would spoil the background: refused.
@@ -9546,9 +9784,9 @@ mod tests {
         });
         assert!(!cache.draw_onto(0, (pw, ph), 1.0, &line));
         // The page changes: put together from the same background.
-        page.annotations.push(Annotation { id: Uuid::new_v4(), kind: line.clone() });
+        page.annotations.push(Annotation { id: Uuid::new_v4(), layer: Uuid::nil(), kind: line.clone() });
         cache.remove(&0);
-        let drawn = page_surface(None, &mut cache, 0, &page, 1.0, pw, ph).unwrap();
+        let drawn = page_surface(None, &mut cache, 0, &page, &[], 1.0, pw, ph).unwrap();
         assert_ne!(drawn.to_raw_none(), background.to_raw_none());
         let kept = cache.background(0, &BackgroundKey::of(&page, pw, ph)).unwrap();
         assert_eq!(kept.to_raw_none(), background.to_raw_none());
@@ -9675,8 +9913,8 @@ mod tests {
     #[test]
     fn annotation_at_hits_inside_and_misses_outside() {
         let page = text_page(100.0, 200.0, "Hello");
-        assert_eq!(annotation_at(&page, 101.0, 201.0), Some(0));
-        assert_eq!(annotation_at(&page, 10.0, 10.0), None);
+        assert_eq!(annotation_at(&page, &[], 101.0, 201.0), Some(0));
+        assert_eq!(annotation_at(&page, &[], 10.0, 10.0), None);
     }
 
     #[test]
@@ -9686,6 +9924,7 @@ mod tests {
         let mut page = a4_page();
         page.annotations.push(Annotation {
             id: Uuid::new_v4(),
+            layer: Uuid::nil(),
             kind: AnnotationKind::Stroke(StrokeAnnotation {
                 points: Arc::from([(10.0, 10.0), (50.0, 10.0)]),
                 color: Color::BLACK,
@@ -9695,6 +9934,7 @@ mod tests {
         });
         page.annotations.push(Annotation {
             id: Uuid::new_v4(),
+            layer: Uuid::nil(),
             kind: AnnotationKind::Shape(ShapeAnnotation {
                 shape: ShapeKind::Rectangle,
                 x0: 100.0,
@@ -9706,9 +9946,40 @@ mod tests {
             fill: ShapeFill::None,
         }),
         });
-        assert_eq!(annotation_at(&page, 30.0, 10.0), Some(0), "inside the stroke's bounds");
-        assert_eq!(annotation_at(&page, 120.0, 120.0), Some(1), "inside the shape");
-        assert_eq!(annotation_at(&page, 300.0, 300.0), None, "empty area");
+        assert_eq!(annotation_at(&page, &[], 30.0, 10.0), Some(0), "inside the stroke's bounds");
+        assert_eq!(annotation_at(&page, &[], 120.0, 120.0), Some(1), "inside the shape");
+        assert_eq!(annotation_at(&page, &[], 300.0, 300.0), None, "empty area");
+    }
+
+    #[test]
+    fn hidden_and_locked_layers_are_not_hit_and_upper_layers_win() {
+        let (below, above) = (Uuid::nil(), Uuid::new_v4());
+        let mut layers = vec![Layer::first(), Layer { id: above, name: "Top".into(), visible: true, locked: false }];
+        let mark = |layer| Annotation {
+            id: Uuid::new_v4(),
+            layer,
+            kind: AnnotationKind::Shape(ShapeAnnotation {
+                shape: ShapeKind::Rectangle,
+                x0: 100.0,
+                y0: 100.0,
+                x1: 150.0,
+                y1: 150.0,
+                color: Color::BLACK,
+                width: 1.0,
+                fill: ShapeFill::None,
+            }),
+        };
+        let mut page = a4_page();
+        // The upper layer's mark comes first in the list, the lower's last.
+        page.annotations.push(mark(above));
+        page.annotations.push(mark(below));
+        assert_eq!(annotation_at(&page, &layers, 120.0, 120.0), Some(0), "the upper layer is on top");
+        layers[1].locked = true;
+        assert_eq!(annotation_at(&page, &layers, 120.0, 120.0), Some(1), "a locked layer is passed over");
+        layers[0].visible = false;
+        assert_eq!(annotation_at(&page, &layers, 120.0, 120.0), None, "a hidden layer can't be hit");
+        let drawn: Vec<usize> = painted(&layers, &page.annotations).into_iter().map(|(i, _)| i).collect();
+        assert_eq!(drawn, vec![0], "only shown layers are drawn");
     }
 
     #[test]
@@ -9812,7 +10083,7 @@ mod tests {
         let page = text_page(50.0, 50.0, "Hello");
         let mut cache = PageCache::default();
         let (pw, ph) = (A4.0.ceil() as i32, A4.1.ceil() as i32);
-        let mut surface = page_surface(None, &mut cache, 0, &page, 1.0, pw, ph).unwrap();
+        let mut surface = page_surface(None, &mut cache, 0, &page, &[], 1.0, pw, ph).unwrap();
         drop(cache);
         surface.flush();
 
@@ -9833,6 +10104,7 @@ mod tests {
             margins: Margins::default(),
             annotations: vec![Annotation {
                 id: Uuid::new_v4(),
+                layer: Uuid::nil(),
                 kind: AnnotationKind::Shape(ShapeAnnotation {
                     shape: ShapeKind::Line,
                     x0: 100.0,
@@ -9846,7 +10118,7 @@ mod tests {
             }],
         };
         let mut cache = PageCache::default();
-        let mut surface = page_surface(None, &mut cache, 0, &page, 2.0, 400, 400).unwrap();
+        let mut surface = page_surface(None, &mut cache, 0, &page, &[], 2.0, 400, 400).unwrap();
         drop(cache);
         surface.flush();
         let stride = surface.stride() as usize;
@@ -10063,6 +10335,7 @@ mod tests {
         let mut page = a4_page();
         page.annotations.push(Annotation {
             id: Uuid::new_v4(),
+            layer: Uuid::nil(),
             kind: AnnotationKind::Image(ImageAnnotation {
                 x: 10.0,
                 y: 10.0,
@@ -10075,7 +10348,7 @@ mod tests {
 
         let mut cache = PageCache::default();
         let (pw, ph) = (A4.0.ceil() as i32, A4.1.ceil() as i32);
-        let mut surface = page_surface(None, &mut cache, 0, &page, 1.0, pw, ph).unwrap();
+        let mut surface = page_surface(None, &mut cache, 0, &page, &[], 1.0, pw, ph).unwrap();
         drop(cache);
         surface.flush();
         let data = surface.data().unwrap();
@@ -10083,7 +10356,7 @@ mod tests {
         assert!(non_white > 0, "the embedded image should render as dark pixels");
 
         // The encoded bytes survive a save/load cycle verbatim.
-        let doc = Document { source: None, extra_sources: Vec::new(), pages: vec![page] };
+        let doc = Document { source: None, extra_sources: Vec::new(), pages: vec![page], layers: vec![Layer::first()] };
         let path = std::env::temp_dir().join(format!("inkpdf-image-test-{}.inkpdf", Uuid::new_v4()));
         crate::engine::storage::save(&doc, &path).unwrap();
         let loaded = crate::engine::storage::load(&path).unwrap();
@@ -10100,7 +10373,7 @@ mod tests {
         let page = text_page(50.0, 50.0, "$\\alpha + \\beta$");
         let mut cache = PageCache::default();
         let (pw, ph) = (A4.0.ceil() as i32, A4.1.ceil() as i32);
-        let mut surface = page_surface(None, &mut cache, 0, &page, 1.0, pw, ph).unwrap();
+        let mut surface = page_surface(None, &mut cache, 0, &page, &[], 1.0, pw, ph).unwrap();
         drop(cache);
         surface.flush();
 
@@ -10147,6 +10420,7 @@ mod tests {
         let mut page = a4_page();
         page.annotations.push(Annotation {
             id: Uuid::new_v4(),
+            layer: Uuid::nil(),
             kind: AnnotationKind::Markdown(MarkdownAnnotation {
                 x: 50.0,
                 y: 50.0,
@@ -10156,7 +10430,7 @@ mod tests {
         });
         let mut cache = PageCache::default();
         let (pw, ph) = (A4.0.ceil() as i32, A4.1.ceil() as i32);
-        let mut surface = page_surface(None, &mut cache, 0, &page, 1.0, pw, ph).unwrap();
+        let mut surface = page_surface(None, &mut cache, 0, &page, &[], 1.0, pw, ph).unwrap();
         drop(cache);
         surface.flush();
 
@@ -10170,6 +10444,7 @@ mod tests {
         let mut page = a4_page();
         page.annotations.push(Annotation {
             id: Uuid::new_v4(),
+            layer: Uuid::nil(),
             kind: AnnotationKind::Latex(LatexAnnotation {
                 x: 50.0,
                 y: 50.0,
@@ -10179,7 +10454,7 @@ mod tests {
         });
         let mut cache = PageCache::default();
         let (pw, ph) = (A4.0.ceil() as i32, A4.1.ceil() as i32);
-        let mut surface = page_surface(None, &mut cache, 0, &page, 1.0, pw, ph).unwrap();
+        let mut surface = page_surface(None, &mut cache, 0, &page, &[], 1.0, pw, ph).unwrap();
         drop(cache);
         surface.flush();
 
@@ -10491,6 +10766,7 @@ mod tests {
         let mut page = a4_page();
         page.annotations.push(Annotation {
             id: Uuid::new_v4(),
+            layer: Uuid::nil(),
             kind: AnnotationKind::Text(TextAnnotation {
                 x: 50.0,
                 y: 50.0,
@@ -10506,7 +10782,7 @@ mod tests {
         });
         let mut cache = PageCache::default();
         let (pw, ph) = (A4.0.ceil() as i32, A4.1.ceil() as i32);
-        let mut surface = page_surface(None, &mut cache, 0, &page, 1.0, pw, ph).unwrap();
+        let mut surface = page_surface(None, &mut cache, 0, &page, &[], 1.0, pw, ph).unwrap();
         drop(cache);
         surface.flush();
 
@@ -10693,6 +10969,7 @@ mod tests {
         let mut page = a4_page();
         page.annotations.push(Annotation {
             id: Uuid::new_v4(),
+            layer: Uuid::nil(),
             kind: AnnotationKind::Stroke(StrokeAnnotation {
                 points: Arc::from([(10.0, 10.0), (200.0, 200.0)]),
                 color: Color::BLACK,
@@ -10702,7 +10979,7 @@ mod tests {
         });
         let mut cache = PageCache::default();
         let (pw, ph) = (A4.0.ceil() as i32, A4.1.ceil() as i32);
-        let mut surface = page_surface(None, &mut cache, 0, &page, 1.0, pw, ph).unwrap();
+        let mut surface = page_surface(None, &mut cache, 0, &page, &[], 1.0, pw, ph).unwrap();
         drop(cache);
         surface.flush();
 

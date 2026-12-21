@@ -291,7 +291,68 @@ pub enum AnnotationKind {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Annotation {
     pub id: Uuid,
+    /// The layer it is on (`Layer::id`); the nil id is the first layer
+    /// every document has, which is also where marks from before layers
+    /// are.
+    #[serde(default, skip_serializing_if = "Uuid::is_nil")]
+    pub layer: Uuid,
     pub kind: AnnotationKind,
+}
+
+/// A layer of marks that runs through the whole document: it can be
+/// hidden (also from export) and locked against changes. Layers are drawn
+/// in the order the document lists them, the first at the bottom.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Layer {
+    pub id: Uuid,
+    pub name: String,
+    pub visible: bool,
+    pub locked: bool,
+}
+
+impl Layer {
+    /// The layer every document starts with.
+    pub fn first() -> Layer {
+        Layer { id: Uuid::nil(), name: "Layer 1".to_string(), visible: true, locked: false }
+    }
+}
+
+fn default_layers() -> Vec<Layer> {
+    vec![Layer::first()]
+}
+
+/// Where the layer `id` is in `layers`, from the bottom; a layer that
+/// isn't there (any more) counts as the first.
+pub fn layer_rank(layers: &[Layer], id: Uuid) -> usize {
+    layers.iter().position(|l| l.id == id).unwrap_or(0)
+}
+
+/// The layer `id`, or the first for one that isn't there.
+fn layer_of(layers: &[Layer], id: Uuid) -> Option<&Layer> {
+    layers.get(layer_rank(layers, id))
+}
+
+/// Whether marks on layer `id` are drawn.
+pub fn layer_visible(layers: &[Layer], id: Uuid) -> bool {
+    layer_of(layers, id).is_none_or(|l| l.visible)
+}
+
+/// Whether marks on layer `id` can be picked, moved, erased or changed:
+/// shown and not locked.
+pub fn layer_editable(layers: &[Layer], id: Uuid) -> bool {
+    layer_of(layers, id).is_none_or(|l| l.visible && !l.locked)
+}
+
+/// The annotations of a page that are drawn, bottom first, with their
+/// index in `annotations`: those on visible layers, layer by layer (and in
+/// their own order within one).
+pub fn painted<'a>(layers: &[Layer], annotations: &'a [Annotation]) -> Vec<(usize, &'a Annotation)> {
+    let mut shown: Vec<(usize, &Annotation)> =
+        annotations.iter().enumerate().filter(|(_, a)| layer_visible(layers, a.layer)).collect();
+    if layers.len() > 1 {
+        shown.sort_by_key(|(_, a)| layer_rank(layers, a.layer));
+    }
+    shown
 }
 
 /// Room added around a page's background (its PDF page, or its paper as
@@ -450,11 +511,14 @@ pub struct Document {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_sources: Vec<PdfSource>,
     pub pages: Vec<Page>,
+    /// Never empty; the first is drawn at the bottom.
+    #[serde(default = "default_layers")]
+    pub layers: Vec<Layer>,
 }
 
 impl Document {
     pub fn new() -> Self {
-        Self { source: None, extra_sources: Vec::new(), pages: Vec::new() }
+        Self { source: None, extra_sources: Vec::new(), pages: Vec::new(), layers: default_layers() }
     }
 
     /// Every embedded PDF, in the order `PageKind::Pdf::source` indexes them.

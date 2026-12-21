@@ -49,7 +49,7 @@ impl OpenDocument {
             })
             .collect();
 
-        let model = Document { source: Some(PdfSource { name, bytes: data }), extra_sources: Vec::new(), pages };
+        let model = Document { source: Some(PdfSource { name, bytes: data }), extra_sources: Vec::new(), pages, layers: vec![document::Layer::first()] };
         Ok(Self { model, pdf: Some(pdf) })
     }
 

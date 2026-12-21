@@ -115,6 +115,21 @@ mod tests {
     use std::io::BufWriter;
     use uuid::Uuid;
 
+    #[test]
+    fn a_document_from_before_layers_has_one_layer_with_every_mark() {
+        let mut doc = sample();
+        let mut value = serde_json::to_value(&doc).unwrap();
+        value.as_object_mut().unwrap().remove("layers");
+        let old: Document = serde_json::from_value(value).unwrap();
+        assert_eq!(old.layers, vec![Layer::first()]);
+        assert!(old.pages[0].annotations.iter().all(|a| a.layer.is_nil()));
+        // Marks on the first layer don't write their layer out.
+        doc.layers.push(Layer { id: Uuid::new_v4(), name: "Top".into(), visible: false, locked: true });
+        let json = serde_json::to_string(&doc).unwrap();
+        assert!(!json.contains("\"layer\""), "{json}");
+        assert_eq!(serde_json::from_str::<Document>(&json).unwrap(), doc);
+    }
+
     fn sample() -> Document {
         Document {
             source: Some(PdfSource {
@@ -122,6 +137,7 @@ mod tests {
                 bytes: vec![0x25, 0x50, 0x44, 0x46, 0x2d, 1, 2, 3, 4, 5].into(),
             }),
             extra_sources: Vec::new(),
+            layers: vec![Layer::first()],
             pages: vec![
                 Page {
                     kind: PageKind::Pdf { page_index: 0, source: 0, turns: 0 },
@@ -130,6 +146,7 @@ mod tests {
                     margins: Margins::default(),
                     annotations: vec![Annotation {
                         id: Uuid::new_v4(),
+                        layer: Uuid::nil(),
                         kind: AnnotationKind::Text(TextAnnotation {
                             x: 12.5,
                             y: 33.0,
@@ -198,6 +215,7 @@ mod tests {
         for _ in 0..2 {
             doc.pages[1].annotations.push(Annotation {
                 id: Uuid::new_v4(),
+                layer: Uuid::nil(),
                 kind: AnnotationKind::Image(ImageAnnotation {
                     x: 0.0,
                     y: 0.0,
