@@ -40,12 +40,12 @@ pub fn run() -> gtk::glib::ExitCode {
     });
 
     app.connect_open(|app, files, _hint| {
-        let path = files.first().and_then(|file| file.path());
         let ui = ui::window::build(app);
-        if let Some(path) = path {
-            // In a tab of its own beside any tabs reopened from last time
-            // (or back to the one it is already open in).
-            ui.open_from_browser(&path, false);
+        let paths: Vec<_> = files.iter().filter_map(|file| file.path()).collect();
+        // Each in a tab of its own beside any tabs reopened from last time
+        // (or back to the one it is already open in), the first on show.
+        for path in paths.iter().chain(paths.first().filter(|_| paths.len() > 1)) {
+            ui.open_from_browser(path, false);
         }
     });
 

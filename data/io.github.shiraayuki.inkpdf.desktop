@@ -2,7 +2,7 @@
 Type=Application
 Name=inkpdf
 Comment=PDF viewer and annotator
-Exec=inkpdf %f
+Exec=inkpdf %F
 Icon=io.github.shiraayuki.inkpdf
 Terminal=false
 Categories=Office;Viewer;
