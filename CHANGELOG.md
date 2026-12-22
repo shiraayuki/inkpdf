@@ -19,6 +19,10 @@ All notable changes to inkpdf. The format follows
   (as on current Arch Linux), an empty frame was exported instead.
 - Small text of PDFs with Type 3 fonts (as printed from Chrome) keeps its thin strokes at 100 %
   zoom and below; an E could look like an F.
+- Formulas in Markdown boxes may contain `\,` and the like, `*` and several `_`; the spaces `\,`,
+  `\;` and `\quad` are shown as spaces.
+- Prices such as "5$ to 10$" are no longer taken for a formula, nor is anything in Markdown code.
+- Code blocks in Markdown boxes keep their lines and end without a stray box.
 - Presenting from a later page shows that page at once; it was shifted down, or out of sight,
   until the next one was turned to.
 - Dragging the selection's Width slider is one step to undo, not one per width passed on the way.

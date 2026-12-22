@@ -10,7 +10,7 @@ use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 use ink_stroke_modeler_rs::{ModelerInput, ModelerInputEventType, ModelerParams, StrokeModeler};
-use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd, TextMergeStream};
 use uuid::Uuid;
 
 use crate::engine::OpenDocument;
@@ -7869,25 +7869,47 @@ fn draw_laid_out_glyphs(c: &cairo::Context, x: f64, y: f64, size: f64, glyphs: &
     }
 }
 
-/// If `glyphs[start]` is `$` and a matching `$`/`$$` closer exists later on
-/// the same line, returns (extracted plain math source, glyphs consumed
-/// including both delimiters). Returns `None` for an unterminated/unmatched
-/// `$` (or one whose match would cross a line break), which then just
-/// renders as a literal `$` character.
-fn read_math_span(glyphs: &[Glyph], start: usize) -> Option<(String, usize)> {
-    let is_block = glyphs.get(start + 1).is_some_and(|g| g.ch == '$');
-    let delim_len = if is_block { 2 } else { 1 };
-    let content_start = start + delim_len;
-    let mut i = content_start;
-    while i < glyphs.len() && glyphs[i].ch != '\n' {
-        let at_delim = glyphs[i].ch == '$' && (!is_block || glyphs.get(i + 1).is_some_and(|g| g.ch == '$'));
-        if at_delim {
-            let expr: String = glyphs[content_start..i].iter().map(|g| g.ch).collect();
-            return Some((expr, (i + delim_len) - start));
-        }
-        i += 1;
+/// If a formula (`$...$` or `$$...$$`, on one line) starts at `start` of
+/// the text whose characters `at` gives: where its source is, and where
+/// the text goes on after it.
+///
+/// A `$` can be a price as well, so the signs have to sit right: both
+/// against the formula, or both with a space to it. "5$ to 10$" is none,
+/// nor is "5 $ to 10 $", where a number comes before the first sign.
+fn math_span(at: impl Fn(usize) -> Option<char>, start: usize) -> Option<(std::ops::Range<usize>, usize)> {
+    if at(start) != Some('$') {
+        return None;
     }
-    None
+    let sign = |i: usize| at(i) == Some('$');
+    let space = |i: usize| at(i).is_some_and(|ch| ch.is_whitespace());
+    let digit = |i: usize| at(i).is_some_and(|ch| ch.is_ascii_digit());
+    if sign(start + 1) {
+        let from = start + 2;
+        let to = (from..).take_while(|&i| at(i).is_some_and(|ch| ch != '\n')).find(|&i| sign(i) && sign(i + 1))?;
+        return (to > from).then_some((from..to, to + 2));
+    }
+    let from = start + 1;
+    let to = (from..).take_while(|&i| at(i).is_some_and(|ch| ch != '\n')).find(|&i| sign(i))?;
+    let spaced = space(from);
+    if to == from || space(to - 1) != spaced {
+        return None;
+    }
+    let price = if spaced {
+        let before = (0..start).rev().find(|&i| !space(i));
+        let after = (to + 1..).find(|&i| !space(i));
+        before.is_some_and(digit) || after.is_some_and(digit)
+    } else {
+        digit(to + 1)
+    };
+    (!price).then_some((from..to, to + 1))
+}
+
+/// The formula starting at `glyphs[start]`, if there is one (see
+/// `math_span`): its source, and how many glyphs it takes up with its
+/// signs. Any other `$` just shows as one.
+fn read_math_span(glyphs: &[Glyph], start: usize) -> Option<(String, usize)> {
+    let (source, end) = math_span(|i| glyphs.get(i).map(|g| g.ch), start)?;
+    Some((glyphs[source].iter().map(|g| g.ch).collect(), end - start))
 }
 
 /// Lays out (and, if `draw`, paints) glyphs with `$...$`/`$$...$$` spans
@@ -8054,42 +8076,37 @@ enum MathSplit {
     Math(String),
 }
 
-/// Splits `text` on `$...$` / `$$...$$` inline math delimiters (not nested).
-/// An unterminated `$` is treated as plain text rather than swallowing the
-/// rest of the line.
+/// Splits `text` on the formulas in it (see `math_span`).
 fn split_math(text: &str) -> Vec<MathSplit> {
+    let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
-    let mut rest = text;
-    loop {
-        let Some(start) = rest.find('$') else {
-            if !rest.is_empty() {
-                out.push(MathSplit::Plain(rest.to_string()));
+    let mut plain = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some((source, end)) = math_span(|i| chars.get(i).copied(), i) {
+            if !plain.is_empty() {
+                out.push(MathSplit::Plain(std::mem::take(&mut plain)));
             }
-            break;
-        };
-        if start > 0 {
-            out.push(MathSplit::Plain(rest[..start].to_string()));
+            out.push(MathSplit::Math(chars[source].iter().collect()));
+            i = end;
+        } else {
+            plain.push(chars[i]);
+            i += 1;
         }
-        let is_block = rest[start + 1..].starts_with('$');
-        let delim = if is_block { "$$" } else { "$" };
-        let after = &rest[start + delim.len()..];
-        match after.find(delim) {
-            Some(end) => {
-                out.push(MathSplit::Math(after[..end].to_string()));
-                rest = &after[end + delim.len()..];
-            }
-            None => {
-                out.push(MathSplit::Plain(rest[start..].to_string()));
-                break;
-            }
-        }
+    }
+    if !plain.is_empty() {
+        out.push(MathSplit::Plain(plain));
     }
     out
 }
 
 /// Splits `text` on inline math and appends the resulting plain-text run(s)
-/// and math piece(s) to `cur`.
+/// and math piece(s) to `cur`. Code (`mono`) stays as it is.
 fn push_md_pieces(cur: &mut MdLine, text: &str, bold: bool, italic: bool, mono: bool) {
+    if mono {
+        cur.pieces.push(MdPiece::Run(MdRun { text: text.to_string(), bold, italic, mono }));
+        return;
+    }
     for piece in split_math(text) {
         match piece {
             MathSplit::Plain(t) => {
@@ -8126,7 +8143,9 @@ fn parse_markdown_lines(source: &str) -> Vec<MdLine> {
         }
     };
 
-    for event in Parser::new(source) {
+    // Markdown reads formulas itself, before it takes a `\,` in them for an
+    // escaped comma or a `_` for emphasis.
+    for event in TextMergeStream::new(Parser::new_ext(source, Options::ENABLE_MATH)) {
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
                 push_line(&mut cur, &mut lines, heading);
@@ -8184,7 +8203,21 @@ fn parse_markdown_lines(source: &str) -> Vec<MdLine> {
                 push_line(&mut cur, &mut lines, heading);
             }
             Event::SoftBreak | Event::HardBreak => push_line(&mut cur, &mut lines, heading),
-            Event::Text(text) => push_md_pieces(&mut cur, &text, bold > 0 || in_heading, italic > 0, code > 0),
+            Event::InlineMath(expr) => cur.pieces.push(MdPiece::Math(expr.to_string())),
+            Event::DisplayMath(expr) => cur.pieces.push(MdPiece::Math(expr.replace('\n', " "))),
+            // A code block comes in one piece, its last line ended too.
+            Event::Text(text) if code > 0 => {
+                for (i, line) in text.trim_end_matches('\n').split('\n').enumerate() {
+                    if i > 0 {
+                        push_line(&mut cur, &mut lines, heading);
+                        cur.quote = quote;
+                    }
+                    // An empty line would be left out.
+                    let line = if line.is_empty() { " " } else { line };
+                    push_md_pieces(&mut cur, line, false, false, true);
+                }
+            }
+            Event::Text(text) => push_md_pieces(&mut cur, &text, bold > 0 || in_heading, italic > 0, false),
             Event::Code(text) => push_md_pieces(&mut cur, &text, bold > 0 || in_heading, italic > 0, true),
             _ => {}
         }
@@ -8299,8 +8332,13 @@ fn parse_math_depth(expr: &str, depth: usize) -> Vec<MathToken> {
                     // Unknown command: show its name so it stays legible.
                     plain.push_str(&cmd);
                 } else if i < chars.len() {
-                    // "\<punctuation>" (e.g. "\{"): the escaped char, literally.
-                    plain.push(chars[i]);
+                    match chars[i] {
+                        // Spaces of several widths, and one that takes some away.
+                        ',' | ':' | ';' | ' ' => plain.push(' '),
+                        '!' => {}
+                        // "\<punctuation>" (e.g. "\{"): the escaped char, literally.
+                        ch => plain.push(ch),
+                    }
                     i += 1;
                 }
             }
@@ -8372,6 +8410,8 @@ fn math_symbol(cmd: &str) -> Option<&'static str> {
         "prod" => "\u{220f}",
         "int" => "\u{222b}",
         "partial" => "\u{2202}",
+        "quad" => "   ",
+        "qquad" => "      ",
         "nabla" => "\u{2207}",
         _ => return None,
     })
@@ -12034,6 +12074,46 @@ mod tests {
             parts.iter().filter_map(|p| if let MathSplit::Math(t) = p { Some(t.as_str()) } else { None }).collect();
         assert_eq!(plain, vec!["area is ", " or ", " done"]);
         assert_eq!(math, vec!["\\pi r^2", "E=mc^2"]);
+    }
+
+    #[test]
+    fn prices_are_no_formulas() {
+        let formulas = |text: &str| -> Vec<String> {
+            let split = split_math(text).into_iter();
+            split.filter_map(|part| if let MathSplit::Math(m) = part { Some(m) } else { None }).collect()
+        };
+        for text in ["kostet 5$ bis 10$ mehr", "5 $ bis 10 $ mehr", "$5 to $6", "von $ 5 bis $ 6", "$$$$", "$", "a$ b", "$5, $6 or $7"] {
+            assert!(formulas(text).is_empty(), "{text}: {:?}", formulas(text));
+        }
+        for (text, formula) in [
+            ("2$x$", "x"),
+            ("gilt $ x^2 $ immer", " x^2 "),
+            ("$x$, 5 mal", "x"),
+            ("für 5$ gibt es $x$", "x"),
+            ("$$ 5 + 5 $$", " 5 + 5 "),
+        ] {
+            assert_eq!(formulas(text), [formula], "{text}");
+        }
+    }
+
+    #[test]
+    fn markdown_leaves_formulas_and_code_as_they_are() {
+        let pieces = |source: &str| -> Vec<Vec<String>> {
+            let lines = parse_markdown_lines(source).into_iter();
+            let piece = |p| match p {
+                MdPiece::Run(run) => run.text,
+                MdPiece::Math(source) => format!("<{source}>"),
+            };
+            lines.map(|line| line.pieces.into_iter().map(piece).collect()).collect()
+        };
+        assert_eq!(pieces("Es gilt $\\int_0^1 x\\,dx$ hier"), [["Es gilt ", "<\\int_0^1 x\\,dx>", " hier"]]);
+        assert_eq!(pieces("$a_1 * b_1 * c_1$"), [["<a_1 * b_1 * c_1>"]]);
+        assert_eq!(pieces("Es gilt $ x^2 $"), [["Es gilt ", "< x^2 >"]]);
+        assert_eq!(pieces("kostet 5$ bis 10$ mehr").concat().concat(), "kostet 5$ bis 10$ mehr");
+        assert_eq!(pieces("`echo $A$B`"), [["echo $A$B"]]);
+        assert_eq!(pieces("```\nfoo $x$\n\nbar\n```\nend"), [["foo $x$"], [" "], ["bar"], ["end"]]);
+        let MathToken::Text(spaced) = &parse_math("x\\,dx")[0] else { unreachable!() };
+        assert_eq!(spaced, "x dx");
     }
 
     #[test]
