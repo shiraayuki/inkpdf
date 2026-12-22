@@ -3933,7 +3933,14 @@ impl Canvas {
         let hit = self.annotation_hit(x, y);
 
         if let Some(kind) = place_kind {
-            if let Some((page, index)) = hit {
+            // Only boxes with text are typed into: over a shape, a stroke
+            // or a picture a new one starts.
+            let box_hit = self.page_hit(x, y).and_then(|(page, lx, ly)| {
+                let st = self.state.borrow();
+                let doc = st.doc.as_ref()?;
+                Some((page, topmost_at(doc.pages.get(page)?, &doc.layers, lx, ly, holds_text)?))
+            });
+            if let Some((page, index)) = box_hit {
                 self.start_edit_existing(page, index);
             } else if let Some((page, lx, ly)) = self.page_hit(x, y) {
                 match kind {
@@ -7239,8 +7246,18 @@ fn arrange(annotations: &mut Vec<Annotation>, ids: &[Uuid], to_front: bool) {
 /// point (in points).
 /// Marks on hidden or locked layers can't be hit.
 fn annotation_at(page: &Page, layers: &[Layer], lx: f64, ly: f64) -> Option<usize> {
+    topmost_at(page, layers, lx, ly, |_| true)
+}
+
+/// Whether `kind` is a box with something typed.
+fn holds_text(kind: &AnnotationKind) -> bool {
+    matches!(kind, AnnotationKind::Text(_) | AnnotationKind::Markdown(_) | AnnotationKind::Latex(_))
+}
+
+/// Like `annotation_at`, of the annotations that are `wanted`.
+fn topmost_at(page: &Page, layers: &[Layer], lx: f64, ly: f64, wanted: fn(&AnnotationKind) -> bool) -> Option<usize> {
     for (i, annotation) in painted(layers, &page.annotations).into_iter().rev() {
-        if !layer_editable(layers, annotation.layer) {
+        if !wanted(&annotation.kind) || !layer_editable(layers, annotation.layer) {
             continue;
         }
         let (x, y, w, h) = annotation_bounds(&annotation.kind);
@@ -11517,6 +11534,30 @@ mod tests {
         let page = text_page(100.0, 200.0, "Hello");
         assert_eq!(annotation_at(&page, &[], 101.0, 201.0), Some(0));
         assert_eq!(annotation_at(&page, &[], 10.0, 10.0), None);
+    }
+
+    #[test]
+    fn text_is_found_under_a_shape_and_a_shape_is_no_text() {
+        let mut page = text_page(100.0, 200.0, "Hello");
+        page.annotations.push(Annotation {
+            id: Uuid::new_v4(),
+            layer: Uuid::nil(),
+            kind: AnnotationKind::Shape(ShapeAnnotation {
+                shape: ShapeKind::Rectangle,
+                x0: 50.0,
+                y0: 50.0,
+                x1: 400.0,
+                y1: 400.0,
+                color: Color::BLACK,
+                width: 1.0,
+                fill: ShapeFill::NONE,
+                corners: Vec::new(),
+                dash: LineStyle::Solid,
+            }),
+        });
+        assert_eq!(annotation_at(&page, &[], 101.0, 201.0), Some(1));
+        assert_eq!(topmost_at(&page, &[], 101.0, 201.0, holds_text), Some(0));
+        assert_eq!(topmost_at(&page, &[], 300.0, 300.0, holds_text), None);
     }
 
     #[test]
