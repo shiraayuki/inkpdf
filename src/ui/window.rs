@@ -496,9 +496,26 @@ pub struct WindowUi {
     page_field: gtk::Entry,
     /// Folds the page and zoom chip away or brings it back.
     fold_status: Rc<dyn Fn(bool)>,
+    /// Shows short messages over the document (see `tell`), and the one
+    /// shown last.
+    messages: adw::ToastOverlay,
+    message: Rc<RefCell<Option<adw::Toast>>>,
 }
 
 impl WindowUi {
+    /// Shows `text` for a few seconds at the bottom of the document, in
+    /// place of the message before, with a button that runs `action`.
+    fn tell(&self, text: &str, button: &str, action: impl Fn(&WindowUi) + 'static) {
+        let toast = adw::Toast::builder().title(text).use_markup(false).button_label(button).build();
+        let ui = self.clone();
+        toast.connect_button_clicked(move |_| action(&ui));
+        if let Some(before) = self.message.replace(Some(toast.clone())) {
+            before.dismiss();
+        }
+        self.messages.add_toast(toast);
+    }
+
+
     /// The keyboard shortcuts in force.
     pub fn keymap(&self) -> Keymap {
         self.keymap.borrow().clone()
@@ -1953,8 +1970,10 @@ pub fn build(app: &adw::Application) -> WindowUi {
     // it to open files). AdwOverlaySplitView owns the sidebar's width,
     // animation and collapsing instead of hand-rolled layout math.
     let beside = build_beside(&overlay, saved.beside_share, saved.match_scroll, saved.match_zoom);
+    let messages = adw::ToastOverlay::new();
+    messages.set_child(Some(&beside.paned));
     let split_view = adw::OverlaySplitView::builder()
-        .content(&beside.paned)
+        .content(&messages)
         .sidebar_position(gtk::PackType::Start)
         .show_sidebar(false)
         .min_sidebar_width(SIDEBAR_WIDTH)
@@ -2008,7 +2027,22 @@ pub fn build(app: &adw::Application) -> WindowUi {
         status_folded: Rc::new(Cell::new(saved.status_folded)),
         page_field: status.page_field.clone(),
         fold_status: status.set_folded.clone(),
+        messages: messages.clone(),
+        message: Rc::default(),
     };
+    {
+        let ui2 = ui.clone();
+        canvas.connect_layer_closed(move |layer| {
+            let (what, open) = if layer.visible { ("locked", "Unlock") } else { ("hidden", "Show") };
+            let id = layer.id;
+            ui2.tell(&format!("“{}” is {what}", layer.name), open, move |ui| {
+                ui.canvas.change_layer(id, |layer| {
+                    layer.visible = true;
+                    layer.locked = false;
+                });
+            });
+        });
+    }
 
     // Start on the first (blank) tab.
     let (open, zoom, caches) = ui.tabs.borrow_mut()[0].take_for_canvas();

@@ -332,6 +332,13 @@ popover.rl-menu > contents {
   box-shadow: 0 6px 20px @rl_shadow;
 }
 
+toast {
+  background-color: @rl_chrome;
+  color: @rl_ink;
+  border: 1px solid @rl_line;
+  box-shadow: 0 6px 20px @rl_shadow;
+}
+
 .rl-recover {
   background-color: @rl_chrome;
   color: @rl_ink;

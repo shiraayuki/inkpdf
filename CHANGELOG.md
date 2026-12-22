@@ -16,6 +16,8 @@ All notable changes to inkpdf. The format follows
 - The arrow keys move selected objects, by a point at a time or with Shift by a cell of the snap grid.
 - The question about unsaved changes on closing a tab or the window can save them ("Save", or
   "Save all"), and names the documents they are in.
+- A message says so when nothing can be drawn, typed or put on a page because the layer is hidden or
+  locked, with a button to show or unlock it.
 
 ### Changed
 - A zoom of 100 % now is the whole page in view, whatever its format and the window's size (was: a

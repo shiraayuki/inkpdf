@@ -1397,6 +1397,7 @@ const LASER_FADE: Duration = Duration::from_millis(1000);
 type Listeners = Rc<RefCell<Vec<Rc<dyn Fn()>>>>;
 type MenuListeners = Rc<RefCell<Vec<Rc<dyn Fn((f64, f64), (usize, f64, f64))>>>>;
 type FlagListeners = Rc<RefCell<Vec<Rc<dyn Fn(bool)>>>>;
+type LayerListeners = Rc<RefCell<Vec<Rc<dyn Fn(&Layer)>>>>;
 
 #[derive(Clone)]
 pub struct Canvas {
@@ -1412,6 +1413,8 @@ pub struct Canvas {
     select_listeners: Listeners,
     /// See `connect_menu`.
     menu_listeners: MenuListeners,
+    /// See `connect_layer_closed`.
+    layer_listeners: LayerListeners,
 }
 
 impl Canvas {
@@ -1596,6 +1599,7 @@ impl Canvas {
             eraser_listeners: Rc::new(RefCell::new(Vec::new())),
             select_listeners: Rc::default(),
             menu_listeners: Rc::default(),
+            layer_listeners: Rc::default(),
         };
         canvas.attach_input();
         canvas
@@ -2550,6 +2554,27 @@ impl Canvas {
         let id = self.active_layer();
         let st = self.state.borrow();
         layer_editable(&st.doc.as_ref()?.layers, id).then_some(id)
+    }
+
+    /// `drawing_layer` for a mark about to be made: if there is none, the
+    /// user is told why nothing happens (see `connect_layer_closed`).
+    fn layer_to_draw(&self) -> Option<Uuid> {
+        let layer = self.drawing_layer();
+        if layer.is_none() {
+            let active = self.active_layer();
+            let closed = self.layers().into_iter().find(|l| l.id == active);
+            let current = self.layer_listeners.borrow().clone();
+            for (listener, layer) in current.iter().zip(closed.iter().cycle()) {
+                listener(layer);
+            }
+        }
+        layer
+    }
+
+    /// Runs `f` when something was to be drawn or put on the active layer,
+    /// but that is hidden or locked: with the layer.
+    pub fn connect_layer_closed(&self, f: impl Fn(&Layer) + 'static) {
+        self.layer_listeners.borrow_mut().push(Rc::new(f));
     }
 
     pub fn set_active_layer(&self, id: Uuid) {
@@ -4015,7 +4040,7 @@ impl Canvas {
     }
 
     fn start_new_edit(&self, page: usize, lx: f64, ly: f64, kind: TextEditKind) {
-        let Some(layer) = self.drawing_layer() else {
+        let Some(layer) = self.layer_to_draw() else {
             return;
         };
         self.begin_edit_session();
@@ -4415,7 +4440,8 @@ impl Canvas {
         // The highlighter started on PDF text highlights that text, line by
         // line (Alt draws freely instead).
         let tool = self.state.borrow().tool;
-        if tool == Tool::Marker && !self.state.borrow().alt && self.begin_pdf_selection(x, y, true) {
+        let highlights = tool == Tool::Marker && !self.state.borrow().alt && self.drawing_layer().is_some();
+        if highlights && self.begin_pdf_selection(x, y, true) {
             return;
         }
 
@@ -5134,8 +5160,11 @@ impl Canvas {
     /// selects them (one undo entry); on the active layer, unless each is
     /// to `keep_layers`.
     fn place_marks(&self, mut marks: Vec<Annotation>, page: usize, place: Place, keep_layers: bool) {
-        let layer = self.drawing_layer();
-        if marks.is_empty() || (layer.is_none() && !keep_layers) {
+        if marks.is_empty() {
+            return;
+        }
+        let layer = if keep_layers { self.drawing_layer() } else { self.layer_to_draw() };
+        if layer.is_none() && !keep_layers {
             return;
         }
         let grid = self.active_snap();
@@ -6144,7 +6173,7 @@ impl Canvas {
         };
         // Nothing is drawn on a hidden or locked layer (the eraser works
         // across the layers it may change).
-        if tool != Tool::Eraser && self.drawing_layer().is_none() {
+        if tool != Tool::Eraser && self.layer_to_draw().is_none() {
             return;
         }
         {
@@ -6552,8 +6581,11 @@ impl Canvas {
     /// Inserts encoded image bytes (PNG/JPEG/... kept verbatim) as a new
     /// annotation centered on the current page: natural size (px -> pt at
     /// 96 dpi), capped to a fraction of the page, selected for immediate
-    /// moving/resizing.
+    /// moving/resizing. Not onto a hidden or locked layer.
     pub fn insert_image_bytes(&self, bytes: Vec<u8>) -> anyhow::Result<()> {
+        if self.state.borrow().doc.is_some() && self.layer_to_draw().is_none() {
+            return Ok(());
+        }
         let bytes: std::sync::Arc<[u8]> = bytes.into();
         let (natural_w, natural_h) =
             picture_size(&bytes).ok_or_else(|| anyhow::anyhow!("The image could not be decoded."))?;
