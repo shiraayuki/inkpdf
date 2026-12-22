@@ -146,6 +146,11 @@ pub struct StrokeAnnotation {
     /// Solid, dashed or dotted. Missing in files from before line styles.
     #[serde(default, skip_serializing_if = "LineStyle::is_solid")]
     pub dash: LineStyle,
+    /// How far into the line style's pattern the stroke begins, in points:
+    /// for what the partial eraser left of a longer one, how far along that
+    /// one it began, so its dashes stay where they were.
+    #[serde(default, skip_serializing_if = "is_zero_length")]
+    pub dash_start: f64,
 }
 
 /// How a stroke or shape outline is drawn: solid, or broken into dashes
@@ -180,6 +185,10 @@ impl LineStyle {
     }
 }
 
+fn is_zero_length(length: &f64) -> bool {
+    *length == 0.0
+}
+
 fn is_empty<T>(list: &Arc<[T]>) -> bool {
     list.is_empty()
 }
@@ -200,6 +209,7 @@ impl PartialEq for StrokeAnnotation {
             && same(&self.points, &other.points)
             && same(&self.pressures, &other.pressures)
             && self.dash == other.dash
+            && self.dash_start == other.dash_start
     }
 }
 
@@ -670,6 +680,7 @@ mod tests {
             width: 2.0,
             pressures: Arc::default(),
             dash: LineStyle::Solid,
+            dash_start: 0.0,
         };
         let a = stroke(points.clone());
         assert_eq!(a, stroke(points));

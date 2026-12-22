@@ -5896,9 +5896,10 @@ impl Canvas {
             changed = true;
             // Cut apart, the pieces take the annotation's place (and so
             // its place in the stacking order).
-            if partial && let Some(stroke) = erasable_stroke(&a.kind) {
-                let pieces = erase_from_stroke(&stroke, (lx, ly), radius);
-                kept.extend(pieces.into_iter().map(|piece| Annotation {
+            if partial {
+                let strokes = erasable_strokes(&a.kind);
+                let pieces = strokes.iter().flat_map(|stroke| erase_from_stroke(stroke, (lx, ly), radius));
+                kept.extend(pieces.map(|piece| Annotation {
                     id: Uuid::new_v4(),
                     layer: a.layer,
                     kind: AnnotationKind::Stroke(piece),
@@ -5981,6 +5982,7 @@ impl Canvas {
                     width,
                     pressures: pressures.into(),
                     dash,
+                    dash_start: 0.0,
                 }));
             }
             Draw::Shape { page, shape, origin, start, end, color, width, fill, dash, moved } => {
@@ -7421,6 +7423,7 @@ fn highlight_stroke((x, y, w, h): Rect, color: Color) -> StrokeAnnotation {
         width: h,
         pressures: Arc::default(),
         dash: LineStyle::Solid,
+        dash_start: 0.0,
     }
 }
 
@@ -8554,7 +8557,7 @@ fn draw_annotation(c: &cairo::Context, kind: &AnnotationKind) {
     match kind {
         AnnotationKind::Text(t) => draw_glyphs_with_math(c, t.x, t.y, t.size, &ann_glyphs(t)),
         AnnotationKind::Stroke(s) => {
-            draw_stroke(c, Joined::one(&s.points), Joined::one(&s.pressures), s.color, s.width, s.dash)
+            draw_stroke(c, Joined::one(&s.points), Joined::one(&s.pressures), s.color, s.width, s.dash, s.dash_start)
         }
         AnnotationKind::Shape(s) => draw_shape(c, s),
         AnnotationKind::Markdown(m) => {
@@ -9056,6 +9059,7 @@ fn draw_stroke(
     color: Color,
     width: f64,
     dash: LineStyle,
+    dash_start: f64,
 ) {
     if points.is_empty() {
         return;
@@ -9065,7 +9069,7 @@ fn draw_stroke(
         if pattern.is_empty() {
             draw_pressure_stroke(c, points, pressures, color, width);
         } else {
-            draw_dashed_samples(c, &pressure_samples(points, pressures, width), color, &pattern);
+            draw_dashed_samples(c, &pressure_samples(points, pressures, width), color, &pattern, dash_start);
         }
         return;
     }
@@ -9080,50 +9084,72 @@ fn draw_stroke(
         return;
     }
     c.move_to(points[0].0, points[0].1);
-    // Catmull-Rom segment p1→p2 as a cubic Bézier; endpoints are duplicated so
-    // the curve passes through the first and last point.
     for i in 0..points.len() - 1 {
-        let p0 = points[i.saturating_sub(1)];
-        let p1 = points[i];
-        let p2 = points[i + 1];
-        let p3 = points[(i + 2).min(points.len() - 1)];
-        let c1 = (p1.0 + (p2.0 - p0.0) / 6.0, p1.1 + (p2.1 - p0.1) / 6.0);
-        let c2 = (p2.0 - (p3.0 - p1.0) / 6.0, p2.1 - (p3.1 - p1.1) / 6.0);
+        let [_, c1, c2, p2] = spline_segment(points, i);
         c.curve_to(c1.0, c1.1, c2.0, c2.1, p2.0, p2.1);
     }
-    c.set_dash(&pattern, 0.0);
+    c.set_dash(&pattern, dash_start);
     let _ = c.stroke();
     c.set_dash(&[], 0.0);
 }
 
-/// Draws a broken line of varying width along `samples` (points with the
-/// width there): piece by piece, each piece taking up the dash pattern
-/// where the one before left off. A translucent line is drawn in one go
-/// so the pieces' overlapping ends don't darken.
-fn draw_dashed_samples(c: &cairo::Context, samples: &[((f64, f64), f64)], color: Color, pattern: &[f64]) {
-    let translucent = color.a < 1.0;
-    if translucent {
-        c.push_group();
-        c.set_source_rgb(color.r, color.g, color.b);
-    } else {
-        c.set_source_rgba(color.r, color.g, color.b, color.a);
+/// A point along a line and the line's width there.
+type Sample = ((f64, f64), f64);
+
+/// Draws a broken line of varying width along `samples`, each dash filled
+/// as one outline. The pattern is taken up `start` along it.
+fn draw_dashed_samples(c: &cairo::Context, samples: &[Sample], color: Color, pattern: &[f64], start: f64) {
+    fill_in_one_go(c, color, || {
+        for dash in dashes(samples, pattern, start) {
+            fill_samples(c, &dash);
+        }
+    });
+}
+
+/// The parts of the line along `samples` that `pattern` (on and off
+/// lengths in turn), taken up `start` along it, leaves drawn. A dot is a
+/// part of (nearly) no length.
+fn dashes(samples: &[Sample], pattern: &[f64], start: f64) -> Vec<Vec<Sample>> {
+    let mut out = Vec::new();
+    // Where in the pattern it is, and how much is left of that length.
+    let mut place = 0;
+    let mut left = pattern[0];
+    let mut skip = start.rem_euclid(pattern.iter().sum());
+    while skip > left {
+        skip -= left;
+        place = (place + 1) % pattern.len();
+        left = pattern[place];
     }
-    c.set_line_cap(cairo::LineCap::Round);
-    let mut along = 0.0;
+    left -= skip;
+    let drawn = |place: usize| place.is_multiple_of(2);
+    let mut dash = if drawn(place) { vec![samples[0]] } else { Vec::new() };
     for pair in samples.windows(2) {
         let [((ax, ay), wa), ((bx, by), wb)] = [pair[0], pair[1]];
-        c.set_line_width(((wa + wb) / 2.0).max(0.1));
-        c.set_dash(pattern, along);
-        c.move_to(ax, ay);
-        c.line_to(bx, by);
-        let _ = c.stroke();
-        along += (bx - ax).hypot(by - ay);
+        let len = (bx - ax).hypot(by - ay);
+        let mut done = 0.0;
+        while left <= len - done {
+            done += left;
+            let t = if len > 0.0 { done / len } else { 0.0 };
+            let here = ((ax + (bx - ax) * t, ay + (by - ay) * t), wa + (wb - wa) * t);
+            if drawn(place) {
+                dash.push(here);
+                out.push(std::mem::take(&mut dash));
+            }
+            place = (place + 1) % pattern.len();
+            left = pattern[place];
+            if drawn(place) {
+                dash.push(here);
+            }
+        }
+        left -= len - done;
+        if drawn(place) {
+            dash.push(pair[1]);
+        }
     }
-    c.set_dash(&[], 0.0);
-    if translucent {
-        let _ = c.pop_group_to_source();
-        let _ = c.paint_with_alpha(color.a);
+    if !dash.is_empty() {
+        out.push(dash);
     }
+    out
 }
 
 /// The width of a pressure stroke at `pressure`: the full width at full
@@ -9132,46 +9158,50 @@ fn pressure_width(width: f64, pressure: f64) -> f64 {
     width * (0.2 + 0.8 * pressure.clamp(0.0, 1.0))
 }
 
+/// The Catmull-Rom segment from point `i` to the next as a cubic Bézier
+/// (start, two controls, end); endpoints are duplicated so the curve
+/// passes through the first and last point.
+fn spline_segment(points: Joined<(f64, f64)>, i: usize) -> [(f64, f64); 4] {
+    let p0 = points[i.saturating_sub(1)];
+    let p1 = points[i];
+    let p2 = points[i + 1];
+    let p3 = points[(i + 2).min(points.len() - 1)];
+    let c1 = (p1.0 + (p2.0 - p0.0) / 6.0, p1.1 + (p2.1 - p0.1) / 6.0);
+    let c2 = (p2.0 - (p3.0 - p1.0) / 6.0, p2.1 - (p3.1 - p1.1) / 6.0);
+    [p1, c1, c2, p2]
+}
+
+/// The point at `t` (0..1) of a cubic Bézier.
+fn bezier_point([p1, c1, c2, p2]: [(f64, f64); 4], t: f64) -> (f64, f64) {
+    let u = 1.0 - t;
+    let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+    (a * p1.0 + b * c1.0 + c * c2.0 + d * p2.0, a * p1.1 + b * c1.1 + c * c2.1 + d * p2.1)
+}
+
 /// Points along the stroke's spline (the same Catmull-Rom curve
 /// `draw_stroke` draws), several per input segment, each with its width.
-fn pressure_samples(points: Joined<(f64, f64)>, pressures: Joined<f64>, width: f64) -> Vec<((f64, f64), f64)> {
+fn pressure_samples(points: Joined<(f64, f64)>, pressures: Joined<f64>, width: f64) -> Vec<Sample> {
     const STEPS: usize = 4;
     let mut out = vec![(points[0], pressure_width(width, pressures[0]))];
     for i in 0..points.len() - 1 {
-        let p0 = points[i.saturating_sub(1)];
-        let p1 = points[i];
-        let p2 = points[i + 1];
-        let p3 = points[(i + 2).min(points.len() - 1)];
-        let c1 = (p1.0 + (p2.0 - p0.0) / 6.0, p1.1 + (p2.1 - p0.1) / 6.0);
-        let c2 = (p2.0 - (p3.0 - p1.0) / 6.0, p2.1 - (p3.1 - p1.1) / 6.0);
+        let curve = spline_segment(points, i);
         for step in 1..=STEPS {
             let t = step as f64 / STEPS as f64;
-            let u = 1.0 - t;
-            let (a, b, cc, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-            let point = (
-                a * p1.0 + b * c1.0 + cc * c2.0 + d * p2.0,
-                a * p1.1 + b * c1.1 + cc * c2.1 + d * p2.1,
-            );
             let pressure = pressures[i] + (pressures[i + 1] - pressures[i]) * t;
-            out.push((point, pressure_width(width, pressure)));
+            out.push((bezier_point(curve, t), pressure_width(width, pressure)));
         }
     }
     out
 }
 
-/// Draws a stroke whose width follows the pen pressure: the outline of the
-/// spline, offset by half the local width to either side, filled, with
-/// round ends. A translucent stroke is filled in one go so its overlaps
-/// don't darken.
+/// Draws a stroke whose width follows the pen pressure.
 fn draw_pressure_stroke(c: &cairo::Context, points: Joined<(f64, f64)>, pressures: Joined<f64>, color: Color, width: f64) {
-    let samples = pressure_samples(points, pressures, width);
-    let normal = |i: usize| {
-        let (a, _) = samples[i.saturating_sub(1)];
-        let (b, _) = samples[(i + 1).min(samples.len() - 1)];
-        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-        let len = dx.hypot(dy);
-        if len < 1e-9 { (0.0, 0.0) } else { (-dy / len, dx / len) }
-    };
+    fill_in_one_go(c, color, || fill_samples(c, &pressure_samples(points, pressures, width)));
+}
+
+/// Runs `fill` with `color` set; what a translucent one fills is put on
+/// the page in one go, so its overlaps don't darken.
+fn fill_in_one_go(c: &cairo::Context, color: Color, fill: impl FnOnce()) {
     let translucent = color.a < 1.0;
     if translucent {
         c.push_group();
@@ -9179,6 +9209,23 @@ fn draw_pressure_stroke(c: &cairo::Context, points: Joined<(f64, f64)>, pressure
     } else {
         c.set_source_rgba(color.r, color.g, color.b, color.a);
     }
+    fill();
+    if translucent {
+        let _ = c.pop_group_to_source();
+        let _ = c.paint_with_alpha(color.a);
+    }
+}
+
+/// Fills a line of varying width: the outline of `samples`, offset by
+/// half the local width to either side, with round ends.
+fn fill_samples(c: &cairo::Context, samples: &[Sample]) {
+    let normal = |i: usize| {
+        let (a, _) = samples[i.saturating_sub(1)];
+        let (b, _) = samples[(i + 1).min(samples.len() - 1)];
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = dx.hypot(dy);
+        if len < 1e-9 { (0.0, 0.0) } else { (-dy / len, dx / len) }
+    };
     c.set_fill_rule(cairo::FillRule::Winding);
     let offsets: Vec<((f64, f64), (f64, f64))> = (0..samples.len())
         .map(|i| {
@@ -9200,10 +9247,6 @@ fn draw_pressure_stroke(c: &cairo::Context, points: Joined<(f64, f64)>, pressure
     for &((x, y), w) in [samples[0], samples[samples.len() - 1]].iter() {
         c.arc(x, y, (w / 2.0).max(0.05), 0.0, std::f64::consts::TAU);
         let _ = c.fill();
-    }
-    if translucent {
-        let _ = c.pop_group_to_source();
-        let _ = c.paint_with_alpha(color.a);
     }
 }
 
@@ -9415,111 +9458,155 @@ fn eraser_hits(kind: &AnnotationKind, px: f64, py: f64, radius: f64) -> bool {
 }
 
 /// What the partial eraser cuts from `kind`: a stroke as it is, a shape
-/// as a stroke along its outline; nothing for the rest (text, pictures),
-/// which the eraser leaves alone anyway.
-fn erasable_stroke(kind: &AnnotationKind) -> Option<StrokeAnnotation> {
-    match kind {
-        AnnotationKind::Stroke(s) => Some(s.clone()),
-        AnnotationKind::Shape(s) => {
-            let mut points = shape_polyline(s);
-            if s.shape == ShapeKind::Ellipse {
-                // Finer than for hit-testing: it is drawn from these now.
-                let (cx, cy) = ((s.x0 + s.x1) / 2.0, (s.y0 + s.y1) / 2.0);
-                let (rx, ry) = ((s.x1 - s.x0).abs() / 2.0, (s.y1 - s.y0).abs() / 2.0);
-                points = (0..96)
-                    .map(|i| {
-                        let a = i as f64 / 96.0 * std::f64::consts::TAU;
-                        (cx + rx * a.cos(), cy + ry * a.sin())
-                    })
-                    .collect();
-            }
-            if s.shape.closed() {
-                points.push(points[0]);
-            }
-            // Straight between corners: a spline through the corners
-            // alone would round them, so each side gets its own points.
-            let points = subdivide(&points, 2.0);
-            Some(StrokeAnnotation {
-                points: points.into(),
-                color: s.color,
-                width: s.width,
-                pressures: Arc::default(),
-                dash: s.dash,
-            })
+/// as a stroke along its outline (a broken arrow as two, its head being
+/// whole); nothing for the rest (text, pictures), which the eraser leaves
+/// alone anyway.
+fn erasable_strokes(kind: &AnnotationKind) -> Vec<StrokeAnnotation> {
+    let s = match kind {
+        AnnotationKind::Stroke(s) => return vec![s.clone()],
+        AnnotationKind::Shape(s) => s,
+        _ => return Vec::new(),
+    };
+    // Straight between corners: a spline through the corners alone would
+    // round them, so each side gets its own points.
+    let stroke = |points: &[(f64, f64)], dash| StrokeAnnotation {
+        points: subdivide(points, 2.0).into(),
+        color: s.color,
+        width: s.width,
+        pressures: Arc::default(),
+        dash,
+        dash_start: 0.0,
+    };
+    // The outlines start where `draw_shape` starts them, for the dashes to
+    // stay in place.
+    let mut points = match s.shape {
+        ShapeKind::Arrow if !s.dash.is_solid() => {
+            let ([left, right], tip) = (arrow_barbs(s), (s.x1, s.y1));
+            return vec![stroke(&[(s.x0, s.y0), tip], s.dash), stroke(&[left, tip, right], LineStyle::Solid)];
         }
-        _ => None,
+        ShapeKind::Rectangle => {
+            let (left, right) = (s.x0.min(s.x1), s.x0.max(s.x1));
+            let (top, bottom) = (s.y0.min(s.y1), s.y0.max(s.y1));
+            vec![(left, top), (right, top), (right, bottom), (left, bottom)]
+        }
+        ShapeKind::Ellipse => {
+            // Finer than for hit-testing: it is drawn from these now.
+            let (cx, cy) = ((s.x0 + s.x1) / 2.0, (s.y0 + s.y1) / 2.0);
+            let (rx, ry) = ((s.x1 - s.x0).abs() / 2.0, (s.y1 - s.y0).abs() / 2.0);
+            (0..96)
+                .map(|i| {
+                    let a = i as f64 / 96.0 * std::f64::consts::TAU;
+                    (cx + rx * a.cos(), cy + ry * a.sin())
+                })
+                .collect()
+        }
+        _ => shape_polyline(s),
+    };
+    if s.shape.closed() {
+        points.push(points[0]);
     }
+    vec![stroke(&points, s.dash)]
 }
 
-/// `points` with points put in between so that none lies more than
-/// `step` from the next.
+/// `points` with points put in between, on the straight lines from one to
+/// the next, so that none lies more than `step` from the next.
 fn subdivide(points: &[(f64, f64)], step: f64) -> Vec<(f64, f64)> {
-    subdivide_with(points, &[], step).0
+    let mut out: Vec<(f64, f64)> = points.first().copied().into_iter().collect();
+    for pair in points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let parts = ((b.0 - a.0).hypot(b.1 - a.1) / step).ceil().max(1.0) as usize;
+        out.extend((1..parts).map(|k| {
+            let t = k as f64 / parts as f64;
+            (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+        }));
+        out.push(b);
+    }
+    out
 }
 
-/// `subdivide`, carrying `pressures` (one per point, or none) along.
-fn subdivide_with(points: &[(f64, f64)], pressures: &[f64], step: f64) -> (Vec<(f64, f64)>, Vec<f64>) {
-    let pressured = pressures.len() == points.len();
-    let (mut out, mut out_pressures) = (Vec::new(), Vec::new());
+/// A point of a stroke being cut.
+#[derive(Clone, Copy)]
+struct CutPoint {
+    at: (f64, f64),
+    /// 0 for a stroke without pressures.
+    pressure: f64,
+    /// How far along the stroke it is.
+    along: f64,
+}
+
+/// The stroke's points with more put in between, on the curve it is drawn
+/// as, so that none lies much more than `step` from the next.
+fn cut_points(stroke: &StrokeAnnotation, step: f64) -> Vec<CutPoint> {
+    /// Straight bits each part is measured by.
+    const BITS: usize = 4;
+    let points = Joined::one(&stroke.points);
+    let pressure = |i: usize| stroke.pressures.get(i).copied().unwrap_or(0.0);
+    let mut out = Vec::new();
+    let mut along = 0.0;
     for i in 0..points.len() {
-        if i > 0 {
-            let (a, b) = (points[i - 1], points[i]);
-            let parts = ((b.0 - a.0).hypot(b.1 - a.1) / step).ceil().max(1.0) as usize;
-            for k in 1..parts {
-                let t = k as f64 / parts as f64;
-                out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
-                if pressured {
-                    out_pressures.push(pressures[i - 1] + (pressures[i] - pressures[i - 1]) * t);
-                }
+        out.push(CutPoint { at: points[i], pressure: pressure(i), along });
+        if i + 1 == points.len() {
+            break;
+        }
+        let curve = spline_segment(points, i);
+        let ((ax, ay), (bx, by)) = (points[i], points[i + 1]);
+        let parts = ((bx - ax).hypot(by - ay) / step).ceil().max(1.0) as usize;
+        let mut last = points[i];
+        for bit in 1..=parts * BITS {
+            let t = bit as f64 / (parts * BITS) as f64;
+            let at = bezier_point(curve, t);
+            along += (at.0 - last.0).hypot(at.1 - last.1);
+            last = at;
+            if bit % BITS == 0 && bit < parts * BITS {
+                out.push(CutPoint { at, pressure: pressure(i) + (pressure(i + 1) - pressure(i)) * t, along });
             }
         }
-        out.push(points[i]);
-        if pressured {
-            out_pressures.push(pressures[i]);
-        }
     }
-    (out, out_pressures)
+    out
 }
 
 /// What is left of `stroke` once the eraser (a disc of `radius` at
 /// `center`) has gone over it: the runs of it the disc doesn't touch,
-/// each a stroke of its own. The stroke is first given points closely
-/// enough that the cut lands where the disc's edge is.
+/// each a stroke of its own that goes on with the dashes where they were.
+/// The stroke is first given points closely enough that the cut lands
+/// where the disc's edge is.
 fn erase_from_stroke(stroke: &StrokeAnnotation, center: (f64, f64), radius: f64) -> Vec<StrokeAnnotation> {
-    let (points, pressures) = subdivide_with(&stroke.points, &stroke.pressures, (radius / 3.0).max(0.5));
+    let points = cut_points(stroke, (radius / 3.0).max(0.5));
     let reach = radius + stroke.width / 2.0;
-    let outside: Vec<bool> = points.iter().map(|p| (p.0 - center.0).hypot(p.1 - center.1) > reach).collect();
-    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut start = None;
-    for i in 0..=points.len() {
-        match (start, outside.get(i).copied().unwrap_or(false)) {
-            (None, true) => start = Some(i),
-            (Some(from), false) => {
-                runs.push(from..i);
-                start = None;
-            }
-            _ => {}
-        }
-    }
-    let piece = |indexes: Vec<usize>| StrokeAnnotation {
-        points: indexes.iter().map(|&i| points[i]).collect(),
-        pressures: if pressures.is_empty() { Arc::default() } else { indexes.iter().map(|&i| pressures[i]).collect() },
-        ..stroke.clone()
-    };
+    let mut runs: Vec<Vec<CutPoint>> = points
+        .split(|p| (p.at.0 - center.0).hypot(p.at.1 - center.1) <= reach)
+        .filter(|run| !run.is_empty())
+        .map(<[CutPoint]>::to_vec)
+        .collect();
     // A closed stroke (an outline) cut once is one piece, not two that
-    // meet where the loop began.
-    let closed = points.len() > 2 && points.first() == points.last();
-    let mut wrapped = None;
-    if closed && runs.len() >= 2 && runs[0].start == 0 && runs.last().is_some_and(|r| r.end == points.len()) {
-        let (first, last) = (runs.remove(0), runs.pop().unwrap());
-        wrapped = Some(last.chain(first.skip(1)).collect::<Vec<_>>());
+    // meet where the loop began. Not a dashed one: its dashes start anew
+    // there, which one piece couldn't.
+    let closed = points.len() > 2 && stroke.points.first() == stroke.points.last();
+    let whole_ends = |runs: &[Vec<CutPoint>]| {
+        runs[0][0].along == 0.0 && runs.last().and_then(|r| r.last()).map(|p| p.along) == points.last().map(|p| p.along)
+    };
+    if closed && stroke.dash.is_solid() && runs.len() >= 2 && whole_ends(&runs) {
+        let first = runs.remove(0);
+        let mut joined = runs.pop().unwrap();
+        joined.extend(&first[1..]);
+        runs.insert(0, joined);
     }
-    // A lone point left over is a speck, not worth keeping.
-    wrapped
-        .into_iter()
-        .chain(runs.into_iter().map(|run| run.collect()))
-        .filter(|indexes: &Vec<usize>| indexes.len() >= 2)
-        .map(piece)
+    let pattern = stroke.dash.pattern(stroke.width);
+    let pressured = !stroke.pressures.is_empty() && stroke.pressures.len() == stroke.points.len();
+    runs.into_iter()
+        // A lone point left over is a speck, not worth keeping, and what
+        // lies in a gap between two dashes would be there unseen.
+        .filter(|run| {
+            let samples: Vec<Sample> = run.iter().map(|p| (p.at, stroke.width)).collect();
+            run.len() >= 2
+                && (pattern.is_empty() || !dashes(&samples, &pattern, stroke.dash_start + run[0].along).is_empty())
+        })
+        .map(|run| StrokeAnnotation {
+            points: run.iter().map(|p| p.at).collect(),
+            pressures: if pressured { run.iter().map(|p| p.pressure).collect() } else { Arc::default() },
+            dash_start: if stroke.dash.is_solid() { 0.0 } else { stroke.dash_start + run[0].along },
+            ..stroke.clone()
+        })
         .collect()
 }
 
@@ -9821,6 +9908,7 @@ fn draw_overlay(c: &cairo::Context, page: &Page, index: usize, zoom: f64, overla
                     *color,
                     *width,
                     *dash,
+                    0.0,
                 );
             }
             Draw::Shape { page, shape, start, end, color, width, fill, dash, .. } if *page == index => {
@@ -9973,6 +10061,7 @@ mod tests {
             width: 2.0,
             pressures: Arc::default(),
             dash: LineStyle::Solid,
+            dash_start: 0.0,
         });
         // A4: each turn swaps the page's width and height.
         let (mut kind, mut w, mut h) = (stroke.clone(), 595.0, 842.0);
@@ -10122,6 +10211,7 @@ mod tests {
                 width: 2.0,
                 pressures: Arc::default(),
                 dash: LineStyle::Solid,
+                dash_start: 0.0,
             }),
         });
         // (and the line's ink, a point beyond its middle).
@@ -10493,6 +10583,7 @@ mod tests {
             width: 2.0,
             pressures: Arc::default(),
             dash: LineStyle::Solid,
+            dash_start: 0.0,
         };
         page.annotations.push(Annotation { id: Uuid::new_v4(), layer: Uuid::nil(), kind: AnnotationKind::Stroke(stroke) });
         let snapshot = vec![page.clone()];
@@ -10584,6 +10675,7 @@ mod tests {
             width: 4.0,
             pressures: Arc::default(),
             dash: LineStyle::Solid,
+            dash_start: 0.0,
         });
         assert!(!cache.draw_onto(0, (pw, ph), 1.0, &line));
         // The page changes: put together from the same background.
@@ -10734,6 +10826,7 @@ mod tests {
                 width: 2.0,
                 pressures: Arc::default(),
                 dash: LineStyle::Solid,
+                dash_start: 0.0,
             }),
         });
         page.annotations.push(Annotation {
@@ -11026,6 +11119,7 @@ mod tests {
             width: 3.0,
             pressures: Arc::default(),
             dash: LineStyle::Solid,
+            dash_start: 0.0,
         });
         let AnnotationKind::Stroke(scaled) = scale_annotation(&stroke, (10.0, 10.0), 2.0, 0.5) else {
             panic!("kind changed");
@@ -11150,6 +11244,7 @@ mod tests {
                 width: 2.0,
                 pressures: Arc::from([]),
                 dash: LineStyle::Solid,
+                dash_start: 0.0,
             }),
         };
         let boxed = shape(ShapeKind::Rectangle, (0.0, 0.0, 200.0, 200.0), ShapeFill::None);
@@ -11194,6 +11289,7 @@ mod tests {
             width: 2.0,
             pressures: Arc::from([0.2, 1.0]),
             dash: LineStyle::Dashed,
+            dash_start: 0.0,
         };
         let pieces = erase_from_stroke(&line, (50.0, 0.0), 5.0);
         assert_eq!(pieces.len(), 2);
@@ -11219,13 +11315,118 @@ mod tests {
             corners: Vec::new(),
             dash: LineStyle::Solid,
         };
-        let outline = erasable_stroke(&AnnotationKind::Shape(rect)).unwrap();
+        let outline = erasable_strokes(&AnnotationKind::Shape(rect)).remove(0);
         // Corners stay corners: points close together all the way round.
         assert!(outline.points.windows(2).all(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1) <= 2.0 + 1e-9));
         let pieces = erase_from_stroke(&outline, (50.0, 50.0), 5.0);
         assert_eq!(pieces.len(), 1, "one cut leaves one stroke round the rest");
         assert_eq!(pieces[0].points.first().unwrap().1, 50.0, "it starts and ends at the cut");
         assert_eq!(erase_from_stroke(&pieces[0], (50.0, 0.0), 5.0).len(), 2);
+    }
+
+    /// Which pixels of a 200 x 200 page are inked (dark), with `kinds`
+    /// drawn on white.
+    fn ink(kinds: &[AnnotationKind]) -> Vec<bool> {
+        let mut surface = cairo::ImageSurface::create(cairo::Format::Rgb24, 200, 200).unwrap();
+        let stride = surface.stride() as usize;
+        {
+            let c = cairo::Context::new(&surface).unwrap();
+            c.set_source_rgb(1.0, 1.0, 1.0);
+            let _ = c.paint();
+            kinds.iter().for_each(|kind| draw_annotation(&c, kind));
+        }
+        surface.flush();
+        let data = surface.data().unwrap();
+        (0..200 * 200).map(|i| data[(i / 200) * stride + (i % 200) * 4 + 1] < 128).collect()
+    }
+
+    /// Erases `kind` bit by bit, as a moving eraser does, and checks that
+    /// what is left away from the eraser looks as it did before.
+    fn assert_erasing_moves_nothing(name: &str, kind: &AnnotationKind, path: &[(f64, f64)]) {
+        const RADIUS: f64 = 5.0;
+        let before = ink(std::slice::from_ref(kind));
+        let mut left = erasable_strokes(kind);
+        for &at in path {
+            left = left.iter().flat_map(|s| erase_from_stroke(s, at, RADIUS)).collect();
+        }
+        let after = ink(&left.into_iter().map(AnnotationKind::Stroke).collect::<Vec<_>>());
+        let (mut inked, mut moved) = (0, 0);
+        for i in 0..before.len() {
+            let (x, y) = ((i % 200) as f64 + 0.5, (i / 200) as f64 + 0.5);
+            // Next to the cut, the round ends differ.
+            if path.iter().all(|p| (p.0 - x).hypot(p.1 - y) > RADIUS + 8.0) {
+                inked += usize::from(before[i]);
+                moved += usize::from(before[i] != after[i]);
+            }
+        }
+        assert!(inked > 100, "{name}: only {inked} pixels to compare");
+        // A few pixels on the edges may round the other way.
+        assert!(moved * 25 <= inked, "{name}: {moved} pixels changed of {inked}");
+    }
+
+    #[test]
+    fn erasing_part_of_a_broken_line_leaves_its_dashes_where_they_were() {
+        let wave: Arc<[(f64, f64)]> =
+            (0..=36).map(|i| (10.0 + i as f64 * 5.0, 100.0 + 40.0 * (i as f64 * 0.275).sin())).collect();
+        for dash in [LineStyle::Solid, LineStyle::Dashed, LineStyle::Dotted, LineStyle::DashDot] {
+            for pressured in [false, true] {
+                let stroke = AnnotationKind::Stroke(StrokeAnnotation {
+                    points: wave.clone(),
+                    color: Color::BLACK,
+                    width: 4.0,
+                    pressures: if pressured { wave.iter().map(|_| 0.8).collect() } else { Arc::default() },
+                    dash,
+                    dash_start: 0.0,
+                });
+                let name = format!("{dash:?} stroke, pressure {pressured}");
+                // From the start along the line, then a second cut further on.
+                let mut path: Vec<_> = (0..=8).map(|i| {
+                    let t = i as f64 / 8.0;
+                    (wave[0].0 + (wave[1].0 - wave[0].0) * t, wave[0].1 + (wave[1].1 - wave[0].1) * t)
+                }).collect();
+                path.push(wave[20]);
+                assert_erasing_moves_nothing(&name, &stroke, &path);
+            }
+            for shape in [ShapeKind::Rectangle, ShapeKind::Ellipse, ShapeKind::Line, ShapeKind::Arrow] {
+                // Drawn from the bottom right to the top left.
+                let kind = AnnotationKind::Shape(ShapeAnnotation {
+                    shape,
+                    x0: 181.0,
+                    y0: 163.0,
+                    x1: 20.0,
+                    y1: 30.0,
+                    color: Color::BLACK,
+                    width: 4.0,
+                    fill: ShapeFill::None,
+                    corners: Vec::new(),
+                    dash,
+                });
+                let path: Vec<_> = match shape {
+                    ShapeKind::Rectangle => (0..5).map(|i| (100.0 + i as f64 * 3.0, 30.0)).collect(),
+                    ShapeKind::Ellipse => (0..5).map(|i| (95.0 + i as f64 * 3.0, 163.0)).collect(),
+                    _ => (0..5).map(|i| (100.5 + i as f64 * 1.61, 96.5 + i as f64 * 1.33)).collect(),
+                };
+                assert_erasing_moves_nothing(&format!("{dash:?} {shape:?}"), &kind, &path);
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_unseen_is_left_in_a_gap_between_dashes() {
+        // Width 4: dashes of 10, gaps of 12, so one gap is 10 to 22.
+        let line = StrokeAnnotation {
+            points: Arc::from([(0.0, 0.0), (21.0, 0.0)]),
+            color: Color::BLACK,
+            width: 4.0,
+            pressures: Arc::default(),
+            dash: LineStyle::Dashed,
+            dash_start: 0.0,
+        };
+        assert!(erase_from_stroke(&line, (3.0, 0.0), 6.0).is_empty());
+        let longer = StrokeAnnotation { points: Arc::from([(0.0, 0.0), (30.0, 0.0)]), ..line };
+        let left = erase_from_stroke(&longer, (3.0, 0.0), 6.0);
+        assert_eq!(left.len(), 1);
+        assert!((left[0].dash_start - left[0].points[0].0).abs() < 1e-6, "it goes on where it was");
     }
 
     /// How many of the pixels along y = 50 from x = 10 to 190 are inked
@@ -11254,6 +11455,7 @@ mod tests {
                 width: 4.0,
                 pressures: if pressured { points.iter().map(|_| 0.8).collect() } else { Arc::default() },
                 dash,
+                dash_start: 0.0,
             })
         };
         for pressured in [false, true] {
@@ -11939,6 +12141,7 @@ mod tests {
             width: 2.0,
             pressures: Arc::default(),
             dash: LineStyle::Solid,
+            dash_start: 0.0,
         });
         assert_eq!(annotation_bounds(&stroke), (2.0, 1.0, 6.0, 8.0));
 
@@ -11984,6 +12187,7 @@ mod tests {
             width: 2.0,
             pressures: Arc::default(),
             dash: LineStyle::Solid,
+            dash_start: 0.0,
         });
         let AnnotationKind::Stroke(s) = translate_annotation(&stroke, 10.0, -1.0) else {
             unreachable!()
@@ -12038,6 +12242,7 @@ mod tests {
             width: 1.0,
             pressures: Arc::default(),
             dash: LineStyle::Solid,
+            dash_start: 0.0,
         });
         assert_eq!(union_bounds(&[a, b]), (0.0, 0.0, 20.0, 15.0));
         assert_eq!(union_bounds(&[]), (0.0, 0.0, 0.0, 0.0));
@@ -12069,6 +12274,7 @@ mod tests {
             width: 2.0,
             pressures: Arc::default(),
             dash: LineStyle::Solid,
+            dash_start: 0.0,
         });
         assert!(eraser_hits(&stroke, 5.0, 1.0, 1.0), "within radius+halfwidth");
         assert!(!eraser_hits(&stroke, 5.0, 10.0, 1.0), "too far");
@@ -12109,6 +12315,7 @@ mod tests {
                 width: 4.0,
                 pressures: Arc::default(),
                 dash: LineStyle::Solid,
+                dash_start: 0.0,
             }),
         });
         let mut cache = PageCache::default();
