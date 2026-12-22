@@ -518,6 +518,37 @@ mod tests {
         }
     }
 
+    /// Exports a page with a PNG and a JPEG through the real worker, and
+    /// looks for them in the PDF: the sandboxed worker can't decode them
+    /// itself everywhere, and leaves an empty frame where they are missing.
+    #[test]
+    fn pictures_are_in_exported_pdfs() {
+        use crate::engine::document::{Annotation, AnnotationKind, Color, ImageAnnotation, PagePattern};
+        let mut doc = Document::new();
+        doc.insert_blank_page(0, 200.0, 100.0, Color::WHITE, PagePattern::Plain, 20.0);
+        let pictures: [&[u8]; 2] = [include_bytes!("testdata/red.png"), include_bytes!("testdata/blue.jpg")];
+        for (i, bytes) in pictures.into_iter().enumerate() {
+            let (x, bytes) = (10.0 + 100.0 * i as f64, bytes.into());
+            let image = ImageAnnotation { x, y: 10.0, width: 80.0, height: 80.0, bytes, crop: None };
+            let layer = doc.layers.first().map_or(uuid::Uuid::nil(), |l| l.id);
+            doc.pages[0].annotations.push(Annotation { id: uuid::Uuid::new_v4(), layer, kind: AnnotationKind::Image(image) });
+        }
+        let path = std::env::temp_dir().join(format!("inkpdf-export-test-{}.pdf", std::process::id()));
+        spawn_export_worker(&doc, &path).expect("exporting");
+        let exported = std::fs::read(&path).expect("reading the exported PDF");
+        let _ = std::fs::remove_file(&path);
+
+        let pdf = poppler::Document::from_bytes(&glib::Bytes::from_owned(exported), None).unwrap();
+        let mut surface = render_one_page(Some(&pdf), 0, 200, 100, 1.0, 1).unwrap();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        // Blue, green and red in the middle of each picture.
+        let at = |x: usize| <[u8; 3]>::try_from(&data[50 * stride + x * 4..][..3]).unwrap();
+        let ([_, g, r], [b, g2, _]) = (at(50), at(150));
+        assert!(r > 240 && g < 15, "no PNG in the PDF: {:?}", at(50));
+        assert!(b > 240 && g2 < 15, "no JPEG in the PDF: {:?}", at(150));
+    }
+
     /// Proves the sandbox actually blocks what it should - not just that
     /// applying it didn't print a warning. Runs `sandbox::run_selftest` in
     /// a real subprocess (applying Landlock/seccomp in this test process
