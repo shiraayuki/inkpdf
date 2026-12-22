@@ -17,6 +17,8 @@ All notable changes to inkpdf. The format follows
 ### Fixed
 - Pictures are in exported PDFs again: where the system decodes pictures in a program of its own
   (as on current Arch Linux), an empty frame was exported instead.
+- Small text of PDFs with Type 3 fonts (as printed from Chrome) keeps its thin strokes at 100 %
+  zoom and below; an E could look like an F.
 - Presenting from a later page shows that page at once; it was shifted down, or out of sight,
   until the next one was turned to.
 - Dragging the selection's Width slider is one step to undo, not one per width passed on the way.

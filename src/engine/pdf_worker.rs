@@ -112,6 +112,7 @@ pub fn run_render_worker() -> ! {
     // 0x0A byte. Buffered, a reply goes out in a few big writes.
     let mut stdout = std::io::BufWriter::with_capacity(1 << 16, stdout().lock());
     let mut doc: Option<poppler::Document> = None;
+    let mut has_type3 = None;
 
     loop {
         let Ok((req, blob)) = read_message::<RenderRequest, _>(&mut stdin) else {
@@ -126,6 +127,7 @@ pub fn run_render_worker() -> ! {
                         let page_sizes =
                             (0..n).map(|i| d.page(i as i32).map(|p| p.size()).unwrap_or((595.0, 842.0))).collect();
                         doc = Some(d);
+                        has_type3 = None;
                         RenderResponse::Loaded { page_sizes }
                     }
                     Err(e) => RenderResponse::Error(format!("could not open PDF: {e}")),
@@ -148,11 +150,15 @@ pub fn run_render_worker() -> ! {
             }
             RenderRequest::RenderPage { page_index, width, height, zoom } => {
                 let began = std::time::Instant::now();
+                let mut times = type3_times(zoom);
+                if times > 1 && !*has_type3.get_or_insert_with(|| doc.as_ref().is_some_and(has_type3_fonts)) {
+                    times = 1;
+                }
                 let millis = || began.elapsed().as_secs_f64() * 1000.0;
                 // Into shared memory handed over whole, if it can be made;
                 // else through the stream. Either way word of the memory
                 // comes first.
-                if let Ok((memory, stride)) = render_to_memory(doc.as_ref(), page_index, width, height, zoom) {
+                if let Ok((memory, stride)) = render_to_memory(doc.as_ref(), page_index, width, height, zoom, times) {
                     let millis = millis();
                     if ipc::send_memory(&mut stdout, Some(memory)).is_err() {
                         std::process::exit(0);
@@ -163,7 +169,7 @@ pub fn run_render_worker() -> ! {
                 if ipc::send_memory(&mut stdout, None).is_err() {
                     std::process::exit(0);
                 }
-                match render_one_page(doc.as_ref(), page_index, width, height, zoom) {
+                match render_one_page(doc.as_ref(), page_index, width, height, zoom, times) {
                     Ok(mut surface) => {
                         let header = RenderResponse::Rendered {
                             width: surface.width(),
@@ -319,14 +325,69 @@ fn render_one_page(
     width: i32,
     height: i32,
     zoom: f64,
+    times: i32,
 ) -> Result<cairo::ImageSurface> {
     let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)?;
-    paint_page(doc, page_index, &surface, zoom)?;
+    paint_page(doc, page_index, &surface, zoom, times)?;
     Ok(surface)
 }
 
-/// Paints page `page_index` of `doc` onto `surface` at `zoom`, on white.
-fn paint_page(doc: Option<&poppler::Document>, page_index: usize, surface: &cairo::ImageSurface, zoom: f64) -> Result<()> {
+/// How many times as big a page with Type 3 fonts is drawn at `zoom`, to
+/// be shrunk then: big enough for its letters to come out (nearly) whole.
+fn type3_times(zoom: f64) -> i32 {
+    if zoom < 2.5 { (4.0 / zoom.max(1.0)).ceil() as i32 } else { 1 }
+}
+
+/// It isn't drawn bigger than this many pixels, though.
+const TYPE3_MAX_PIXELS: i64 = 32_000_000;
+
+/// Whether `doc` has Type 3 fonts, as PDFs printed from Chrome do. cairo
+/// draws their letters as pictures cut to whole pixels, so that small ones
+/// lose a stroke at the edge (an L its foot, an E too: it reads F). Looks
+/// at the first pages only, for a long document's sake.
+fn has_type3_fonts(doc: &poppler::Document) -> bool {
+    const PAGES: i32 = 100;
+    let info = poppler::FontInfo::new(doc);
+    let Some(mut font) = info.scan(PAGES) else {
+        return false;
+    };
+    loop {
+        if font.font_type() == poppler::FontType::Type3 {
+            return true;
+        }
+        if !font.next() {
+            return false;
+        }
+    }
+}
+
+/// Paints page `page_index` of `doc` onto `surface` at `zoom`, on white;
+/// drawn `times` as big and shrunk (see `has_type3_fonts`).
+fn paint_page(
+    doc: Option<&poppler::Document>,
+    page_index: usize,
+    surface: &cairo::ImageSurface,
+    zoom: f64,
+    times: i32,
+) -> Result<()> {
+    let (width, height) = (surface.width(), surface.height());
+    if times > 1 {
+        if i64::from(width) * i64::from(height) * i64::from(times * times) > TYPE3_MAX_PIXELS {
+            return paint_page(doc, page_index, surface, zoom, times - 1);
+        }
+        let big = cairo::ImageSurface::create(cairo::Format::ARgb32, width * times, height * times)?;
+        paint_page(doc, page_index, &big, zoom * f64::from(times), 1)?;
+        {
+            let c = cairo::Context::new(surface)?;
+            c.scale(1.0 / f64::from(times), 1.0 / f64::from(times));
+            c.set_source_surface(&big, 0.0, 0.0)?;
+            c.source().set_filter(cairo::Filter::Good);
+            c.set_operator(cairo::Operator::Source);
+            c.paint()?;
+        }
+        surface.flush();
+        return Ok(());
+    }
     let doc = doc.ok_or_else(|| anyhow::anyhow!("no PDF loaded"))?;
     let page = doc.page(page_index as i32).ok_or_else(|| anyhow::anyhow!("page index out of range"))?;
     {
@@ -349,9 +410,12 @@ fn render_to_memory(
     width: i32,
     height: i32,
     zoom: f64,
+    times: i32,
 ) -> Result<(ipc::SharedMemory, i32)> {
     let stride = cairo::Format::ARgb32.stride_for_width(width.max(0) as u32)?;
-    let memory = ipc::paint_into_memory(width, height, stride, |surface| paint_page(doc, page_index, surface, zoom))?;
+    let memory = ipc::paint_into_memory(width, height, stride, |surface| {
+        paint_page(doc, page_index, surface, zoom, times)
+    })?;
     Ok((memory, stride))
 }
 
@@ -405,6 +469,54 @@ fn ask_for_picture(index: usize) -> Result<Option<cairo::ImageSurface>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page with lines of L's in a Type 3 font, 10 points high, on
+    /// baselines that fall differently between the pixels.
+    fn type3_pdf() -> Vec<u8> {
+        let glyph = "600 0 0 0 480 700 d1 0 0 80 700 re f 0 0 480 75 re f";
+        let lines: String = (0..10).map(|i| format!("1 0 0 1 20 {:.2} Tm (LLLLLLLLLL) Tj ", 20.0 + i as f64 * 15.1)).collect();
+        let text = format!("BT /F 10 Tf {lines}ET");
+        let objects = [
+            "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>".to_string(),
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 180]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>>".to_string(),
+            format!("<</Length {}>>stream\n{text}\nendstream", text.len()),
+            "<</Type/Font/Subtype/Type3/FontBBox[0 0 480 700]/FontMatrix[.001 0 0 .001 0 0]/FirstChar 76/LastChar 76\
+             /Widths[600]/Encoding<</Type/Encoding/Differences[76/L]>>/CharProcs<</L 6 0 R>>/Resources<<>>>>"
+                .to_string(),
+            format!("<</Length {}>>stream\n{glyph}\nendstream", glyph.len()),
+        ];
+        let mut out = "%PDF-1.4\n".to_string();
+        let mut offsets = Vec::new();
+        for (i, object) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
+        }
+        let xref = out.len();
+        out += &format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+        offsets.iter().for_each(|offset| out += &format!("{offset:010} 00000 n \n"));
+        out += &format!("trailer<</Size {}/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF", objects.len() + 1);
+        out.into_bytes()
+    }
+
+    #[test]
+    fn small_letters_of_type3_fonts_keep_their_strokes() {
+        let doc = poppler::Document::from_bytes(&glib::Bytes::from_owned(type3_pdf()), None).unwrap();
+        assert!(has_type3_fonts(&doc));
+        // How dark the page is in all, per page point: about the same at
+        // any size if nothing is missing.
+        let ink = |zoom: f64, times: i32| {
+            let (w, h) = ((100.0 * zoom) as i32, (180.0 * zoom) as i32);
+            let mut surface = render_one_page(Some(&doc), 0, w, h, zoom, times).unwrap();
+            let data = surface.data().unwrap();
+            data.as_chunks::<4>().0.iter().map(|p| 255.0 - f64::from(p[1])).sum::<f64>() / (zoom * zoom)
+        };
+        let whole = ink(16.0, 1);
+        for zoom in [0.7, 1.0, 1.25, 1.5, 2.0] {
+            let share = ink(zoom, type3_times(zoom)) / whole;
+            assert!((0.94..1.05).contains(&share), "at {zoom}: {share}");
+        }
+    }
 
     /// Proves the sandbox actually blocks what it should - not just that
     /// applying it didn't print a warning. Runs `sandbox::run_selftest` in
