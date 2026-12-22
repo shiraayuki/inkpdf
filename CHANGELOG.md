@@ -13,6 +13,8 @@ All notable changes to inkpdf. The format follows
 - The page number in the bottom right corner can be typed over to go to a page (Ctrl+G).
 - "Fit width" beside the zoom (Ctrl+2) makes the page as wide as fits beside the tools, and keeps it
   so when the window's size changes.
+- PDF text picked out with the Select tool's Text mode can be highlighted or underlined, or copied,
+  from a small bar that shows up at it.
 - The line style of selected pen strokes and shapes can be changed (solid, dashed, dotted, dash-dot).
 - Shortcuts for a new tab (Ctrl+T), closing the tab (Ctrl+W) and the whole page (Ctrl+0).
 - The arrow keys move selected objects, by a point at a time or with Shift by a cell of the snap grid.
@@ -32,6 +34,8 @@ All notable changes to inkpdf. The format follows
 ### Fixed
 - The text tool types over shapes, strokes and pictures too, so that a box can be labelled; a click
   there did nothing.
+- Highlighting PDF text that runs up or down, as on turned pages, covers the lines (was: a big blot).
+- Text being typed is kept when a page is added.
 - After closing a tab the next one shows the page it was scrolled to.
 
 ## [0.2.1] - 2026-12-22

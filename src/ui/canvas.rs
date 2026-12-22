@@ -904,6 +904,13 @@ impl PdfSelection {
     }
 }
 
+/// How picked-out PDF text can be marked.
+#[derive(Clone, Copy, PartialEq)]
+pub enum TextMark {
+    Highlight,
+    Underline,
+}
+
 /// The pages rendered for the screen. After a zoom change the old
 /// renders are kept as stale ones, shown scaled until each page is
 /// rendered again at the new zoom - so zooming never flashes blank pages.
@@ -4232,9 +4239,7 @@ impl Canvas {
                 Some(Command::FitWidth) => self.set_fit(Fit::Width),
                 Some(_) => self.zoom_out(),
                 None if ctrl && matches!(keyval, gdk::Key::c | gdk::Key::C) => {
-                    if let Some(text) = self.pdf_selection_text() {
-                        self.area.clipboard().set_text(&text);
-                    }
+                    self.copy_picked_text();
                 }
                 None if keyval == gdk::Key::Escape => self.clear_pdf_selection(),
                 None => return glib::Propagation::Proceed,
@@ -4301,9 +4306,7 @@ impl Canvas {
             // lets it go.
             if self.state.borrow().pdf_selection.is_some() {
                 if state.contains(gdk::ModifierType::CONTROL_MASK) && matches!(keyval, gdk::Key::c | gdk::Key::C) {
-                    if let Some(text) = self.pdf_selection_text() {
-                        self.area.clipboard().set_text(&text);
-                    }
+                    self.copy_picked_text();
                     return glib::Propagation::Stop;
                 }
                 if keyval == gdk::Key::Escape {
@@ -5750,9 +5753,8 @@ impl Canvas {
         self.area.queue_draw();
     }
 
-    /// Ends the drag that picks out PDF text. A highlight turns into
-    /// highlighter strokes, one per line, and the text is let go; a plain
-    /// selection stays for copying.
+    /// Ends the drag that picks out PDF text. A highlight is made and the
+    /// text let go; a plain selection stays, to copy or mark it.
     fn end_pdf_selection(&self) {
         let selection = {
             let mut st = self.state.borrow_mut();
@@ -5762,27 +5764,72 @@ impl Canvas {
         let Some(selection) = selection else {
             return;
         };
-        if !selection.highlight {
+        if selection.highlight {
+            self.mark_picked_text(TextMark::Highlight);
+        } else {
+            self.area.queue_draw();
+        }
+    }
+
+    /// Marks the PDF text picked out, with a straight stroke per line (one
+    /// undo entry): the highlighter's or, for a line under it, one in the
+    /// pen's color. The text is let go.
+    pub fn mark_picked_text(&self, mark: TextMark) {
+        let Some(selection) = self.state.borrow().pdf_selection else {
+            return;
+        };
+        if self.layer_to_draw().is_none() {
             return;
         }
-        self.state.borrow_mut().pdf_selection = None;
+        self.clear_pdf_selection();
         let Some(text) = self.page_text(selection.page) else {
             return;
         };
-        let (color, _) = {
-            let st = self.state.borrow();
-            (st.marker_color, st.marker_width)
-        };
-        let lines = line_boxes(&text.chars[selection.range()]);
+        let lines = text.chars.get(selection.range()).map(text_lines).unwrap_or_default();
         if lines.is_empty() {
-            self.area.queue_draw();
             return;
         }
+        let (marker, pen) = {
+            let st = self.state.borrow();
+            (st.marker_color, st.pen_color)
+        };
         self.record_change();
-        for rect in lines {
-            self.push_annotation(selection.page, AnnotationKind::Stroke(highlight_stroke(rect, color)));
+        for line in lines {
+            let stroke = match mark {
+                TextMark::Highlight => highlight_stroke(line.rect(), marker),
+                TextMark::Underline => underline_stroke(&line, pen),
+            };
+            self.push_annotation(selection.page, AnnotationKind::Stroke(stroke));
         }
         self.area.queue_draw();
+    }
+
+    /// Where the PDF text picked out shows in the visible area (x, y,
+    /// width, height), once its drag has ended; `None` if it is out of
+    /// view.
+    pub fn picked_text_in_view(&self) -> Option<Rect> {
+        let selection = {
+            let st = self.state.borrow();
+            st.pdf_selection.filter(|s| !st.pdf_selecting && !s.highlight)?
+        };
+        let text = self.page_text(selection.page)?;
+        let (x, y, w, h) = union_rects(line_boxes(text.chars.get(selection.range())?))?;
+        let st = self.state.borrow();
+        let z = st.zoom;
+        let (left, top) = page_origin(&st.doc.as_ref()?.pages, &st.tops, z, self.area.width() as f64, selection.page)?;
+        let (hadj, vadj) = (self.root.hadjustment(), self.root.vadjustment());
+        let (x, y) = (left + x * z - hadj.value(), top + y * z - vadj.value());
+        let (w, h) = (w * z, h * z);
+        (x < hadj.page_size() && x + w > 0.0 && y < vadj.page_size() && y + h > 0.0).then_some((x, y, w, h))
+    }
+
+    /// Copies the PDF text picked out, if any. Returns whether there was.
+    pub fn copy_picked_text(&self) -> bool {
+        let text = self.pdf_selection_text();
+        if let Some(text) = &text {
+            self.area.clipboard().set_text(text);
+        }
+        text.is_some()
     }
 
     /// The PDF text picked out with the Select tool, if any.
@@ -5793,7 +5840,7 @@ impl Canvas {
         (!picked.trim().is_empty()).then_some(picked)
     }
 
-    fn clear_pdf_selection(&self) {
+    pub fn clear_pdf_selection(&self) {
         if self.state.borrow_mut().pdf_selection.take().is_some() {
             self.area.queue_draw();
         }
@@ -8032,53 +8079,114 @@ fn char_at(text: &PageText, x: f64, y: f64, exact: bool) -> Option<usize> {
 }
 
 /// A straight highlighter stroke over one line of text (`rect`): as tall
-/// as the line, its round ends reaching just past the text.
+/// as the line, its round ends reaching just past the text. It runs the way
+/// the box is longer, as lines on a turned page run up or down.
 fn highlight_stroke((x, y, w, h): Rect, color: Color) -> StrokeAnnotation {
-    let cy = y + h / 2.0;
-    let inset = (h / 4.0).min(w / 2.0);
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    let (points, width) = if h > w {
+        let inset = (w / 4.0).min(h / 2.0);
+        ([(cx, y + inset), (cx, y + h - inset)], w)
+    } else {
+        let inset = (h / 4.0).min(w / 2.0);
+        ([(x + inset, cy), (x + w - inset, cy)], h)
+    };
+    straight_stroke(points, width, color)
+}
+
+/// A line under one line of text, thin for its size: along the side the
+/// letters stand on, which on a turned page is the left or right one.
+fn underline_stroke(line: &TextLine, color: Color) -> StrokeAnnotation {
+    let (x, y, w, h) = line.rect();
+    let size = if line.turned() { w } else { h };
+    let width = (size * 0.06).max(0.6);
+    // The box reaches down as far as a "g" does; at its very end the line
+    // is clear of the letters but not of the next line.
+    let off = size * 0.05;
+    let points = if !line.turned() {
+        [(x, y + h - off), (x + w, y + h - off)]
+    } else if line.last.1 > line.first.1 {
+        [(x + off, y), (x + off, y + h)]
+    } else {
+        [(x + w - off, y + h), (x + w - off, y)]
+    };
+    straight_stroke(points, width, color)
+}
+
+fn straight_stroke(points: [(f64, f64); 2], width: f64, color: Color) -> StrokeAnnotation {
     StrokeAnnotation {
-        points: Arc::from([(x + inset, cy), (x + w - inset, cy)]),
+        points: Arc::from(points),
         color,
-        width: h,
+        width,
         pressures: Arc::default(),
         dash: LineStyle::Solid,
         dash_start: 0.0,
     }
 }
 
-/// The boxes covering `chars`, one per line: characters whose boxes share
-/// most of their height belong to the same line - or, on a turned page
-/// where lines run up or down, most of their width. Whitespace adds nothing.
+/// One line of PDF text.
+struct TextLine {
+    /// Its box: x1, y1, x2, y2.
+    edges: (f64, f64, f64, f64),
+    /// How many characters it has, and the middles of the first and last.
+    count: usize,
+    first: (f64, f64),
+    last: (f64, f64),
+}
+
+impl TextLine {
+    fn rect(&self) -> Rect {
+        let (x1, y1, x2, y2) = self.edges;
+        (x1, y1, x2 - x1, y2 - y1)
+    }
+
+    /// Whether it runs up or down, as on a turned page.
+    fn turned(&self) -> bool {
+        (self.last.1 - self.first.1).abs() > (self.last.0 - self.first.0).abs()
+    }
+}
+
+/// The boxes covering `chars`, one per line (see `text_lines`).
 fn line_boxes(chars: &[(char, CharBox)]) -> Vec<Rect> {
-    // Each line's box (x1, y1, x2, y2) and how many characters it has.
-    let mut lines: Vec<(Rect, usize)> = Vec::new();
+    text_lines(chars).iter().map(TextLine::rect).collect()
+}
+
+/// The lines `chars` are in: characters whose boxes share most of their
+/// height belong to the same line - or, on a turned page where lines run up
+/// or down, most of their width. Whitespace adds nothing.
+fn text_lines(chars: &[(char, CharBox)]) -> Vec<TextLine> {
+    let mut lines: Vec<TextLine> = Vec::new();
     for &(ch, b) in chars {
         let [x1, y1, x2, y2] = b.map(f64::from);
         if ch.is_whitespace() || x2 <= x1 || y2 <= y1 {
             continue;
         }
         let (cx, cy) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
-        let same_line = |(line, count): &(Rect, usize)| {
-            let across = cy > line.1 && cy < line.3 && x1 >= line.0 - 1.0;
-            // A line running up or down: one character so far or taller
-            // than wide, the new one below or above it within its height.
-            let upright = *count == 1 || line.3 - line.1 >= line.2 - line.0;
-            let gap = (y1 - line.3).max(line.1 - y2);
-            let down = upright && cx > line.0 && cx < line.2 && gap < y2 - y1;
+        let same_line = |line: &TextLine| {
+            let (left, top, right, bottom) = line.edges;
+            let across = cy > top && cy < bottom && x1 >= left - 1.0;
+            // A line running up or down (or one character so far, which may
+            // become one): the new one is below or above it, at most about
+            // a letter away, as with a space between them.
+            let upright = line.count == 1 || line.turned();
+            let gap = (y1 - bottom).max(top - y2);
+            let letter = if line.count == 1 { bottom - top } else { right - left };
+            let down = upright && cx > left && cx < right && gap < letter.max(y2 - y1);
             across || down
         };
         match lines.last_mut() {
-            Some((line, count)) if same_line(&(*line, *count)) => {
-                *count += 1;
+            Some(found) if same_line(found) => {
+                found.count += 1;
+                found.last = (cx, cy);
+                let line = &mut found.edges;
                 line.0 = line.0.min(x1);
                 line.1 = line.1.min(y1);
                 line.2 = line.2.max(x2);
                 line.3 = line.3.max(y2);
             }
-            _ => lines.push(((x1, y1, x2, y2), 1)),
+            _ => lines.push(TextLine { edges: (x1, y1, x2, y2), count: 1, first: (cx, cy), last: (cx, cy) }),
         }
     }
-    lines.into_iter().map(|((x1, y1, x2, y2), _)| (x1, y1, x2 - x1, y2 - y1)).collect()
+    lines
 }
 
 /// Draws the snap grid over a page (page-point coordinates, context scaled
@@ -10852,6 +10960,34 @@ mod tests {
         let stroke = highlight_stroke((10.0, 100.0, 60.0, 12.0), MARKER_COLOR);
         assert_eq!(stroke.width, 12.0);
         assert_eq!(*stroke.points, [(13.0, 106.0), (67.0, 106.0)]);
+    }
+
+    #[test]
+    fn marks_on_turned_text_run_up_or_down() {
+        // Three letters below each other: read downwards, they stand on
+        // their boxes' left side; read upwards, on the right one.
+        let mut chars: Vec<(char, CharBox)> =
+            (0..3).map(|i| ('a', [100.0, 10.0 * i as f32, 112.0, 10.0 * i as f32 + 10.0])).collect();
+        let under = |chars: &[(char, CharBox)]| {
+            let lines = text_lines(chars);
+            assert_eq!(lines.len(), 1);
+            let highlight = highlight_stroke(lines[0].rect(), MARKER_COLOR);
+            assert_eq!((highlight.width, highlight.points[0].0, highlight.points[1].0), (12.0, 106.0, 106.0));
+            let points = underline_stroke(&lines[0], Color::BLACK).points;
+            assert_eq!(points[0].0, points[1].0);
+            points[0].0
+        };
+        assert!((100.0..102.0).contains(&under(&chars)));
+        chars.reverse();
+        assert!((110.0..112.0).contains(&under(&chars)));
+        // A space next to a narrow letter doesn't end the line.
+        let narrow = [('A', 0.0, 10.0), (' ', 10.0, 14.0), ('i', 14.0, 17.0), ('l', 17.0, 20.0), (' ', 20.0, 24.0), ('i', 24.0, 27.0)];
+        let narrow = narrow.map(|(ch, y1, y2)| (ch, [100.0, y1, 112.0, y2]));
+        assert_eq!(text_lines(&narrow).len(), 1);
+        // Upright text is underlined at the bottom of its box.
+        let line = page_text(&[("abc", 100.0)]);
+        let points = underline_stroke(&text_lines(&line.chars)[0], Color::BLACK).points;
+        assert!(points[0].1 == points[1].1 && (110.0..112.0).contains(&points[0].1));
     }
 
     #[test]

@@ -19,7 +19,7 @@ use crate::ui::settings::{self, AppSettings, Session, SessionSplit, SessionTab};
 use crate::ui::shortcuts::{self, Command, Keymap};
 use crate::ui::tab_strip::TabStripLayout;
 use crate::ui::widgets::{flare, icon_button, figures, outline_button, separator, text_button};
-use crate::ui::{sidebar, style, tools};
+use crate::ui::{picked_text, sidebar, style, tools};
 
 const DEFAULT_WIDTH: i32 = 1200;
 const DEFAULT_HEIGHT: i32 = 800;
@@ -1895,6 +1895,7 @@ pub fn build(app: &adw::Application) -> WindowUi {
     overlay.add_overlay(&status.widget);
     let search_bar = build_search_bar(&canvas);
     overlay.add_overlay(&search_bar.widget);
+    picked_text::build(&canvas, &overlay);
 
     // --- top bar: sidebar toggle, tabs, menu. Wrapped in a WindowHandle so the
     // window can be dragged by any empty part of it.
