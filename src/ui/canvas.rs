@@ -1278,7 +1278,7 @@ pub struct SnapGrid {
 
 impl Default for SnapGrid {
     fn default() -> Self {
-        Self { enabled: true, size: 10.0, offset: 0.0 }
+        Self { enabled: false, size: 10.0, offset: 0.0 }
     }
 }
 

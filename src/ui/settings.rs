@@ -46,7 +46,7 @@ pub struct AppSettings {
     /// Whether a selection drag also takes objects it only touches, rather
     /// than just those it fully encloses.
     pub select_touching: bool,
-    /// The invisible grid newly placed and drawn objects snap to: on/off,
+    /// The grid newly placed and drawn objects snap to: on/off,
     /// cell size and the first line's distance from the page edge (points).
     pub snap_enabled: bool,
     pub snap_size: f64,
@@ -129,7 +129,7 @@ impl Default for AppSettings {
             blank_pattern_spacing: DEFAULT_PATTERN_SPACING,
             autosave_minutes: 2,
             select_touching: true,
-            snap_enabled: true,
+            snap_enabled: false,
             snap_size: 10.0,
             snap_offset: 0.0,
             straighten_lines: true,
