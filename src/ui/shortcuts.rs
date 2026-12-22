@@ -29,6 +29,7 @@ pub enum Command {
     ToBack,
     ZoomIn,
     ZoomOut,
+    FitWidth,
     GoToPage,
     Select,
     Pen,
@@ -49,7 +50,7 @@ pub struct CommandInfo {
 }
 
 /// Every command, tools first, in the order Settings lists them.
-pub const COMMANDS: [CommandInfo; 23] = [
+pub const COMMANDS: [CommandInfo; 24] = [
     CommandInfo { command: Command::Select, id: "select", label: "Select", defaults: &["s"] },
     CommandInfo { command: Command::Pen, id: "pen", label: "Pen", defaults: &["p"] },
     CommandInfo { command: Command::Highlighter, id: "highlighter", label: "Highlighter", defaults: &["h"] },
@@ -74,6 +75,7 @@ pub const COMMANDS: [CommandInfo; 23] = [
         label: "Zoom out",
         defaults: &["<Control>minus", "<Control>KP_Subtract"],
     },
+    CommandInfo { command: Command::FitWidth, id: "fit-width", label: "Fit width", defaults: &["<Control>2"] },
     CommandInfo { command: Command::GoToPage, id: "go-to-page", label: "Go to page", defaults: &["<Control>g"] },
     CommandInfo { command: Command::Find, id: "find", label: "Find", defaults: &["<Control>f"] },
     CommandInfo { command: Command::Present, id: "present", label: "Present", defaults: &["F5"] },

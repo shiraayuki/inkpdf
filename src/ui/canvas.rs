@@ -3189,6 +3189,24 @@ impl Canvas {
         self.zoom_around(zoom, hadj.page_size() / 2.0, vadj.page_size() / 2.0);
     }
 
+    /// Zooms so that the page in view is as wide as the view, keeping the
+    /// height it is scrolled to.
+    pub fn fit_width(&self) {
+        let (hadj, vadj) = (self.root.hadjustment(), self.root.vadjustment());
+        let (view_w, view_h) = (hadj.page_size(), vadj.page_size());
+        let spot = {
+            let st = self.state.borrow();
+            let pages = st.doc.as_ref().map_or(&[][..], |d| &d.pages[..]);
+            let middle = (hadj.value() + view_w / 2.0, vadj.value() + view_h / 2.0);
+            page_spot(pages, &st.tops, st.zoom, self.area.width() as f64, middle)
+                .and_then(|(page, _, y)| Some((page, pages.get(page)?.width, y)))
+        };
+        if let Some((page, width, y)) = spot {
+            let zoom = fitting_zoom(width, view_w);
+            self.zoom_keeping(zoom, Some((page, width / 2.0, y)), (view_w / 2.0, view_h / 2.0));
+        }
+    }
+
     /// Zooms to `zoom` keeping the content under (`x`, `y`) - a point in the
     /// visible area - where it is.
     pub fn zoom_around(&self, zoom: f64, x: f64, y: f64) {
@@ -4033,9 +4051,11 @@ impl Canvas {
         // Only to read in: zooming, and copying or letting go of picked-out text.
         if self.state.borrow().read_only {
             let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
-            let zoom = self.state.borrow().keymap.find(&[Command::ZoomIn, Command::ZoomOut], keyval, state);
+            let zooms = [Command::ZoomIn, Command::ZoomOut, Command::FitWidth];
+            let zoom = self.state.borrow().keymap.find(&zooms, keyval, state);
             match zoom {
                 Some(Command::ZoomIn) => self.zoom_in(),
+                Some(Command::FitWidth) => self.fit_width(),
                 Some(_) => self.zoom_out(),
                 None if ctrl && matches!(keyval, gdk::Key::c | gdk::Key::C) => {
                     if let Some(text) = self.pdf_selection_text() {
@@ -4050,7 +4070,8 @@ impl Canvas {
         // Undo, redo and zoom work in every mode (any active edit is
         // committed first) - on whatever keys they are set to, as long as
         // those take a modifier: a plain letter types while editing.
-        let command = self.state.borrow().keymap.find(&[Command::Redo, Command::Undo, Command::ZoomIn, Command::ZoomOut], keyval, state);
+        let commands = [Command::Redo, Command::Undo, Command::ZoomIn, Command::ZoomOut, Command::FitWidth];
+        let command = self.state.borrow().keymap.find(&commands, keyval, state);
         let plain_while_editing = self.state.borrow().editing.is_some()
             && !state.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK);
         if let Some(command) = command.filter(|_| !plain_while_editing) {
@@ -4058,6 +4079,7 @@ impl Canvas {
                 Command::Redo => self.redo(),
                 Command::Undo => self.undo(),
                 Command::ZoomIn => self.zoom_in(),
+                Command::FitWidth => self.fit_width(),
                 _ => self.zoom_out(),
             }
             return glib::Propagation::Stop;
@@ -7025,6 +7047,12 @@ fn presenting_tops(pages: &[Page], z: f64, view_h: f64) -> Vec<f64> {
         .collect();
     tops.push(pages.len() as f64 * view_h);
     tops
+}
+
+/// The zoom at which a page `width` points wide takes up a view `view`
+/// wide, but for a little room at the sides.
+fn fitting_zoom(width: f64, view: f64) -> f64 {
+    ((view - PAGE_GAP) / width.max(1.0)).clamp(MIN_ZOOM, MAX_ZOOM)
 }
 
 /// The zoom that fits each of `pages` whole into a `view`.
@@ -12785,6 +12813,13 @@ mod tests {
         assert_eq!(annotation_bounds(&moved), (5.0, 3.0, 20.0, 10.0));
         // Images are deliberately not erasable (like text boxes).
         assert!(!eraser_hits(&image, 4.0, 5.0, 50.0));
+    }
+
+    #[test]
+    fn a_page_fits_the_width_of_the_view() {
+        assert_eq!(fitting_zoom(600.0, 1216.0), 2.0);
+        assert_eq!(fitting_zoom(600.0, 1.0), MIN_ZOOM);
+        assert_eq!(fitting_zoom(1.0, 1000.0), MAX_ZOOM);
     }
 
     #[test]

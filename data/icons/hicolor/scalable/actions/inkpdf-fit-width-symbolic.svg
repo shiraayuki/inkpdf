@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- an arrow both ways between two edges: as wide as the view -->
+<svg xmlns="http://www.w3.org/2000/svg" height="16px" viewBox="0 0 16 16" width="16px"><g fill="#2e3436"><rect x="0" y="2" width="1.8" height="12" rx="0.9"/><rect x="14.2" y="2" width="1.8" height="12" rx="0.9"/><path d="M 6.2 4.2 v 2.8 h 3.6 v -2.8 l 3.6 3.8 l -3.6 3.8 v -2.8 h -3.6 v 2.8 l -3.6 -3.8 z"/></g></svg>

@@ -2495,6 +2495,7 @@ fn build_status_chip(canvas: &Canvas) -> StatusChip {
 
     let zoom_out = icon_button("list-remove-symbolic", "Zoom out (Ctrl+-)");
     let zoom_in = icon_button("list-add-symbolic", "Zoom in (Ctrl++)");
+    let fit_width = icon_button("inkpdf-fit-width-symbolic", "Fit width (Ctrl+2)");
     let zoom_label = figures("");
     zoom_label.set_width_chars(5);
     let zoom_reset = gtk::Button::builder()
@@ -2513,6 +2514,7 @@ fn build_status_chip(canvas: &Canvas) -> StatusChip {
     content.append(&zoom_out);
     content.append(&zoom_reset);
     content.append(&zoom_in);
+    content.append(&fit_width);
     let fold_divider = separator(gtk::Orientation::Vertical);
     fold_divider.set_margin_top(11);
     fold_divider.set_margin_bottom(11);
@@ -2617,6 +2619,14 @@ fn build_status_chip(canvas: &Canvas) -> StatusChip {
             });
         }
         page_field.add_controller(focus);
+    }
+    {
+        let canvas = canvas.clone();
+        let refresh = refresh.clone();
+        fit_width.connect_clicked(move |_| {
+            canvas.fit_width();
+            refresh();
+        });
     }
     {
         let canvas = canvas.clone();
