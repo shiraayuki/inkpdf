@@ -17,6 +17,8 @@ All notable changes to inkpdf. The format follows
 ### Fixed
 - Pictures are in exported PDFs again: where the system decodes pictures in a program of its own
   (as on current Arch Linux), an empty frame was exported instead.
+- Presenting from a later page shows that page at once; it was shifted down, or out of sight,
+  until the next one was turned to.
 - Dragging the selection's Width slider is one step to undo, not one per width passed on the way.
 
 ## [0.2.0] - 2026-12-22

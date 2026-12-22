@@ -1745,14 +1745,19 @@ impl Canvas {
             self.root.hadjustment().connect_value_changed(move |_| area.queue_draw());
         }
         // Presenting, the pages follow the view's size (going full screen,
-        // say).
+        // say). The size changes while GTK lays the window out, when a new
+        // size or place for the area would get lost: so right after that.
         for adjustment in [self.root.hadjustment(), self.root.vadjustment()] {
             let this = self.clone();
             adjustment.connect_page_size_notify(move |_| {
                 let view = (this.root.hadjustment().page_size(), this.root.vadjustment().page_size());
                 let refit = this.state.borrow().presenting.is_some_and(|p| p.view != view);
                 if refit {
-                    this.fit_presentation();
+                    let this = this.clone();
+                    glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
+                        this.fit_presentation();
+                        glib::ControlFlow::Break
+                    });
                 }
             });
         }
