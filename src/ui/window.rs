@@ -3125,6 +3125,11 @@ pub(crate) type MenuItem = (&'static str, bool, Box<dyn Fn()>);
 /// one closes the menu first and runs the action right after - an action may
 /// well remove the very widget the menu hangs on (closing a tab, say).
 pub(crate) fn show_menu(anchor: &impl IsA<gtk::Widget>, items: Vec<MenuItem>) {
+    show_menu_at(anchor, None, items);
+}
+
+/// Like `show_menu`, but at the point `at` of `anchor`, if there is one.
+pub(crate) fn show_menu_at(anchor: &impl IsA<gtk::Widget>, at: Option<(f64, f64)>, items: Vec<MenuItem>) {
     let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let popover = gtk::Popover::builder().autohide(true).has_arrow(false).build();
     popover.add_css_class("rl-menu");
@@ -3147,6 +3152,11 @@ pub(crate) fn show_menu(anchor: &impl IsA<gtk::Widget>, items: Vec<MenuItem>) {
 
     popover.set_child(Some(&list));
     popover.set_parent(anchor);
+    if let Some((x, y)) = at {
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        popover.set_halign(gtk::Align::Start);
+        popover.set_position(gtk::PositionType::Bottom);
+    }
     popover.connect_closed(|p| p.unparent());
     popover.popup();
 }

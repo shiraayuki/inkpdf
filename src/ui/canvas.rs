@@ -20,6 +20,7 @@ use crate::engine::document::{
     FillChange, LatexAnnotation, MarkdownAnnotation, Page, PageKind, PagePattern, PdfSource, ShapeAnnotation, ShapeFill,
     LineStyle, ShapeKind, StrokeAnnotation, TextAnnotation, TextRun, TextStyle,
 };
+use crate::engine::storage;
 use crate::engine::pdf::{CharBox, OutlineEntry, PageText, PdfDocument, RenderTicket, Urgency};
 use crate::ui::shortcuts::{Command, Keymap};
 
@@ -1387,6 +1388,7 @@ const LASER_FADE: Duration = Duration::from_millis(1000);
 
 /// Callbacks run (debounced) after the canvas redraws - see `connect_changed`.
 type Listeners = Rc<RefCell<Vec<Rc<dyn Fn()>>>>;
+type MenuListeners = Rc<RefCell<Vec<Rc<dyn Fn((f64, f64), (usize, f64, f64))>>>>;
 type FlagListeners = Rc<RefCell<Vec<Rc<dyn Fn(bool)>>>>;
 
 #[derive(Clone)]
@@ -1399,6 +1401,10 @@ pub struct Canvas {
     zoom_listeners: Listeners,
     /// Told whether the stylus's eraser is in use (see `connect_eraser_held`).
     eraser_listeners: FlagListeners,
+    /// See `connect_select_wanted`.
+    select_listeners: Listeners,
+    /// See `connect_menu`.
+    menu_listeners: MenuListeners,
 }
 
 impl Canvas {
@@ -1577,6 +1583,8 @@ impl Canvas {
         let canvas = Self { root, area, state, listeners,
             zoom_listeners: Rc::new(RefCell::new(Vec::new())),
             eraser_listeners: Rc::new(RefCell::new(Vec::new())),
+            select_listeners: Rc::default(),
+            menu_listeners: Rc::default(),
         };
         canvas.attach_input();
         canvas
@@ -1710,18 +1718,40 @@ impl Canvas {
         // separate gesture bound to the secondary button, so it never
         // competes with the plain (left-click) move drag above; update/end
         // are shared with it since both just react to `state.dragging`.
+        // A right-click that doesn't move opens the menu; `press` is where
+        // it was while that is still open.
+        let press: Rc<Cell<Option<(f64, f64)>>> = Rc::default();
         let resize_drag = gtk::GestureDrag::builder().button(gdk::BUTTON_SECONDARY).build();
         {
-            let this = self.clone();
-            resize_drag.connect_drag_begin(move |_, x, y| this.on_resize_drag_begin(x, y));
+            let (this, press) = (self.clone(), press.clone());
+            resize_drag.connect_drag_begin(move |gesture, x, y| {
+                // A stylus's barrel button erases (see `note_eraser`).
+                let stylus = gesture.current_event().is_some_and(|e| e.device_tool().is_some());
+                if stylus {
+                    this.on_resize_drag_begin(x, y);
+                }
+                press.set((!stylus).then_some((x, y)));
+            });
+        }
+        {
+            let (this, press) = (self.clone(), press.clone());
+            resize_drag.connect_drag_update(move |_, ox, oy| {
+                if let Some((x, y)) = press.get() {
+                    if ox * ox + oy * oy < DRAG_THRESHOLD_SQ {
+                        return;
+                    }
+                    press.set(None);
+                    this.on_resize_drag_begin(x, y);
+                }
+                this.on_drag_update(ox, oy);
+            });
         }
         {
             let this = self.clone();
-            resize_drag.connect_drag_update(move |_, ox, oy| this.on_drag_update(ox, oy));
-        }
-        {
-            let this = self.clone();
-            resize_drag.connect_drag_end(move |_, _, _| this.on_drag_end());
+            resize_drag.connect_drag_end(move |_, _, _| match press.take() {
+                Some((x, y)) => this.open_menu(x, y),
+                None => this.on_drag_end(),
+            });
         }
         self.area.add_controller(resize_drag);
 
@@ -3962,26 +3992,9 @@ impl Canvas {
     /// Inserts the clipboard's text at the cursor (replacing any selection),
     /// preserving embedded newlines/tabs so multi-line pastes land as actual
     /// line breaks rather than being silently stripped like other control
-    /// characters. Without an active text edit, an image on the clipboard is
-    /// pasted as a new image annotation instead. Clipboard reads are async in
-    /// GTK4, so this only queues the insert - it lands once the read completes.
-    fn paste_from_clipboard(&self) {
-        if self.state.borrow().editing.is_none() {
-            let this = self.clone();
-            self.area.clipboard().read_texture_async(gio::Cancellable::NONE, move |result| {
-                let Ok(Some(texture)) = result else {
-                    return;
-                };
-                // Clipboard images arrive as a decoded texture; PNG keeps the
-                // paste lossless in the (compressed) stored bytes.
-                let png = texture.save_to_png_bytes();
-                if let Err(err) = this.insert_image_bytes(png.to_vec()) {
-                    eprintln!("clipboard image paste failed: {err:#}");
-                }
-            });
-            return;
-        }
-
+    /// characters. Clipboard reads are async in GTK4, so this only queues
+    /// the insert - it lands once the read completes.
+    fn paste_text(&self) {
         let this = self.clone();
         self.area.clipboard().read_text_async(gio::Cancellable::NONE, move |result| {
             let Ok(Some(text)) = result else {
@@ -4050,6 +4063,10 @@ impl Canvas {
         if self.state.borrow().editing.is_none() {
             // Not editing: the selection goes in front of or behind the rest.
             if self.selection().is_some() {
+                if self.state.borrow().keymap.matches(Command::Duplicate, keyval, state) {
+                    self.duplicate_selection();
+                    return glib::Propagation::Stop;
+                }
                 let order = self.state.borrow().keymap.find(&[Command::ToFront, Command::ToBack], keyval, state);
                 if let Some(command) = order {
                     self.arrange_selection(command == Command::ToFront);
@@ -4082,10 +4099,22 @@ impl Canvas {
                     return glib::Propagation::Stop;
                 }
             }
-            // Ctrl+V with no text edit open pastes a clipboard image.
-            if state.contains(gdk::ModifierType::CONTROL_MASK) && matches!(keyval, gdk::Key::v | gdk::Key::V) {
-                self.paste_from_clipboard();
-                return glib::Propagation::Stop;
+            if state.contains(gdk::ModifierType::CONTROL_MASK) {
+                match keyval {
+                    gdk::Key::c | gdk::Key::C if self.has_selection() => {
+                        self.copy_selection();
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::x | gdk::Key::X if self.has_selection() => {
+                        self.cut_selection();
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::v | gdk::Key::V => {
+                        self.paste(None);
+                        return glib::Propagation::Stop;
+                    }
+                    _ => {}
+                }
             }
             return glib::Propagation::Proceed;
         }
@@ -4130,7 +4159,7 @@ impl Canvas {
             gdk::Key::a | gdk::Key::A if ctrl => self.edit_mut(TextEdit::select_all),
             gdk::Key::c | gdk::Key::C if ctrl => self.copy_selection_to_clipboard(),
             gdk::Key::x | gdk::Key::X if ctrl => self.cut_selection_to_clipboard(),
-            gdk::Key::v | gdk::Key::V if ctrl => self.paste_from_clipboard(),
+            gdk::Key::v | gdk::Key::V if ctrl => self.paste_text(),
             _ => match keyval.to_unicode() {
                 Some(ch) if !ch.is_control() => {
                     let style = self.typing_style();
@@ -4815,6 +4844,209 @@ impl Canvas {
     }
 
     /// Removes every lasso-selected annotation (one undo entry).
+    /// The selected annotations, in the order they are drawn, and the page
+    /// they are on.
+    fn selected_marks(&self) -> Option<(usize, Vec<Annotation>)> {
+        let (page, ids) = self.selection()?;
+        let st = self.state.borrow();
+        let annotations = &st.doc.as_ref()?.pages.get(page)?.annotations;
+        let marks: Vec<Annotation> = annotations.iter().filter(|a| ids.contains(&a.id)).cloned().collect();
+        (!marks.is_empty()).then_some((page, marks))
+    }
+
+    /// Puts the selection on the clipboard, for `paste` here, in another tab
+    /// or another window; other apps get the text in it. Returns whether
+    /// there was one.
+    pub fn copy_selection(&self) -> bool {
+        self.commit_editing();
+        let Some((_, marks)) = self.selected_marks() else {
+            return false;
+        };
+        let text = marks_text(&marks);
+        let bytes = match marks_to_bytes(marks) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                eprintln!("copying the selection failed: {err:#}");
+                return false;
+            }
+        };
+        let mut content = vec![gdk::ContentProvider::for_bytes(MARKS_MIME, &glib::Bytes::from_owned(bytes))];
+        if !text.is_empty() {
+            content.push(gdk::ContentProvider::for_value(&text.to_value()));
+        }
+        if let Err(err) = self.area.clipboard().set_content(Some(&gdk::ContentProvider::new_union(&content))) {
+            eprintln!("copying the selection failed: {err}");
+            return false;
+        }
+        true
+    }
+
+    pub fn cut_selection(&self) {
+        // Nothing goes that isn't on the clipboard.
+        if self.copy_selection() {
+            self.delete_selection();
+        }
+    }
+
+    /// Adds a copy of the selection a little beside it, on the same layers,
+    /// and selects that. The clipboard stays as it is.
+    pub fn duplicate_selection(&self) {
+        self.commit_editing();
+        if let Some((page, marks)) = self.selected_marks() {
+            self.place_marks(marks, page, Place::Beside, true);
+        }
+    }
+
+    /// Whether the clipboard holds something `paste` can put on a page.
+    pub fn can_paste(&self) -> bool {
+        let formats = self.area.clipboard().formats();
+        formats.contain_mime_type(MARKS_MIME)
+            || formats.contains_type(gdk::Texture::static_type())
+            || formats.mime_types().iter().any(|mime| mime.starts_with("image/"))
+    }
+
+    /// Pastes objects copied with `copy_selection`, or else a picture: onto
+    /// the page in view, objects where they were if that is in view too,
+    /// or around `at` (a page and a point on it). Reading the clipboard
+    /// takes a moment: they land once that is done.
+    pub fn paste(&self, at: Option<(usize, f64, f64)>) {
+        self.commit_editing();
+        let this = self.clone();
+        let clipboard = self.area.clipboard();
+        if clipboard.formats().contain_mime_type(MARKS_MIME) {
+            glib::spawn_future_local(async move {
+                match read_marks(&clipboard).await {
+                    Ok(marks) => {
+                        let (page, place) = match at {
+                            Some((page, x, y)) => (page, Place::Around((x, y))),
+                            None => (this.current_index(), Place::InView),
+                        };
+                        this.place_marks(marks, page, place, false);
+                    }
+                    Err(err) => eprintln!("pasting failed: {err:#}"),
+                }
+            });
+            return;
+        }
+        clipboard.read_texture_async(gio::Cancellable::NONE, move |result| {
+            let Ok(Some(texture)) = result else {
+                return;
+            };
+            // Clipboard images arrive as a decoded texture; PNG keeps the
+            // paste lossless in the (compressed) stored bytes.
+            let png = texture.save_to_png_bytes();
+            if let Err(err) = this.insert_image_bytes(png.to_vec()) {
+                eprintln!("clipboard image paste failed: {err:#}");
+            }
+        });
+    }
+
+    /// Puts copies of `marks` on `page` in front of what is there and
+    /// selects them (one undo entry); on the active layer, unless each is
+    /// to `keep_layers`.
+    fn place_marks(&self, mut marks: Vec<Annotation>, page: usize, place: Place, keep_layers: bool) {
+        let layer = self.drawing_layer();
+        if marks.is_empty() || (layer.is_none() && !keep_layers) {
+            return;
+        }
+        let grid = self.active_snap();
+        let view = self.page_part_in_view(page);
+        let (dx, dy) = {
+            let st = self.state.borrow();
+            let Some(p) = st.doc.as_ref().and_then(|d| d.pages.get(page)) else {
+                return;
+            };
+            let there: Vec<_> = p.annotations.iter().map(|a| annotation_bounds(&a.kind)).collect();
+            let copied: Vec<_> = marks.iter().map(|a| annotation_bounds(&a.kind)).collect();
+            shift_for(&copied, &there, (p.width, p.height), place, view, grid)
+        };
+        for mark in &mut marks {
+            mark.id = Uuid::new_v4();
+            mark.kind = translate_annotation(&mark.kind, dx, dy);
+            if let Some(layer) = layer.filter(|_| !keep_layers) {
+                mark.layer = layer;
+            }
+        }
+        let ids = marks.iter().map(|a| a.id).collect();
+        // Selected objects belong to the Select tool.
+        if self.state.borrow().tool != Tool::Lasso {
+            let current = self.select_listeners.borrow().clone();
+            for listener in current {
+                listener();
+            }
+        }
+        self.record_change();
+        {
+            let mut st = self.state.borrow_mut();
+            if let Some(p) = st.doc.as_mut().and_then(|d| d.pages.get_mut(page)) {
+                p.annotations.extend(marks);
+            }
+            st.selected = None;
+            st.lasso_selected = Some((page, ids));
+            st.cache.remove(&page);
+        }
+        self.area.queue_draw();
+    }
+
+    /// The part of `page` in view, as (x, y, width, height) on it in
+    /// points; `None` if none of it is.
+    fn page_part_in_view(&self, page: usize) -> Option<(f64, f64, f64, f64)> {
+        let (hadj, vadj) = (self.root.hadjustment(), self.root.vadjustment());
+        let st = self.state.borrow();
+        let pages = &st.doc.as_ref()?.pages;
+        let (left, top) = page_origin(pages, &st.tops, st.zoom, self.area.width() as f64, page)?;
+        let p = pages.get(page)?;
+        let part = |adj: &gtk::Adjustment, origin: f64, size: f64| {
+            let from = ((adj.value() - origin) / st.zoom).clamp(0.0, size);
+            let to = ((adj.value() + adj.page_size() - origin) / st.zoom).clamp(0.0, size);
+            (to > from).then_some((from, to - from))
+        };
+        let ((x, w), (y, h)) = (part(&hadj, left, p.width)?, part(&vadj, top, p.height)?);
+        Some((x, y, w, h))
+    }
+
+    /// Asks for the context menu at (`x`, `y`) in the drawing area, after a
+    /// right-click there: on an object outside the selection, that one is
+    /// selected first.
+    fn open_menu(&self, x: f64, y: f64) {
+        {
+            let st = self.state.borrow();
+            if st.read_only || st.presenting.is_some() || st.crop.is_some() || st.editing.is_some() {
+                return;
+            }
+        }
+        let Some((page, lx, ly)) = self.page_hit(x, y) else {
+            return;
+        };
+        self.area.grab_focus();
+        if self.state.borrow().tool == Tool::Lasso && !self.point_in_lasso_selection(page, lx, ly) {
+            let hit = self.annotation_hit(x, y);
+            let selected = hit.and_then(|(page, index)| self.annotation_id(page, index).map(|id| (page, vec![id])));
+            let mut st = self.state.borrow_mut();
+            st.selected = None;
+            st.lasso_selected = selected;
+            drop(st);
+            self.area.queue_draw();
+        }
+        let (hadj, vadj) = (self.root.hadjustment(), self.root.vadjustment());
+        let current = self.menu_listeners.borrow().clone();
+        for listener in current {
+            listener((x - hadj.value(), y - vadj.value()), (page, lx, ly));
+        }
+    }
+
+    /// Runs `f` on a right-click on a page: with where that is in `root`,
+    /// for a menu to open there, and the page and the point on it.
+    pub fn connect_menu(&self, f: impl Fn((f64, f64), (usize, f64, f64)) + 'static) {
+        self.menu_listeners.borrow_mut().push(Rc::new(f));
+    }
+
+    /// Runs `f` when the Select tool should be picked, for something just
+    /// pasted to be moved.
+    pub fn connect_select_wanted(&self, f: impl Fn() + 'static) {
+        self.select_listeners.borrow_mut().push(Rc::new(f));
+    }
+
     fn delete_lasso_selected(&self) {
         let Some((page, ids)) = self.state.borrow().lasso_selected.clone() else {
             return;
@@ -8968,6 +9200,112 @@ fn bounds_of_points(points: &[(f64, f64)]) -> (f64, f64, f64, f64) {
     (min_x, min_y, max_x - min_x, max_y - min_y)
 }
 
+/// How the clipboard names objects copied from a page (see `marks_to_bytes`).
+const MARKS_MIME: &str = "application/x-inkpdf-marks";
+
+/// `marks` for the clipboard: a `.inkpdf` document of one page with only
+/// them on it.
+fn marks_to_bytes(marks: Vec<Annotation>) -> anyhow::Result<Vec<u8>> {
+    let mut doc = Document::new();
+    doc.insert_blank_page(0, A4.0, A4.1, Color::WHITE, PagePattern::Plain, DEFAULT_PATTERN_SPACING);
+    doc.pages[0].annotations = marks;
+    storage::to_bytes(&doc)
+}
+
+fn marks_from_bytes(bytes: &[u8]) -> anyhow::Result<Vec<Annotation>> {
+    Ok(storage::from_bytes(bytes)?.pages.into_iter().flat_map(|page| page.annotations).collect())
+}
+
+async fn read_marks(clipboard: &gdk::Clipboard) -> anyhow::Result<Vec<Annotation>> {
+    let (stream, _) = clipboard.read_future(&[MARKS_MIME], glib::Priority::DEFAULT).await?;
+    let out = gio::MemoryOutputStream::new_resizable();
+    let close = gio::OutputStreamSpliceFlags::CLOSE_SOURCE | gio::OutputStreamSpliceFlags::CLOSE_TARGET;
+    out.splice_future(&stream, close, glib::Priority::DEFAULT).await?;
+    marks_from_bytes(&out.steal_as_bytes())
+}
+
+/// The text in `marks`, for apps that can't take the objects.
+fn marks_text(marks: &[Annotation]) -> String {
+    let texts = marks.iter().filter_map(|a| match &a.kind {
+        AnnotationKind::Text(t) => Some(t.runs.iter().map(|run| run.text.as_str()).collect::<String>()),
+        AnnotationKind::Markdown(m) => Some(m.source.clone()),
+        AnnotationKind::Latex(l) => Some(l.source.clone()),
+        _ => None,
+    });
+    texts.collect::<Vec<_>>().join("\n")
+}
+
+/// Where copies of objects go on a page.
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    /// Where the originals are, or a little beside anything already there.
+    Beside,
+    /// The same, if that is in view; else in the middle of what is.
+    InView,
+    /// Around a point.
+    Around((f64, f64)),
+}
+
+/// How far to move copies of objects with the bounds `copied` for `place`
+/// on a page of `size` that has objects with the bounds `there`, and of
+/// which `view` is in view. They stay on the page, as far as they fit, and
+/// don't cover up the same objects.
+fn shift_for(
+    copied: &[(f64, f64, f64, f64)],
+    there: &[(f64, f64, f64, f64)],
+    size: (f64, f64),
+    place: Place,
+    view: Option<(f64, f64, f64, f64)>,
+    grid: Option<SnapGrid>,
+) -> (f64, f64) {
+    const STEP: f64 = 12.0;
+    let left = copied.iter().fold(f64::INFINITY, |v, b| v.min(b.0));
+    let top = copied.iter().fold(f64::INFINITY, |v, b| v.min(b.1));
+    let right = copied.iter().fold(f64::NEG_INFINITY, |v, b| v.max(b.0 + b.2));
+    let bottom = copied.iter().fold(f64::NEG_INFINITY, |v, b| v.max(b.1 + b.3));
+    let (w, h) = (right - left, bottom - top);
+    let middle = (left + w / 2.0, top + h / 2.0);
+
+    let around = match (place, view) {
+        (Place::Around(point), _) => Some(point),
+        (Place::InView, Some((x, y, vw, vh))) => {
+            let seen = (x..=x + vw).contains(&middle.0) && (y..=y + vh).contains(&middle.1);
+            (!seen).then_some((x + vw / 2.0, y + vh / 2.0))
+        }
+        _ => None,
+    };
+    let most = ((size.0 - w).max(0.0), (size.1 - h).max(0.0));
+    let (mut x, mut y) = match around {
+        None => (left, top),
+        Some((px, py)) => {
+            let (x, y) = (px - w / 2.0, py - h / 2.0);
+            grid.map_or((x, y), |grid| (grid.coord(x, most.0), grid.coord(y, most.1)))
+        }
+    };
+    // As far as the grid's lines are apart, so that what was on it stays so.
+    let step = grid.map_or(STEP, |grid| {
+        let size = grid.size.clamp(SnapGrid::MIN_SIZE, SnapGrid::MAX_SIZE);
+        (STEP / size).round().max(1.0) * size
+    });
+    let same = |a: f64, b: f64| (a - b).abs() < 0.5;
+    let covers = |x: f64, y: f64| {
+        let (dx, dy) = (x - left, y - top);
+        copied.iter().all(|b| {
+            there.iter().any(|t| same(b.0 + dx, t.0) && same(b.1 + dy, t.1) && same(b.2, t.2) && same(b.3, t.3))
+        })
+    };
+    (x, y) = (x.clamp(0.0, most.0), y.clamp(0.0, most.1));
+    while covers(x, y) {
+        let next = ((x + step).min(most.0), (y + step).min(most.1));
+        if next == (x, y) {
+            // In the corner: on top of it, then.
+            break;
+        }
+        (x, y) = next;
+    }
+    (x - left, y - top)
+}
+
 /// Returns a copy of `kind` translated by `(dx, dy)` in page points.
 fn translate_annotation(kind: &AnnotationKind, dx: f64, dy: f64) -> AnnotationKind {
     match kind {
@@ -12371,6 +12709,55 @@ mod tests {
         assert_eq!(annotation_bounds(&moved), (5.0, 3.0, 20.0, 10.0));
         // Images are deliberately not erasable (like text boxes).
         assert!(!eraser_hits(&image, 4.0, 5.0, 50.0));
+    }
+
+    #[test]
+    fn copies_go_beside_what_is_there_and_stay_on_the_page() {
+        let page = (600.0, 800.0);
+        let view = Some((0.0, 0.0, 600.0, 400.0));
+        let mark = (100.0, 100.0, 50.0, 20.0);
+        let shift = |place, there: &[_], view| shift_for(&[mark], there, page, place, view, None);
+        // Where it was, on a page without it.
+        assert_eq!(shift(Place::InView, &[], view), (0.0, 0.0));
+        // Beside it, and beside the copy from before.
+        assert_eq!(shift(Place::Beside, &[mark], view), (12.0, 12.0));
+        assert_eq!(shift(Place::Beside, &[mark, (112.0, 112.0, 50.0, 20.0)], view), (24.0, 24.0));
+        // That is out of view: in the middle of what is in view.
+        assert_eq!(shift(Place::InView, &[], Some((0.0, 400.0, 600.0, 400.0))), (175.0, 490.0));
+        // Around the pointer, but not off the page.
+        assert_eq!(shift(Place::Around((300.0, 300.0)), &[], view), (175.0, 190.0));
+        assert_eq!(shift(Place::Around((599.0, 1.0)), &[], view), (450.0, -100.0));
+        // In the corner there is nowhere left to go; bigger than the page
+        // it starts at the edge.
+        let corner = (550.0, 780.0, 50.0, 20.0);
+        assert_eq!(shift_for(&[corner], &[corner], page, Place::Beside, view, None), (0.0, 0.0));
+        let big = (10.0, 10.0, 900.0, 900.0);
+        assert_eq!(shift_for(&[big], &[big], page, Place::Beside, view, None), (-10.0, -10.0));
+        // On the grid it stays on it.
+        let grid = Some(SnapGrid::default());
+        assert_eq!(shift_for(&[mark], &[mark], page, Place::Beside, view, grid), (10.0, 10.0));
+        assert_eq!(shift_for(&[mark], &[], page, Place::Around((301.0, 303.0)), view, grid), (180.0, 190.0));
+    }
+
+    #[test]
+    fn copied_objects_come_back_from_the_clipboard_the_same() {
+        let mut marks = text_page(10.0, 20.0, "Hello").annotations;
+        marks.push(Annotation {
+            id: Uuid::new_v4(),
+            layer: Uuid::new_v4(),
+            kind: AnnotationKind::Image(ImageAnnotation {
+                x: 1.0,
+                y: 2.0,
+                width: 3.0,
+                height: 4.0,
+                bytes: Arc::from([1, 2, 3]),
+                crop: None,
+            }),
+        });
+        let bytes = marks_to_bytes(marks.clone()).unwrap();
+        assert_eq!(marks_from_bytes(&bytes).unwrap(), marks);
+        assert_eq!(marks_text(&marks), "Hello");
+        assert!(marks_from_bytes(b"something else").is_err());
     }
 
     #[test]

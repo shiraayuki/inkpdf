@@ -19,7 +19,7 @@ use crate::ui::widgets::{
     Drawing, ShapeIcon, caption, check, color_of, draw_shape_icon, hint, icon_button,
     icon_segmented, figures, outline_button, rgba_of, same_rgb, segmented, separator,
 };
-use crate::ui::window::{MenuItem, add_secondary_click, insert_image_dialog, show_menu};
+use crate::ui::window::{MenuItem, add_secondary_click, insert_image_dialog, show_menu, show_menu_at};
 
 pub const RAIL_LEFT: i32 = 12;
 const RAIL_TOP: i32 = 16;
@@ -422,6 +422,34 @@ pub fn build(canvas: &Canvas, overlay: &gtk::Overlay, palettes: &SharedPalettes)
             apply();
         })
     };
+    {
+        let pick = pick.clone();
+        canvas.connect_select_wanted(move || pick(0));
+    }
+    {
+        let page = canvas.clone();
+        canvas.connect_menu(move |at, spot| {
+            let action = |f: fn(&Canvas)| -> Box<dyn Fn()> {
+                let canvas = page.clone();
+                Box::new(move || f(&canvas))
+            };
+            let paste = page.clone();
+            let any = page.has_selection();
+            show_menu_at(
+                &page.root,
+                Some(at),
+                vec![
+                    ("Cut", any, action(Canvas::cut_selection)),
+                    ("Copy", any, action(|canvas| {
+                        canvas.copy_selection();
+                    })),
+                    ("Paste", page.can_paste(), Box::new(move || paste.paste(Some(spot)))),
+                    ("Duplicate", any, action(Canvas::duplicate_selection)),
+                    ("Delete", any, action(Canvas::delete_selection)),
+                ],
+            );
+        });
+    }
     {
         // While the stylus's eraser is in use, the Eraser is the chosen
         // tool; after, the one before it is back (unless another was
@@ -1023,6 +1051,38 @@ fn select_page(canvas: &Canvas, palettes: &SharedPalettes, refreshers: &Refreshe
     restyle.append(&order);
     page.append(&restyle);
 
+    // For the pen and touch; the keys and a right-click do the same.
+    let clipboard = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    clipboard.append(&caption("Clipboard"));
+    let [cut, copy, paste, duplicate] = ["Cut", "Copy", "Paste", "Duplicate"].map(outline_button);
+    let grid = gtk::Grid::builder().row_spacing(6).column_spacing(6).column_homogeneous(true).build();
+    for (i, button) in [&cut, &copy, &paste, &duplicate].into_iter().enumerate() {
+        grid.attach(button, i as i32 % 2, i as i32 / 2, 1, 1);
+    }
+    clipboard.append(&grid);
+    cut.set_tooltip_text(Some("Cut (Ctrl+X)"));
+    copy.set_tooltip_text(Some("Copy (Ctrl+C)"));
+    paste.set_tooltip_text(Some("Paste (Ctrl+V)"));
+    {
+        let canvas = canvas.clone();
+        cut.connect_clicked(move |_| canvas.cut_selection());
+    }
+    {
+        let canvas = canvas.clone();
+        copy.connect_clicked(move |_| {
+            canvas.copy_selection();
+        });
+    }
+    {
+        let canvas = canvas.clone();
+        paste.connect_clicked(move |_| canvas.paste(None));
+    }
+    {
+        let canvas = canvas.clone();
+        duplicate.connect_clicked(move |_| canvas.duplicate_selection());
+    }
+    page.append(&clipboard);
+
     page.append(&separator(gtk::Orientation::Horizontal));
     let count = gtk::Label::new(None);
     count.set_xalign(0.0);
@@ -1055,7 +1115,11 @@ fn select_page(canvas: &Canvas, palettes: &SharedPalettes, refreshers: &Refreshe
             n => format!("{n} objects selected"),
         });
         restyle.set_sensitive(n > 0);
+        for button in [&cut, &copy, &duplicate] {
+            button.set_sensitive(n > 0);
+        }
         let keymap = canvas.keymap();
+        duplicate.set_tooltip_text(Some(&with_keys("Duplicate", &keymap, Command::Duplicate)));
         to_front.set_tooltip_text(Some(&with_keys("Bring to front", &keymap, Command::ToFront)));
         to_back.set_tooltip_text(Some(&with_keys("Send to back", &keymap, Command::ToBack)));
         let fill = canvas.selection_fill();

@@ -24,6 +24,7 @@ pub enum Command {
     Present,
     Undo,
     Redo,
+    Duplicate,
     ToFront,
     ToBack,
     ZoomIn,
@@ -47,7 +48,7 @@ pub struct CommandInfo {
 }
 
 /// Every command, tools first, in the order Settings lists them.
-pub const COMMANDS: [CommandInfo; 21] = [
+pub const COMMANDS: [CommandInfo; 22] = [
     CommandInfo { command: Command::Select, id: "select", label: "Select", defaults: &["s"] },
     CommandInfo { command: Command::Pen, id: "pen", label: "Pen", defaults: &["p"] },
     CommandInfo { command: Command::Highlighter, id: "highlighter", label: "Highlighter", defaults: &["h"] },
@@ -57,6 +58,7 @@ pub const COMMANDS: [CommandInfo; 21] = [
     CommandInfo { command: Command::Image, id: "image", label: "Image", defaults: &["i"] },
     CommandInfo { command: Command::Undo, id: "undo", label: "Undo", defaults: &["<Control>z"] },
     CommandInfo { command: Command::Redo, id: "redo", label: "Redo", defaults: &["<Control>y", "<Control><Shift>z"] },
+    CommandInfo { command: Command::Duplicate, id: "duplicate", label: "Duplicate", defaults: &["<Control>d"] },
     CommandInfo { command: Command::ToFront, id: "to-front", label: "Bring to front", defaults: &["Home"] },
     CommandInfo { command: Command::ToBack, id: "to-back", label: "Send to back", defaults: &["End"] },
     CommandInfo {

@@ -7,6 +7,9 @@ All notable changes to inkpdf. The format follows
 ## [Unreleased]
 
 ### Added
+- Selected objects can be cut, copied, pasted and duplicated (Ctrl+X, C, V and D, a right-click, or
+  in the Select tool's options), onto other pages and into other documents too. Text among them can
+  be pasted into other apps.
 - The question about unsaved changes on closing a tab or the window can save them ("Save", or
   "Save all"), and names the documents they are in.
 

@@ -29,7 +29,8 @@ Website, with an install guide and FAQ: <https://shiraayuki.github.io/inkpdf/>
   and **LaTeX boxes** that are all math — resize a formula by right-click-dragging inside it.
 - **Images** placed on a page and cropped.
 - **Eraser**, and a **lasso** for rectangular or freeform selections: restyle many objects at
-  once, bring them to the front or send them to the back.
+  once, bring them to the front or send them to the back, or copy them to another page or
+  document.
 - **Undo/redo** across every tool.
 
 **Organize**
