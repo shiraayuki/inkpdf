@@ -6,6 +6,10 @@ All notable changes to inkpdf. The format follows
 
 ## [Unreleased]
 
+### Added
+- A shape's fill can have a color of its own (in the shape tool's menu and the selection's);
+  without one it goes along with the outline's, as before.
+
 ### Changed
 - A shape's fill is set with a slider, from none to fully covering, that catches a little at
   none, light and max (was: one of these three).

@@ -155,6 +155,7 @@ button.rl-btn.rl-accent:hover {
   font-weight: 600;
 }
 button.rl-btn.rl-swatch { min-width: 38px; border-radius: 10px; }
+.rl-seven button.rl-btn.rl-swatch { min-width: 32px; }
 button.rl-btn.rl-item { padding: 0 10px; border-radius: 9px; }
 
 /* Document tabs: the active one takes the canvas's color and opens into

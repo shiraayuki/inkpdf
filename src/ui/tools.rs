@@ -11,7 +11,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{cairo, gdk, gio, glib};
 
-use crate::engine::document::{Color, LineStyle, ShapeFill, ShapeKind};
+use crate::engine::document::{Color, FillChange, LineStyle, ShapeFill, ShapeKind};
 use crate::ui::canvas::{Canvas, LassoShape, Tool};
 use crate::ui::shortcuts::{self, Command, Keymap};
 use crate::ui::style;
@@ -534,6 +534,38 @@ fn color_row(
     current: impl Fn() -> Option<Color> + 'static,
     pick: impl Fn(Color) + 'static,
 ) -> gtk::Box {
+    captioned_color_row("Color", palettes, which, None, current, pick).0
+}
+
+/// "Fill color": the ink swatches, and first one for the outline's color.
+/// `current` gives the fill's and the outline's color. Also returns a
+/// function that redraws the row, for when they change from elsewhere.
+fn fill_color_row(
+    palettes: &SharedPalettes,
+    current: impl Fn() -> (Option<Color>, Color) + 'static,
+    pick: impl Fn(Option<Color>) + 'static,
+) -> (gtk::Box, Rc<dyn Fn()>) {
+    let current = Rc::new(current);
+    let pick = Rc::new(pick);
+    let outline = OutlineSwatch { current: current.clone(), pick: { let pick = pick.clone(); Rc::new(move || pick(None)) } };
+    captioned_color_row("Fill color", palettes, Swatches::Ink, Some(outline), move || current().0, move |color| pick(Some(color)))
+}
+
+/// The swatch of a fill color row that stands for the outline's color.
+struct OutlineSwatch {
+    /// The fill's color (`None`: the outline's) and the outline's.
+    current: Rc<dyn Fn() -> (Option<Color>, Color)>,
+    pick: Rc<dyn Fn()>,
+}
+
+fn captioned_color_row(
+    title: &str,
+    palettes: &SharedPalettes,
+    which: Swatches,
+    outline: Option<OutlineSwatch>,
+    current: impl Fn() -> Option<Color> + 'static,
+    pick: impl Fn(Color) + 'static,
+) -> (gtk::Box, Rc<dyn Fn()>) {
     let current: Rc<dyn Fn() -> Option<Color>> = Rc::new(current);
     let pick: Rc<dyn Fn(Color)> = Rc::new(pick);
     let areas: Rc<RefCell<Vec<gtk::DrawingArea>>> = Rc::new(RefCell::new(Vec::new()));
@@ -564,6 +596,44 @@ fn color_row(
             let _ = c.stroke();
         }
     };
+
+    if let Some(OutlineSwatch { current, pick }) = outline {
+        // A ring, as the outline is one.
+        let area = swatch_area();
+        area.set_draw_func(move |_, c, w, h| {
+            let (own, color) = current();
+            let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+            let ring = |radius: f64, width: f64| {
+                c.set_line_width(width);
+                c.arc(cx, cy, radius, 0.0, std::f64::consts::TAU);
+                let _ = c.stroke();
+            };
+            c.set_source_rgb(color.r, color.g, color.b);
+            ring(9.0, 4.0);
+            let (r, g, b) = style::ink_rgb();
+            c.set_source_rgba(r, g, b, 0.22);
+            ring(11.0, 1.0);
+            ring(7.0, 1.0);
+            if own.is_none() {
+                c.set_source_rgb(r, g, b);
+                ring(14.0, 2.0);
+            }
+        });
+        let name = "Same as the outline";
+        let button = gtk::Button::builder().tooltip_text(name).focus_on_click(false).child(&area).build();
+        button.add_css_class("rl-btn");
+        button.add_css_class("rl-swatch");
+        button.update_property(&[gtk::accessible::Property::Label(name)]);
+        let redraw = redraw.clone();
+        button.connect_clicked(move |_| {
+            pick();
+            redraw();
+        });
+        row.append(&button);
+        areas.borrow_mut().push(area);
+        // One more than the card is wide for.
+        row.add_css_class("rl-seven");
+    }
 
     let mut buttons: Vec<gtk::Button> = Vec::new();
     for i in 0..5 {
@@ -706,9 +776,9 @@ fn color_row(
     areas.borrow_mut().push(area);
 
     let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    column.append(&caption("Color"));
+    column.append(&caption(title));
     column.append(&row);
-    column
+    (column, Rc::new(redraw))
 }
 
 /// Asks for a new color for swatch `i` of `which`. The tool goes along with
@@ -920,14 +990,23 @@ fn select_page(canvas: &Canvas, palettes: &SharedPalettes, refreshers: &Refreshe
     let (fill_row, show_fill) = {
         let canvas = canvas.clone();
         fill_slider(ShapeFill::NONE, move |opacity| {
-            canvas.restyle_selection(None, None, Some(ShapeFill { opacity }));
+            canvas.restyle_selection(None, None, Some(FillChange::Opacity(opacity)));
         })
+    };
+    let (fill_colors, redraw_fill_colors) = {
+        let (get, set) = (canvas.clone(), canvas.clone());
+        fill_color_row(
+            palettes,
+            move || get.selection_fill().map_or((None, Color::BLACK), |(fill, outline)| (fill.color, outline)),
+            move |color| set.restyle_selection(None, None, Some(FillChange::Color(color))),
+        )
     };
     {
         let canvas = canvas.clone();
         on_slide(&fill_row, move || canvas.begin_slide());
     }
     restyle.append(&fill_row);
+    restyle.append(&fill_colors);
     // In front of or behind the page's other objects.
     let order = gtk::Box::new(gtk::Orientation::Vertical, 2);
     order.append(&caption("Order"));
@@ -981,8 +1060,10 @@ fn select_page(canvas: &Canvas, palettes: &SharedPalettes, refreshers: &Refreshe
         to_back.set_tooltip_text(Some(&with_keys("Send to back", &keymap, Command::ToBack)));
         let fill = canvas.selection_fill();
         fill_row.set_visible(fill.is_some());
-        if let Some(fill) = fill {
+        fill_colors.set_visible(fill.is_some());
+        if let Some((fill, _)) = fill {
             show_fill(fill);
+            redraw_fill_colors();
         }
         delete.set_sensitive(n > 0);
         crop.set_visible(canvas.can_crop_selection());
@@ -1118,11 +1199,22 @@ fn shape_page(
     let page = page_box();
 
     // How rectangles and ellipses are filled; a line has nothing to fill.
-    let (fill_row, _) = {
+    let (cover, show_fill) = {
         let canvas = canvas.clone();
-        fill_slider(canvas.shape_fill(), move |opacity| canvas.set_shape_fill(ShapeFill { opacity }))
+        fill_slider(canvas.shape_fill(), move |opacity| canvas.change_shape_fill(FillChange::Opacity(opacity)))
     };
-    fill_row.set_tooltip_text(Some("How much the fill covers. Tap inside a shape to fill it so."));
+    cover.set_tooltip_text(Some("How much the fill covers. Tap inside a shape to fill it so."));
+    let (fill_colors, redraw_fill_colors) = {
+        let (get, set) = (canvas.clone(), canvas.clone());
+        fill_color_row(palettes, move || (get.shape_fill().color, get.shape_color()), move |color| {
+            set.change_shape_fill(FillChange::Color(color));
+            // A color for no fill makes it a light one.
+            show_fill(set.shape_fill());
+        })
+    };
+    let fill_row = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    fill_row.append(&cover);
+    fill_row.append(&fill_colors);
     fill_row.set_sensitive(canvas.shape_kind().closed());
 
     let kinds = [ShapeKind::Rectangle, ShapeKind::Ellipse, ShapeKind::Line, ShapeKind::Arrow];
@@ -1175,6 +1267,7 @@ fn shape_page(
             set.set_shape_color(color);
             preview.queue_draw();
             redraw_dots();
+            redraw_fill_colors();
         }));
     }
     {

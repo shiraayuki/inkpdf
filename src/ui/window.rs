@@ -1094,6 +1094,7 @@ impl WindowUi {
             shape_width: self.canvas.shape_width(),
             shape_fill: fill.fill,
             shape_fill_opacity: fill.fill_opacity,
+            shape_fill_color: fill.fill_color,
             shape_dash: self.canvas.shape_dash(),
             eraser_width: self.canvas.eraser_width(),
             eraser_partial: self.canvas.eraser_partial(),

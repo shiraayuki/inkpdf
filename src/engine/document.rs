@@ -253,16 +253,35 @@ pub struct ShapeFill {
     /// How much it covers what is under it, as a share of its color's own
     /// opacity: 0 for no fill, up to 1.
     pub opacity: f64,
+    /// `None`: the outline's color, whichever that is.
+    pub color: Option<Color>,
+}
+
+/// A change to one side of a fill, leaving the other as it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FillChange {
+    Opacity(f64),
+    Color(Option<Color>),
 }
 
 impl ShapeFill {
-    pub const NONE: Self = Self { opacity: 0.0 };
+    pub const NONE: Self = Self { opacity: 0.0, color: None };
     /// Faint enough to read what is under it.
-    pub const LIGHT: Self = Self { opacity: 0.2 };
-    pub const SOLID: Self = Self { opacity: 1.0 };
+    pub const LIGHT: Self = Self { opacity: 0.2, color: None };
+    pub const SOLID: Self = Self { opacity: 1.0, color: None };
 
     pub fn is_none(&self) -> bool {
         self.opacity <= 0.0
+    }
+
+    /// The fill after `change`. A color given to one that covers nothing
+    /// makes it a light one, for the color to show.
+    pub fn with(self, change: FillChange) -> Self {
+        match change {
+            FillChange::Opacity(opacity) => Self { opacity, ..self },
+            FillChange::Color(color) if color.is_some() && self.is_none() => Self { color, ..Self::LIGHT },
+            FillChange::Color(color) => Self { color, ..self },
+        }
     }
 }
 
@@ -298,6 +317,8 @@ pub struct FillRecord {
     pub fill: FillName,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fill_opacity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill_color: Option<Color>,
 }
 
 impl From<ShapeFill> for FillRecord {
@@ -307,13 +328,20 @@ impl From<ShapeFill> for FillRecord {
             o if o < 0.6 => FillName::Light,
             _ => FillName::Solid,
         };
-        Self { fill: name, fill_opacity: (fill.opacity != name.opacity()).then_some(fill.opacity) }
+        Self {
+            fill: name,
+            fill_opacity: (fill.opacity != name.opacity()).then_some(fill.opacity),
+            fill_color: fill.color,
+        }
     }
 }
 
 impl From<FillRecord> for ShapeFill {
     fn from(record: FillRecord) -> Self {
-        Self { opacity: record.fill_opacity.unwrap_or(record.fill.opacity()).clamp(0.0, 1.0) }
+        Self {
+            opacity: record.fill_opacity.unwrap_or(record.fill.opacity()).clamp(0.0, 1.0),
+            color: record.fill_color,
+        }
     }
 }
 
@@ -714,8 +742,9 @@ mod tests {
         let shape: ShapeAnnotation = serde_json::from_str(old).unwrap();
         assert_eq!(shape.fill, ShapeFill::SOLID);
         assert_eq!(serde_json::to_value(&shape).unwrap(), serde_json::from_str::<serde_json::Value>(old).unwrap());
-        for (opacity, name) in [(0.01, "Light"), (0.35, "Light"), (0.75, "Solid")] {
-            let filled = ShapeAnnotation { fill: ShapeFill { opacity }, ..shape.clone() };
+        let red = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        for (opacity, color, name) in [(0.01, None, "Light"), (0.35, Some(red), "Light"), (0.75, Some(red), "Solid")] {
+            let filled = ShapeAnnotation { fill: ShapeFill { opacity, color }, ..shape.clone() };
             let json = serde_json::to_value(&filled).unwrap();
             assert_eq!(json["fill"], name);
             assert_eq!(serde_json::from_value::<ShapeAnnotation>(json).unwrap(), filled);

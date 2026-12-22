@@ -17,7 +17,7 @@ use crate::engine::OpenDocument;
 use crate::engine::document::{
     A4, Annotation, AnnotationKind, Color, DEFAULT_PATTERN_SPACING, Document, ImageAnnotation, Layer, Margins,
     layer_editable, layer_rank, painted,
-    LatexAnnotation, MarkdownAnnotation, Page, PageKind, PagePattern, PdfSource, ShapeAnnotation, ShapeFill,
+    FillChange, LatexAnnotation, MarkdownAnnotation, Page, PageKind, PagePattern, PdfSource, ShapeAnnotation, ShapeFill,
     LineStyle, ShapeKind, StrokeAnnotation, TextAnnotation, TextRun, TextStyle,
 };
 use crate::engine::pdf::{CharBox, OutlineEntry, PageText, PdfDocument, RenderTicket, Urgency};
@@ -2343,6 +2343,11 @@ impl Canvas {
                 }
             },
         );
+    }
+
+    /// Changes one side of the shape tool's fill.
+    pub fn change_shape_fill(&self, change: FillChange) {
+        self.set_shape_fill(self.shape_fill().with(change));
     }
 
     pub fn shape_fill(&self) -> ShapeFill {
@@ -4876,14 +4881,14 @@ impl Canvas {
         self.area.queue_draw();
     }
 
-    /// The fill of the selection's (first) rectangle or ellipse; `None` if
-    /// it holds nothing that can be filled.
-    pub fn selection_fill(&self) -> Option<ShapeFill> {
+    /// The fill and outline color of the selection's (first) rectangle or
+    /// ellipse; `None` if it holds nothing that can be filled.
+    pub fn selection_fill(&self) -> Option<(ShapeFill, Color)> {
         let (page, ids) = self.selection()?;
         let st = self.state.borrow();
         let page = st.doc.as_ref()?.pages.get(page)?;
         page.annotations.iter().filter(|a| ids.contains(&a.id)).find_map(|a| match &a.kind {
-            AnnotationKind::Shape(s) if s.shape.closed() => Some(s.fill),
+            AnnotationKind::Shape(s) if s.shape.closed() => Some((s.fill, s.color)),
             _ => None,
         })
     }
@@ -4892,7 +4897,7 @@ impl Canvas {
     /// strokes and shapes take color and width, rectangles and ellipses the
     /// fill, text boxes the color. Markdown, LaTeX and image boxes have none
     /// of these and are left alone.
-    pub fn restyle_selection(&self, color: Option<Color>, width: Option<f64>, fill: Option<ShapeFill>) {
+    pub fn restyle_selection(&self, color: Option<Color>, width: Option<f64>, fill: Option<FillChange>) {
         let Some((page, ids)) = self.selection() else {
             return;
         };
@@ -4919,8 +4924,8 @@ impl Canvas {
         {
             let mut st = self.state.borrow_mut();
             if let Some(snapshot) = st.doc.as_ref().map(|d| d.pages.clone()) {
-                // Widths and fills come from sliders.
-                if width.is_some() || fill.is_some() {
+                // Widths and how much a fill covers come from sliders.
+                if width.is_some() || matches!(fill, Some(FillChange::Opacity(_))) {
                     st.history.record_slide(snapshot);
                 } else {
                     st.history.record(snapshot);
@@ -6658,7 +6663,7 @@ fn restyle_kind(
     kind: &AnnotationKind,
     color: Option<Color>,
     width: Option<f64>,
-    fill: Option<ShapeFill>,
+    fill: Option<FillChange>,
 ) -> AnnotationKind {
     let tint = |old: Color| color.map_or(old, |new| Color { a: old.a, ..new });
     match kind {
@@ -6671,7 +6676,7 @@ fn restyle_kind(
             color: tint(s.color),
             width: width.unwrap_or(s.width),
             // A line has nothing to fill.
-            fill: fill.filter(|_| s.shape.closed()).unwrap_or(s.fill),
+            fill: fill.filter(|_| s.shape.closed()).map_or(s.fill, |change| s.fill.with(change)),
             ..s.clone()
         }),
         AnnotationKind::Text(t) => {
@@ -9339,7 +9344,8 @@ fn draw_shape(c: &cairo::Context, s: &ShapeAnnotation) {
     }
     if s.filled() {
         // Under the outline, which is drawn over its inner half.
-        c.set_source_rgba(s.color.r, s.color.g, s.color.b, s.color.a * s.fill.opacity);
+        let color = s.fill.color.unwrap_or(s.color);
+        c.set_source_rgba(color.r, color.g, color.b, color.a * s.fill.opacity);
         let _ = c.fill_preserve();
         c.set_source_rgba(s.color.r, s.color.g, s.color.b, s.color.a);
     }
@@ -12425,6 +12431,9 @@ mod tests {
         assert!((195..=210).contains(&middle_green(&light)), "light: faint, {}", middle_green(&light));
         assert_eq!(middle_green(&solid), 0);
         assert_eq!(middle_green(&ellipse), 0);
+        let green = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+        let other = ShapeAnnotation { fill: ShapeFill { color: Some(green), ..ShapeFill::SOLID }, ..rect.clone() };
+        assert_eq!(middle_green(&other), 255, "filled in a color of its own");
 
         let erased_at_middle = |s: &ShapeAnnotation| eraser_hits(&AnnotationKind::Shape(s.clone()), 60.0, 60.0, 3.0);
         assert!(!erased_at_middle(&rect));
@@ -12450,12 +12459,25 @@ mod tests {
             dash: LineStyle::Solid,
         };
         let line = ShapeAnnotation { shape: ShapeKind::Line, ..rect.clone() };
-        let fill_of = |s: &ShapeAnnotation| match restyle_kind(&AnnotationKind::Shape(s.clone()), None, None, Some(ShapeFill::SOLID)) {
+        let fill_of = |s: &ShapeAnnotation| match restyle_kind(&AnnotationKind::Shape(s.clone()), None, None, Some(FillChange::Opacity(1.0))) {
             AnnotationKind::Shape(s) => s.fill,
             _ => unreachable!(),
         };
         assert_eq!(fill_of(&rect), ShapeFill::SOLID);
         assert_eq!(fill_of(&line), ShapeFill::NONE, "an unchanged line is no undo step");
+
+        // A color of its own stays when the outline gets another one, and
+        // shows at once on an unfilled shape; without one it goes along.
+        let (red, blue) = (Color { r: 1.0, ..Color::BLACK }, Color { b: 1.0, ..Color::BLACK });
+        let restyled = |s: &ShapeAnnotation, color, fill| match restyle_kind(&AnnotationKind::Shape(s.clone()), color, None, fill) {
+            AnnotationKind::Shape(s) => s,
+            _ => unreachable!(),
+        };
+        let filled = restyled(&rect, None, Some(FillChange::Color(Some(red))));
+        assert_eq!((filled.fill, filled.color), (ShapeFill { color: Some(red), ..ShapeFill::LIGHT }, Color::BLACK));
+        let recolored = restyled(&filled, Some(blue), Some(FillChange::Opacity(0.7)));
+        assert_eq!((recolored.fill, recolored.color), (ShapeFill { color: Some(red), opacity: 0.7 }, blue));
+        assert_eq!(restyled(&recolored, None, Some(FillChange::Color(None))).fill, ShapeFill { color: None, opacity: 0.7 });
     }
 
     #[test]

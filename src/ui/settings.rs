@@ -27,6 +27,7 @@ pub struct AppSettings {
     /// The shape tool's fill, as in a document (see `FillRecord`).
     pub shape_fill: FillName,
     pub shape_fill_opacity: Option<f64>,
+    pub shape_fill_color: Option<Color>,
     pub shape_dash: LineStyle,
     pub eraser_width: f64,
     /// Whether the eraser cuts away only what it touches.
@@ -91,7 +92,12 @@ pub struct AppSettings {
 impl AppSettings {
     /// The shape tool's fill.
     pub fn fill(&self) -> ShapeFill {
-        FillRecord { fill: self.shape_fill, fill_opacity: self.shape_fill_opacity }.into()
+        FillRecord {
+            fill: self.shape_fill,
+            fill_opacity: self.shape_fill_opacity,
+            fill_color: self.shape_fill_color,
+        }
+        .into()
     }
 }
 
@@ -110,6 +116,7 @@ impl Default for AppSettings {
             shape_width: 3.0,
             shape_fill: FillName::None,
             shape_fill_opacity: None,
+            shape_fill_color: None,
             shape_dash: LineStyle::Solid,
             eraser_width: 10.0,
             eraser_partial: false,
