@@ -2167,6 +2167,7 @@ pub fn build(app: &adw::Application) -> WindowUi {
     add_tool_keys(&ui, &overlay, pick_tool, picked_tool);
 
     window.present();
+    canvas.focus();
 
     // The tabs open at the last close, in the first window only.
     if saved.restore_tabs

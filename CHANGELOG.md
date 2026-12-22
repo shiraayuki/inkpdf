@@ -26,6 +26,7 @@ All notable changes to inkpdf. The format follows
 - A tap with the shape tool no longer leaves a dot behind.
 - Several files given at once (`inkpdf a.pdf b.pdf`, or picked in a file manager) all open, each in
   a tab.
+- Page Up, Page Down and the like scroll the pages from the start, without a click on them first.
 - Presenting from a later page shows that page at once; it was shifted down, or out of sight,
   until the next one was turned to.
 - Dragging the selection's Width slider is one step to undo, not one per width passed on the way.
