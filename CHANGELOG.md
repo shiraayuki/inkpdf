@@ -6,6 +6,8 @@ All notable changes to inkpdf. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-22
+
 ### Added
 - A shape's fill can have a color of its own (in the shape tool's menu and the selection's);
   without one it goes along with the outline's, as before.
@@ -121,7 +123,8 @@ The first release, for Linux and Windows.
 - PKGBUILDs for the AUR packages `inkpdf` and `inkpdf-git`, in `packaging/arch`.
 - Flatpak (build it yourself, or the bundle on the release page).
 
-[Unreleased]: https://github.com/shiraayuki/inkpdf/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/shiraayuki/inkpdf/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/shiraayuki/inkpdf/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/shiraayuki/inkpdf/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/shiraayuki/inkpdf/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/shiraayuki/inkpdf/releases/tag/v0.1.0
