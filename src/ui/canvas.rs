@@ -4142,7 +4142,7 @@ impl Canvas {
         glib::Propagation::Stop
     }
 
-    fn commit_editing(&self) {
+    pub fn commit_editing(&self) {
         self.finish_crop(true);
         let editing = self.state.borrow_mut().editing.take();
         let Some(ed) = editing else {

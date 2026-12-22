@@ -6,6 +6,10 @@ All notable changes to inkpdf. The format follows
 
 ## [Unreleased]
 
+### Added
+- The question about unsaved changes on closing a tab or the window can save them ("Save", or
+  "Save all"), and names the documents they are in.
+
 ## [0.2.1] - 2026-12-22
 
 ### Added

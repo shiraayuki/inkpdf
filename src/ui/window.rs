@@ -648,23 +648,51 @@ impl WindowUi {
         }
     }
 
-    /// Whether *any* open tab has unsaved changes - unlike `is_dirty`, which
-    /// only looks at the active one. Used before closing the whole window,
-    /// since every tab's work would be lost, not just the one on screen.
-    fn any_tab_dirty(&self) -> bool {
-        let active = self.active_tab.get();
-        if self.is_dirty() {
-            return true;
+    /// Those of the tabs `ids` that have unsaved changes. Ends an open text
+    /// edit first, so that what is being typed counts as well.
+    fn unsaved_of(&self, ids: &[Uuid]) -> Vec<Uuid> {
+        self.canvas.commit_editing();
+        let unsaved = |&id: &Uuid| self.index_of(id).is_some_and(|i| self.tab_has_changes(i));
+        ids.iter().copied().filter(unsaved).collect()
+    }
+
+    /// Goes on with `and_then` once nothing in the tabs `ids` would be lost
+    /// by it: asks whether to save or discard what isn't saved yet, if
+    /// anything. Cancel, there or on choosing a file, ends it.
+    fn once_saved(&self, ids: &[Uuid], and_then: Rc<dyn Fn(&WindowUi)>) {
+        let unsaved = self.unsaved_of(ids);
+        if unsaved.is_empty() {
+            and_then(self);
+            return;
         }
-        self.tabs.borrow().iter().enumerate().any(|(i, tab)| {
-            if i == active {
-                return false; // already checked via is_dirty above
-            }
-            match &tab.saved_snapshot {
-                Some(saved) => tab.model != *saved,
-                None => true,
-            }
-        })
+        let names: Vec<String> =
+            unsaved.iter().filter_map(|&id| self.index_of(id)).map(|i| self.tabs.borrow()[i].label.clone()).collect();
+        let dialog = gtk::AlertDialog::builder()
+            .message("Save changes?")
+            .detail(unsaved_text(&names))
+            .buttons(["Cancel", "Discard", if names.len() == 1 { "Save" } else { "Save all" }])
+            .cancel_button(0)
+            .default_button(2)
+            .modal(true)
+            .build();
+        let (ui, ids) = (self.clone(), ids.to_vec());
+        dialog.choose(Some(&self.window), gio::Cancellable::NONE, move |response| match response {
+            Ok(1) => and_then(&ui),
+            // Asks again should one of them have been changed meanwhile.
+            Ok(2) => ui.save_tabs_then(unsaved, Rc::new(move |ui| ui.once_saved(&ids, and_then.clone()))),
+            _ => {}
+        });
+    }
+
+    /// Saves the tabs `ids` one after another, then calls `and_then`; not
+    /// if one of them couldn't be saved.
+    fn save_tabs_then(&self, mut ids: Vec<Uuid>, and_then: Rc<dyn Fn(&WindowUi)>) {
+        if ids.is_empty() {
+            and_then(self);
+            return;
+        }
+        let id = ids.remove(0);
+        self.save_tab_then(id, move |ui| ui.save_tabs_then(ids.clone(), and_then.clone()));
     }
 
     /// Names the active tab (and the window) after the file, or "Untitled"
@@ -687,30 +715,41 @@ impl WindowUi {
 
     /// Plain save: write to the known file if there is one, else fall back to "save as".
     fn save(&self) {
-        self.save_then(|_| {});
+        self.save_tab_then(self.tab_id(self.active_tab.get()), |_| {});
     }
 
-    /// Like `save`, but calls `and_then` once the save has actually completed
-    /// (immediately for a known path, or after the async "save as" dialog).
-    fn save_then(&self, and_then: impl Fn(&WindowUi) + 'static) {
-        let path = self.save_path();
-        match path {
-            Some(path) => {
-                let Some(model) = self.canvas.document() else {
-                    return;
-                };
-                let tab = self.with_active_tab(|t| t.autosave_id);
-                self.save_in_background(model.clone(), path, move |ui, result| match result {
-                    Ok(()) => {
-                        ui.with_tab(tab, |t| t.saved_snapshot = Some(model));
-                        ui.refresh_dirty();
-                        and_then(ui);
-                    }
-                    Err(err) => show_error(&ui.window, &format!("{err:#}")),
-                });
+    /// Saves the tab `id`, whether it is the one on show or not, and calls
+    /// `and_then` once that is done; without a file yet it asks for one.
+    fn save_tab_then(&self, id: Uuid, and_then: impl Fn(&WindowUi) + 'static) {
+        let Some(idx) = self.index_of(id) else {
+            return;
+        };
+        let Some(path) = self.tabs.borrow()[idx].save_path.clone() else {
+            // On show, so that one sees what is to be given a name.
+            self.switch_to_tab(idx);
+            save_dialog_then(self, id, and_then);
+            return;
+        };
+        let Some(model) = self.tab_document(id) else {
+            return;
+        };
+        self.save_in_background(model.clone(), path, move |ui, result| match result {
+            Ok(()) => {
+                ui.with_tab(id, |t| t.saved_snapshot = Some(model));
+                ui.refresh_dirty();
+                and_then(ui);
             }
-            None => save_dialog_then(self, and_then),
+            Err(err) => show_error(&ui.window, &format!("{err:#}")),
+        });
+    }
+
+    /// The document in the tab `id`, as it is now.
+    fn tab_document(&self, id: Uuid) -> Option<Document> {
+        let idx = self.index_of(id)?;
+        if idx == self.active_tab.get() {
+            return self.canvas.document();
         }
+        Some(self.tabs.borrow()[idx].model.clone())
     }
 
     /// Minutes between crash-recovery autosaves; 0 means they are off.
@@ -1426,8 +1465,8 @@ impl WindowUi {
         });
     }
 
-    /// Closes a tab - for a split view, both of its documents - asking for
-    /// confirmation first if any of them has unsaved changes. No-op for the
+    /// Closes a tab - for a split view, both of its documents - asking
+    /// first whether to save what isn't yet. No-op for the
     /// only remaining tab.
     fn close_tab(&self, idx: usize) {
         let id = self.tab_id(idx);
@@ -1440,40 +1479,8 @@ impl WindowUi {
         if ids.len() == 1 && self.tabs.borrow().len() <= 1 {
             return;
         }
-        let unsaved: Vec<String> = ids
-            .iter()
-            .filter_map(|&id| self.index_of(id))
-            .filter(|&i| self.tab_has_changes(i))
-            .map(|i| self.tabs.borrow()[i].label.clone())
-            .collect();
-        if unsaved.is_empty() {
-            self.close_tabs_now(&ids);
-            return;
-        }
-
-        let detail = match unsaved.as_slice() {
-            [_] if ids.len() == 1 => "This tab has unsaved changes. Close it anyway?".to_string(),
-            [name] => format!("\u{201c}{name}\u{201d} has unsaved changes. Close both documents anyway?"),
-            _ => "Both documents have unsaved changes. Close them anyway?".to_string(),
-        };
-        let dialog = gtk::AlertDialog::builder()
-            .message("Unsaved changes")
-            .detail(detail)
-            .buttons(["Cancel", "Close"])
-            .cancel_button(0)
-            .default_button(0)
-            .modal(true)
-            .build();
-        let ui = self.clone();
-        dialog.choose(
-            Some(&self.window),
-            gio::Cancellable::NONE,
-            move |response| {
-                if let Ok(1) = response {
-                    ui.close_tabs_now(&ids);
-                }
-            },
-        );
+        let closing = ids.clone();
+        self.once_saved(&ids, Rc::new(move |ui| ui.close_tabs_now(&closing)));
     }
 
     /// Closes the tabs `ids` names, without asking; a blank tab is opened
@@ -2129,24 +2136,17 @@ pub fn build(app: &adw::Application) -> WindowUi {
     {
         let ui = ui.clone();
         let confirmed = Rc::new(Cell::new(false));
-        window.connect_close_request(move |window| {
-            if !confirmed.get() && ui.any_tab_dirty() {
-                let dialog = gtk::AlertDialog::builder()
-                    .message("Unsaved changes")
-                    .detail("One or more tabs have unsaved changes. Close anyway?")
-                    .buttons(["Cancel", "Close"])
-                    .cancel_button(0)
-                    .default_button(0)
-                    .modal(true)
-                    .build();
+        window.connect_close_request(move |_| {
+            let ids: Vec<Uuid> = ui.tabs.borrow().iter().map(|t| t.autosave_id).collect();
+            if !confirmed.get() && !ui.unsaved_of(&ids).is_empty() {
                 let confirmed = confirmed.clone();
-                let window_for_reclose = window.clone();
-                dialog.choose(Some(window), gio::Cancellable::NONE, move |response| {
-                    if let Ok(1) = response {
+                ui.once_saved(
+                    &ids,
+                    Rc::new(move |ui| {
                         confirmed.set(true);
-                        window_for_reclose.close();
-                    }
-                });
+                        ui.window.close();
+                    }),
+                );
                 return glib::Propagation::Stop;
             }
 
@@ -2848,7 +2848,7 @@ fn open_entry(ui: &WindowUi) {
                 ui.new_tab();
                 open_dialog(&ui);
             }
-            Ok(2) => confirm_unsaved_then(&ui, open_dialog),
+            Ok(2) => ui.once_saved(&[ui.tab_id(ui.active_tab.get())], Rc::new(open_dialog)),
             _ => {}
         },
     );
@@ -2935,18 +2935,18 @@ fn ask_insert_position(ui: &WindowUi, path: PathBuf) {
 }
 
 fn save_dialog(ui: &WindowUi) {
-    save_dialog_then(ui, |_| {});
+    save_dialog_then(ui, ui.tab_id(ui.active_tab.get()), |_| {});
 }
 
-/// Like `save_dialog`, but calls `and_then` once the file has actually been written.
-fn save_dialog_then(ui: &WindowUi, and_then: impl Fn(&WindowUi) + 'static) {
-    let Some(model) = ui.canvas.document() else {
+/// Asks where to save the tab `tab`, and calls `and_then` once the file has
+/// actually been written.
+fn save_dialog_then(ui: &WindowUi, tab: Uuid, and_then: impl Fn(&WindowUi) + 'static) {
+    let (Some(model), Some(idx)) = (ui.tab_document(tab), ui.index_of(tab)) else {
         return;
     };
-    let tab = ui.with_active_tab(|t| t.autosave_id);
 
     // Default the file name to the opened document's name (with the .inkpdf ext).
-    let title = ui.active_label();
+    let title = ui.tabs.borrow()[idx].label.clone();
     let stem = Path::new(title.as_str())
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned());
@@ -3044,34 +3044,22 @@ fn export_pdf_dialog(ui: &WindowUi) {
     });
 }
 
-/// If the current document has unsaved changes, asks the user whether to save,
-/// discard, or cancel before proceeding; otherwise proceeds straight away.
-fn confirm_unsaved_then(ui: &WindowUi, and_then: impl Fn(&WindowUi) + 'static) {
-    if !ui.is_dirty() {
-        and_then(ui);
-        return;
+/// What the question before closing says of the documents `names`.
+fn unsaved_text(names: &[String]) -> String {
+    const SHOWN: usize = 8;
+    if let [name] = names {
+        return format!("“{name}” has changes that aren't saved yet. Discarding them can't be undone.");
     }
-
-    let dialog = gtk::AlertDialog::builder()
-        .message("Unsaved changes")
-        .detail("The current document has unsaved changes. Save them before continuing?")
-        .buttons(["Cancel", "Discard", "Save"])
-        .cancel_button(0)
-        .default_button(2)
-        .modal(true)
-        .build();
-
-    let ui = ui.clone();
-    let parent = ui.window.clone();
-    dialog.choose(
-        Some(&parent),
-        gio::Cancellable::NONE,
-        move |response| match response {
-            Ok(1) => and_then(&ui),
-            Ok(2) => ui.save_then(and_then),
-            _ => {}
-        },
-    );
+    let mut text = "These documents have changes that aren't saved yet. Discarding them can't be undone.\n".to_string();
+    // One more is named rather than counted.
+    let shown = if names.len() <= SHOWN + 1 { names.len() } else { SHOWN };
+    for name in &names[..shown] {
+        text += &format!("\n• {name}");
+    }
+    if shown < names.len() {
+        text += &format!("\nand {} more", names.len() - shown);
+    }
+    text
 }
 
 /// Ensures the path ends in `.inkpdf`.
@@ -3166,6 +3154,15 @@ pub(crate) fn show_menu(anchor: &impl IsA<gtk::Widget>, items: Vec<MenuItem>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_question_before_closing_names_the_documents() {
+        let names = |n: usize| -> Vec<String> { (1..=n).map(|i| format!("{i}.pdf")).collect() };
+        assert!(unsaved_text(&names(1)).starts_with("“1.pdf” has changes"));
+        assert!(unsaved_text(&names(2)).ends_with("\n\n• 1.pdf\n• 2.pdf"));
+        assert!(unsaved_text(&names(9)).ends_with("• 8.pdf\n• 9.pdf"));
+        assert!(unsaved_text(&names(10)).ends_with("• 8.pdf\nand 2 more"));
+    }
 
     #[test]
     fn a_recent_file_comes_first_once_and_the_list_stays_short() {
