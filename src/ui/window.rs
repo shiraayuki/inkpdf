@@ -1535,6 +1535,18 @@ impl WindowUi {
         self.once_saved(&ids, Rc::new(move |ui| ui.close_tabs_now(&closing)));
     }
 
+    /// Closes the tab shown; if it is the only one, a blank one takes its
+    /// place.
+    fn close_active_tab(&self) {
+        let idx = self.active_tab.get();
+        if self.tabs.borrow().len() > 1 {
+            self.close_tab(idx);
+        } else if !self.active_tab_is_untouched() {
+            let ids = [self.tab_id(idx)];
+            self.once_saved(&ids, Rc::new(move |ui| ui.close_tabs_now(&ids)));
+        }
+    }
+
     /// Closes the tabs `ids` names, without asking; a blank tab is opened
     /// should none be left.
     fn close_tabs_now(&self, ids: &[Uuid]) {
@@ -1725,7 +1737,7 @@ impl WindowUi {
             self.tab_bar.append(&chip);
         }
 
-        let new_tab = icon_button("list-add-symbolic", "New tab");
+        let new_tab = icon_button("list-add-symbolic", "New tab (Ctrl+T)");
         new_tab.add_css_class("rl-quiet");
         new_tab.set_valign(gtk::Align::Center);
         {
@@ -2541,7 +2553,7 @@ fn build_status_chip(canvas: &Canvas) -> StatusChip {
     zoom_label.set_width_chars(5);
     let zoom_reset = gtk::Button::builder()
         .child(&zoom_label)
-        .tooltip_text("Whole page (100%)")
+        .tooltip_text("Whole page, 100% (Ctrl+0)")
         .focus_on_click(false)
         .build();
     zoom_reset.add_css_class("rl-btn");
@@ -2742,7 +2754,7 @@ pub(crate) fn insert_image_dialog(anchor: &gtk::Button, canvas: &Canvas) {
 fn register_actions(window: &adw::ApplicationWindow, ui: &WindowUi) {
     type Handler = Box<dyn Fn(&WindowUi)>;
     // Their keys come from the keymap (`apply_shortcuts`).
-    let actions: [(&str, Handler); 10] = [
+    let actions: [(&str, Handler); 12] = [
         ("open", Box::new(open_entry)),
         ("save", Box::new(|ui: &WindowUi| ui.save())),
         ("save-as", Box::new(save_dialog)),
@@ -2750,6 +2762,8 @@ fn register_actions(window: &adw::ApplicationWindow, ui: &WindowUi) {
         ("insert-pdf", Box::new(insert_pdf_dialog)),
         ("settings", Box::new(|ui: &WindowUi| ui.show_settings())),
         ("find", Box::new(|ui: &WindowUi| ui.search_bar.open())),
+        ("new-tab", Box::new(|ui: &WindowUi| if !ui.canvas.is_presenting() { ui.new_tab() })),
+        ("close-tab", Box::new(|ui: &WindowUi| if !ui.canvas.is_presenting() { ui.close_active_tab() })),
         ("go-to-page", Box::new(WindowUi::type_page)),
         ("present", Box::new(|ui: &WindowUi| ui.toggle_presenting())),
         ("about", Box::new(show_about)),

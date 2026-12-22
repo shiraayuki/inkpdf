@@ -29,8 +29,11 @@ pub enum Command {
     ToBack,
     ZoomIn,
     ZoomOut,
+    WholePage,
     FitWidth,
     GoToPage,
+    NewTab,
+    CloseTab,
     Select,
     Pen,
     Highlighter,
@@ -50,7 +53,7 @@ pub struct CommandInfo {
 }
 
 /// Every command, tools first, in the order Settings lists them.
-pub const COMMANDS: [CommandInfo; 24] = [
+pub const COMMANDS: [CommandInfo; 27] = [
     CommandInfo { command: Command::Select, id: "select", label: "Select", defaults: &["s"] },
     CommandInfo { command: Command::Pen, id: "pen", label: "Pen", defaults: &["p"] },
     CommandInfo { command: Command::Highlighter, id: "highlighter", label: "Highlighter", defaults: &["h"] },
@@ -75,10 +78,18 @@ pub const COMMANDS: [CommandInfo; 24] = [
         label: "Zoom out",
         defaults: &["<Control>minus", "<Control>KP_Subtract"],
     },
+    CommandInfo {
+        command: Command::WholePage,
+        id: "whole-page",
+        label: "Whole page",
+        defaults: &["<Control>0", "<Control>KP_0"],
+    },
     CommandInfo { command: Command::FitWidth, id: "fit-width", label: "Fit width", defaults: &["<Control>2"] },
     CommandInfo { command: Command::GoToPage, id: "go-to-page", label: "Go to page", defaults: &["<Control>g"] },
     CommandInfo { command: Command::Find, id: "find", label: "Find", defaults: &["<Control>f"] },
     CommandInfo { command: Command::Present, id: "present", label: "Present", defaults: &["F5"] },
+    CommandInfo { command: Command::NewTab, id: "new-tab", label: "New tab", defaults: &["<Control>t"] },
+    CommandInfo { command: Command::CloseTab, id: "close-tab", label: "Close tab", defaults: &["<Control>w"] },
     CommandInfo { command: Command::Open, id: "open", label: "Open", defaults: &["<Control>o"] },
     CommandInfo { command: Command::Save, id: "save", label: "Save", defaults: &["<Control>s"] },
     CommandInfo { command: Command::SaveAs, id: "save-as", label: "Save as", defaults: &["<Control><Shift>s"] },
@@ -92,7 +103,9 @@ pub const TOOLS: [Command; 7] =
     [Command::Select, Command::Pen, Command::Highlighter, Command::Eraser, Command::Shapes, Command::Text, Command::Image];
 
 /// The window commands: application accelerators on `win.<id>`.
-pub const WINDOW_COMMANDS: [Command; 9] = [
+pub const WINDOW_COMMANDS: [Command; 11] = [
+    Command::NewTab,
+    Command::CloseTab,
     Command::Open,
     Command::Save,
     Command::SaveAs,
@@ -117,9 +130,20 @@ pub struct Keymap {
 
 impl Keymap {
     /// A keymap with the user's changes, as stored in the settings file.
-    /// Changes to commands that no longer exist are dropped.
+    /// Changes to commands that no longer exist are dropped, and a command
+    /// that came with a later version leaves its default to the one the
+    /// user gave that shortcut to.
     pub fn with_changes(changed: BTreeMap<String, Vec<String>>) -> Self {
-        let changed = changed.into_iter().filter(|(id, _)| COMMANDS.iter().any(|i| i.id == id)).collect();
+        let mut changed: BTreeMap<_, _> =
+            changed.into_iter().filter(|(id, _)| COMMANDS.iter().any(|i| i.id == id)).collect();
+        let taken: Vec<_> = changed.values().flatten().filter_map(|accel| parse(accel)).collect();
+        for info in COMMANDS.iter().filter(|i| !changed.contains_key(i.id)).collect::<Vec<_>>() {
+            let free: Vec<String> =
+                info.defaults.iter().filter(|a| parse(a).is_none_or(|a| !taken.contains(&a))).map(|a| a.to_string()).collect();
+            if free.len() != info.defaults.len() {
+                changed.insert(info.id.to_string(), free);
+            }
+        }
         Self { changed }
     }
 
@@ -322,6 +346,14 @@ mod tests {
         assert!(keymap.matches(Command::ZoomIn, gdk::Key::plus, CTRL | SHIFT));
         assert!(!keymap.matches(Command::Pen, gdk::Key::p, CTRL));
         assert_eq!(keymap.find(&TOOLS, gdk::Key::e, gdk::ModifierType::empty()), Some(Command::Eraser));
+    }
+
+    #[test]
+    fn a_new_command_leaves_a_shortcut_to_the_one_it_was_given_to() {
+        let keymap = Keymap::with_changes([("text".to_string(), vec!["<Control>t".to_string()])].into());
+        assert!(keymap.matches(Command::Text, gdk::Key::t, CTRL));
+        assert!(!keymap.matches(Command::NewTab, gdk::Key::t, CTRL));
+        assert!(keymap.matches(Command::CloseTab, gdk::Key::w, CTRL));
     }
 
     #[test]

@@ -4224,10 +4224,11 @@ impl Canvas {
         // Only to read in: zooming, and copying or letting go of picked-out text.
         if self.state.borrow().read_only {
             let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
-            let zooms = [Command::ZoomIn, Command::ZoomOut, Command::FitWidth];
+            let zooms = [Command::ZoomIn, Command::ZoomOut, Command::WholePage, Command::FitWidth];
             let zoom = self.state.borrow().keymap.find(&zooms, keyval, state);
             match zoom {
                 Some(Command::ZoomIn) => self.zoom_in(),
+                Some(Command::WholePage) => self.set_fit(Fit::Page),
                 Some(Command::FitWidth) => self.set_fit(Fit::Width),
                 Some(_) => self.zoom_out(),
                 None if ctrl && matches!(keyval, gdk::Key::c | gdk::Key::C) => {
@@ -4243,7 +4244,8 @@ impl Canvas {
         // Undo, redo and zoom work in every mode (any active edit is
         // committed first) - on whatever keys they are set to, as long as
         // those take a modifier: a plain letter types while editing.
-        let commands = [Command::Redo, Command::Undo, Command::ZoomIn, Command::ZoomOut, Command::FitWidth];
+        let commands =
+            [Command::Redo, Command::Undo, Command::ZoomIn, Command::ZoomOut, Command::WholePage, Command::FitWidth];
         let command = self.state.borrow().keymap.find(&commands, keyval, state);
         let plain_while_editing = self.state.borrow().editing.is_some()
             && !state.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK);
@@ -4252,6 +4254,7 @@ impl Canvas {
                 Command::Redo => self.redo(),
                 Command::Undo => self.undo(),
                 Command::ZoomIn => self.zoom_in(),
+                Command::WholePage => self.set_fit(Fit::Page),
                 Command::FitWidth => self.set_fit(Fit::Width),
                 _ => self.zoom_out(),
             }

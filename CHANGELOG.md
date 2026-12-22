@@ -13,6 +13,7 @@ All notable changes to inkpdf. The format follows
 - The page number in the bottom right corner can be typed over to go to a page (Ctrl+G).
 - "Fit width" beside the zoom (Ctrl+2) makes the page as wide as fits beside the tools, and keeps it
   so when the window's size changes.
+- Shortcuts for a new tab (Ctrl+T), closing the tab (Ctrl+W) and the whole page (Ctrl+0).
 - The arrow keys move selected objects, by a point at a time or with Shift by a cell of the snap grid.
 - The question about unsaved changes on closing a tab or the window can save them ("Save", or
   "Save all"), and names the documents they are in.
