@@ -29,6 +29,7 @@ pub enum Command {
     ToBack,
     ZoomIn,
     ZoomOut,
+    GoToPage,
     Select,
     Pen,
     Highlighter,
@@ -48,7 +49,7 @@ pub struct CommandInfo {
 }
 
 /// Every command, tools first, in the order Settings lists them.
-pub const COMMANDS: [CommandInfo; 22] = [
+pub const COMMANDS: [CommandInfo; 23] = [
     CommandInfo { command: Command::Select, id: "select", label: "Select", defaults: &["s"] },
     CommandInfo { command: Command::Pen, id: "pen", label: "Pen", defaults: &["p"] },
     CommandInfo { command: Command::Highlighter, id: "highlighter", label: "Highlighter", defaults: &["h"] },
@@ -73,6 +74,7 @@ pub const COMMANDS: [CommandInfo; 22] = [
         label: "Zoom out",
         defaults: &["<Control>minus", "<Control>KP_Subtract"],
     },
+    CommandInfo { command: Command::GoToPage, id: "go-to-page", label: "Go to page", defaults: &["<Control>g"] },
     CommandInfo { command: Command::Find, id: "find", label: "Find", defaults: &["<Control>f"] },
     CommandInfo { command: Command::Present, id: "present", label: "Present", defaults: &["F5"] },
     CommandInfo { command: Command::Open, id: "open", label: "Open", defaults: &["<Control>o"] },
@@ -88,7 +90,7 @@ pub const TOOLS: [Command; 7] =
     [Command::Select, Command::Pen, Command::Highlighter, Command::Eraser, Command::Shapes, Command::Text, Command::Image];
 
 /// The window commands: application accelerators on `win.<id>`.
-pub const WINDOW_COMMANDS: [Command; 8] = [
+pub const WINDOW_COMMANDS: [Command; 9] = [
     Command::Open,
     Command::Save,
     Command::SaveAs,
@@ -96,6 +98,7 @@ pub const WINDOW_COMMANDS: [Command; 8] = [
     Command::InsertPdf,
     Command::Settings,
     Command::Find,
+    Command::GoToPage,
     Command::Present,
 ];
 

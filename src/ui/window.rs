@@ -492,6 +492,8 @@ pub struct WindowUi {
     /// Whether the page and zoom chip is folded away (as chosen; a split
     /// view folds it for as long as it is shown).
     status_folded: Rc<Cell<bool>>,
+    /// Where the page to go to is typed (see `StatusChip`).
+    page_field: gtk::Entry,
     /// Folds the page and zoom chip away or brings it back.
     fold_status: Rc<dyn Fn(bool)>,
 }
@@ -711,6 +713,34 @@ impl WindowUi {
     fn sync_title(&self) {
         self.window.set_title(Some(&format!("{} - inkpdf", self.active_label())));
         self.rebuild_tab_bar();
+    }
+
+    /// Puts the cursor where the page to go to is typed, unfolding the bar
+    /// it is in.
+    fn type_page(&self) {
+        if self.canvas.is_presenting() {
+            return;
+        }
+        (self.fold_status)(false);
+        if self.page_field.is_mapped() {
+            self.page_field.grab_focus();
+            return;
+        }
+        // Folded away it can't have the focus until it starts to show.
+        let handler: Rc<Cell<Option<glib::SignalHandlerId>>> = Rc::default();
+        let id = {
+            let handler = handler.clone();
+            self.page_field.connect_map(move |field| {
+                if let Some(id) = handler.take() {
+                    field.disconnect(id);
+                }
+                let field = field.clone();
+                glib::idle_add_local_once(move || {
+                    field.grab_focus();
+                });
+            })
+        };
+        handler.set(Some(id));
     }
 
     /// Plain save: write to the known file if there is one, else fall back to "save as".
@@ -1969,6 +1999,7 @@ pub fn build(app: &adw::Application) -> WindowUi {
         keymap: Rc::new(RefCell::new(Keymap::with_changes(saved.shortcuts.clone()))),
         show_tool_keys: tool_ui.show_keys.clone(),
         status_folded: Rc::new(Cell::new(saved.status_folded)),
+        page_field: status.page_field.clone(),
         fold_status: status.set_folded.clone(),
     };
 
@@ -2306,11 +2337,19 @@ fn build_main_menu() -> gtk::MenuButton {
     button
 }
 
-/// The chip in the canvas's bottom right corner: which page is in view (a
-/// button that opens the Pages sidebar) and the zoom controls.
+/// The page meant by `typed` in a document of `count` pages, as an index:
+/// the last one for a number too high, none for no number.
+fn typed_page(typed: &str, count: usize) -> Option<usize> {
+    let page: usize = typed.trim().parse().ok()?;
+    Some(page.clamp(1, count.max(1)) - 1)
+}
+
+/// The chip in the canvas's bottom right corner: a button that opens the
+/// Pages sidebar, which page is in view and the zoom controls.
 struct StatusChip {
     widget: gtk::Box,
     pages: gtk::Button,
+    page_field: gtk::Entry,
     /// The `>` / `<` button that folds the chip away to the right and back.
     fold: gtk::Button,
     /// Folds the chip (`true`) or unfolds it, without telling anyone.
@@ -2434,15 +2473,19 @@ fn build_search_bar(canvas: &Canvas) -> SearchBar {
 }
 
 fn build_status_chip(canvas: &Canvas) -> StatusChip {
-    let page_label = figures("");
-    let icon = gtk::Image::from_icon_name("inkpdf-pagestack-symbolic");
-    icon.set_pixel_size(18);
-    let face = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    face.append(&icon);
-    face.append(&page_label);
-    let pages = gtk::Button::builder().child(&face).tooltip_text("Pages").focus_on_click(false).build();
-    pages.add_css_class("rl-btn");
-    pages.add_css_class("rl-text");
+    let pages = icon_button("inkpdf-pagestack-symbolic", "Pages");
+    // The page in view, to type another one over.
+    let page_field = gtk::Entry::builder()
+        .xalign(1.0)
+        .valign(gtk::Align::Center)
+        .input_purpose(gtk::InputPurpose::Digits)
+        .tooltip_text("Go to page")
+        .build();
+    page_field.add_css_class("rl-page-field");
+    page_field.add_css_class("rl-figures");
+    page_field.update_property(&[gtk::accessible::Property::Label("Go to page")]);
+    let page_count = figures("");
+    page_count.set_margin_end(10);
 
     let divider = separator(gtk::Orientation::Vertical);
     divider.set_margin_top(11);
@@ -2464,6 +2507,8 @@ fn build_status_chip(canvas: &Canvas) -> StatusChip {
     // Everything but the fold button, which tucks it away to the right.
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     content.append(&pages);
+    content.append(&page_field);
+    content.append(&page_count);
     content.append(&divider);
     content.append(&zoom_out);
     content.append(&zoom_reset);
@@ -2509,13 +2554,19 @@ fn build_status_chip(canvas: &Canvas) -> StatusChip {
 
     let refresh: Rc<dyn Fn()> = {
         let canvas = canvas.clone();
-        let pages = pages.clone();
+        let page_field = page_field.clone();
         let zoom_reset = zoom_reset.clone();
         Rc::new(move || {
             let count = canvas.page_count();
             let page = if count == 0 { 0 } else { canvas.current_index() + 1 };
-            page_label.set_text(&format!("{page} / {count}"));
-            pages.update_property(&[gtk::accessible::Property::Label(&format!("Pages, page {page} of {count}"))]);
+            let digits = count.to_string().len() as i32;
+            page_field.set_width_chars(digits);
+            page_field.set_max_width_chars(digits);
+            // Not while a page is being typed.
+            if !page_field.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN) {
+                page_field.set_text(&page.to_string());
+            }
+            page_count.set_text(&format!("/ {count}"));
             let percent = (canvas.shown_zoom() * 100.0).round() as i32;
             zoom_label.set_text(&format!("{percent}%"));
             zoom_reset.update_property(&[gtk::accessible::Property::Label(&format!(
@@ -2523,6 +2574,50 @@ fn build_status_chip(canvas: &Canvas) -> StatusChip {
             ))]);
         })
     };
+    {
+        let canvas = canvas.clone();
+        page_field.connect_activate(move |field| {
+            if let Some(index) = typed_page(&field.text(), canvas.page_count()) {
+                canvas.scroll_to_page(index);
+            }
+            // Which puts the number of the page in view back.
+            canvas.focus();
+        });
+    }
+    {
+        let keys = gtk::EventControllerKey::new();
+        // Ahead of the field's own keys.
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let canvas = canvas.clone();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key != gdk::Key::Escape {
+                return glib::Propagation::Proceed;
+            }
+            canvas.focus();
+            glib::Propagation::Stop
+        });
+        page_field.add_controller(keys);
+        let focus = gtk::EventControllerFocus::new();
+        {
+            // After the click that brought the focus has put the cursor.
+            let field = page_field.clone();
+            focus.connect_enter(move |_| {
+                let field = field.clone();
+                glib::idle_add_local_once(move || field.select_region(0, -1));
+            });
+        }
+        {
+            let (field, refresh) = (page_field.clone(), refresh.clone());
+            focus.connect_leave(move |_| {
+                let (field, refresh) = (field.clone(), refresh.clone());
+                glib::idle_add_local_once(move || {
+                    field.select_region(0, 0);
+                    refresh();
+                });
+            });
+        }
+        page_field.add_controller(focus);
+    }
     {
         let canvas = canvas.clone();
         let refresh = refresh.clone();
@@ -2549,7 +2644,7 @@ fn build_status_chip(canvas: &Canvas) -> StatusChip {
     }
     refresh();
 
-    StatusChip { widget, pages, fold, set_folded, revealer, refresh }
+    StatusChip { widget, pages, page_field, fold, set_folded, revealer, refresh }
 }
 
 /// Opens an image picker and inserts the chosen file as an image annotation
@@ -2596,7 +2691,7 @@ pub(crate) fn insert_image_dialog(anchor: &gtk::Button, canvas: &Canvas) {
 fn register_actions(window: &adw::ApplicationWindow, ui: &WindowUi) {
     type Handler = Box<dyn Fn(&WindowUi)>;
     // Their keys come from the keymap (`apply_shortcuts`).
-    let actions: [(&str, Handler); 9] = [
+    let actions: [(&str, Handler); 10] = [
         ("open", Box::new(open_entry)),
         ("save", Box::new(|ui: &WindowUi| ui.save())),
         ("save-as", Box::new(save_dialog)),
@@ -2604,6 +2699,7 @@ fn register_actions(window: &adw::ApplicationWindow, ui: &WindowUi) {
         ("insert-pdf", Box::new(insert_pdf_dialog)),
         ("settings", Box::new(|ui: &WindowUi| ui.show_settings())),
         ("find", Box::new(|ui: &WindowUi| ui.search_bar.open())),
+        ("go-to-page", Box::new(WindowUi::type_page)),
         ("present", Box::new(|ui: &WindowUi| ui.toggle_presenting())),
         ("about", Box::new(show_about)),
     ];
@@ -3164,6 +3260,16 @@ pub(crate) fn show_menu_at(anchor: &impl IsA<gtk::Widget>, at: Option<(f64, f64)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typed_page_is_one_there_is() {
+        assert_eq!(typed_page(" 7 ", 40), Some(6));
+        assert_eq!(typed_page("0", 40), Some(0));
+        assert_eq!(typed_page("400", 40), Some(39));
+        assert_eq!(typed_page("", 40), None);
+        assert_eq!(typed_page("-3", 40), None);
+        assert_eq!(typed_page("x", 40), None);
+    }
 
     #[test]
     fn the_question_before_closing_names_the_documents() {

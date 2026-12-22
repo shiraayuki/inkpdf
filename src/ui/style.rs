@@ -84,6 +84,17 @@ button.rl-btn.rl-quiet.rl-sidebar-toggle { color: @rl_ink; }
 .rl-search entry { min-height: 34px; border-radius: 9px; }
 .rl-card { border-radius: 14px; padding: 12px 14px 14px 14px; }
 .rl-chip { border-radius: 15px; padding: 4px; }
+.rl-chip entry.rl-page-field {
+  background: none;
+  border-radius: 8px;
+  min-height: 32px;
+  min-width: 0;
+  padding: 0 5px;
+  box-shadow: none;
+  outline: none;
+}
+.rl-chip entry.rl-page-field:hover { background-color: @rl_soft; }
+.rl-chip entry.rl-page-field:focus-within { background-color: @rl_desk; box-shadow: inset 0 0 0 1px @rl_ink; }
 /* Night mode (Canvas::set_night): light and dark swapped, hues kept; the
    backdrop around the pages comes from behind, unfiltered. */
 .rl-night { filter: invert(1) hue-rotate(180deg); }
