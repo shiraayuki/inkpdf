@@ -6,6 +6,8 @@ All notable changes to inkpdf. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
 ### Added
 - Selected objects can be cut, copied, pasted and duplicated (Ctrl+X, C, V and D, a right-click, or
   in the Select tool's options), onto other pages and into other documents too. Text among them can
@@ -155,7 +157,8 @@ The first release, for Linux and Windows.
 - PKGBUILDs for the AUR packages `inkpdf` and `inkpdf-git`, in `packaging/arch`.
 - Flatpak (build it yourself, or the bundle on the release page).
 
-[Unreleased]: https://github.com/shiraayuki/inkpdf/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/shiraayuki/inkpdf/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/shiraayuki/inkpdf/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/shiraayuki/inkpdf/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/shiraayuki/inkpdf/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/shiraayuki/inkpdf/compare/v0.1.0...v0.1.1
