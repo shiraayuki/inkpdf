@@ -6,6 +6,9 @@ All notable changes to inkpdf. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Dragging the selection's Width slider is one step to undo, not one per width passed on the way.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added

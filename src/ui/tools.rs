@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gtk::{cairo, gdk, gio};
+use gtk::{cairo, gdk, gio, glib};
 
 use crate::engine::document::{Color, LineStyle, ShapeFill, ShapeKind};
 use crate::ui::canvas::{Canvas, LassoShape, Tool};
@@ -776,6 +776,21 @@ fn slider(
     column
 }
 
+/// Runs `begin` when a slider in `widget` is pressed, scrolled over or
+/// moved with a key: before it changes its value.
+fn on_slide(widget: &gtk::Box, begin: impl Fn() + 'static) {
+    let events = gtk::EventControllerLegacy::new();
+    events.set_propagation_phase(gtk::PropagationPhase::Capture);
+    events.connect_event(move |_, event| {
+        use gdk::EventType::{ButtonPress, KeyPress, Scroll, TouchBegin};
+        if matches!(event.event_type(), ButtonPress | KeyPress | Scroll | TouchBegin) {
+            begin();
+        }
+        glib::Propagation::Proceed
+    });
+    widget.add_controller(events);
+}
+
 /// A sample stroke on paper in the tool's current color and width.
 fn stroke_preview(look: impl Fn() -> (Color, f64, LineStyle) + 'static) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::builder().content_height(44).hexpand(true).build();
@@ -835,9 +850,12 @@ fn select_page(canvas: &Canvas, palettes: &SharedPalettes, refreshers: &Refreshe
     }
     {
         let canvas = canvas.clone();
-        restyle.append(&slider("Width", (1.0, 20.0, 1.0), 3.0, move |width| {
+        let press = canvas.clone();
+        let width = slider("Width", (1.0, 20.0, 1.0), 3.0, move |width| {
             canvas.restyle_selection(None, Some(width), None);
-        }));
+        });
+        on_slide(&width, move || press.begin_slide());
+        restyle.append(&width);
     }
     // Fills selected rectangles and ellipses (shown only when there are some).
     let fill_row = gtk::Box::new(gtk::Orientation::Vertical, 2);

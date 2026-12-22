@@ -561,16 +561,43 @@ const HISTORY_LIMIT: usize = 100;
 struct History {
     undo: Vec<Vec<Page>>,
     redo: Vec<Vec<Page>>,
+    slide: Slide,
+}
+
+/// Where a slider that restyles the selection is in its way: all it
+/// changes from one press to the next is one step to undo.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Slide {
+    #[default]
+    None,
+    /// Pressed, with nothing changed yet.
+    Pressed,
+    /// Its first change is recorded; the next ones belong to it.
+    Recorded,
 }
 
 impl History {
     /// Records `snapshot` as a new undo point and invalidates the redo stack.
     fn record(&mut self, snapshot: Vec<Page>) {
+        self.slide = Slide::None;
         self.undo.push(snapshot);
         if self.undo.len() > HISTORY_LIMIT {
             self.undo.remove(0);
         }
         self.redo.clear();
+    }
+
+    /// Records `snapshot` for a change made with a slider, unless this is
+    /// a further one of the same slide.
+    fn record_slide(&mut self, snapshot: Vec<Page>) {
+        match self.slide {
+            Slide::Recorded => {}
+            Slide::Pressed => {
+                self.record(snapshot);
+                self.slide = Slide::Recorded;
+            }
+            Slide::None => self.record(snapshot),
+        }
     }
 
     /// Steps one entry: pops the target stack (redo if `forward`, else undo) and
@@ -594,6 +621,7 @@ impl History {
             (&mut self.undo, &mut self.redo)
         };
         let prev = from.pop()?;
+        self.slide = Slide::None;
         to.push(current);
         Some(prev)
     }
@@ -2010,6 +2038,12 @@ impl Canvas {
         if let Some(snapshot) = snapshot {
             st.history.record(snapshot);
         }
+    }
+
+    /// A slider for the selection's look was pressed (or a key on it): what
+    /// it changes until the next press is one undo entry.
+    pub fn begin_slide(&self) {
+        self.state.borrow_mut().history.slide = Slide::Pressed;
     }
 
     /// Remembers the page state at the start of an edit session so the whole
@@ -4883,9 +4917,16 @@ impl Canvas {
         if restyled.is_empty() {
             return;
         }
-        self.record_change();
         {
             let mut st = self.state.borrow_mut();
+            if let Some(snapshot) = st.doc.as_ref().map(|d| d.pages.clone()) {
+                // Widths come from a slider.
+                if width.is_some() {
+                    st.history.record_slide(snapshot);
+                } else {
+                    st.history.record(snapshot);
+                }
+            }
             if let Some(p) = st.doc.as_mut().and_then(|d| d.pages.get_mut(page)) {
                 for (id, kind) in restyled {
                     if let Some(annotation) = p.annotations.iter_mut().find(|a| a.id == id) {
@@ -10601,6 +10642,26 @@ mod tests {
         assert_eq!(back.len(), 1);
         assert_eq!(history.peek_opposite(false).map(Vec::len), Some(0));
         assert!(history.can_step(true));
+    }
+
+    #[test]
+    fn what_one_drag_of_a_slider_changes_is_one_step_to_undo() {
+        let mut history = History::default();
+        history.record(vec![]);
+        for _ in 0..2 {
+            history.slide = Slide::Pressed;
+            (0..5).for_each(|_| history.record_slide(vec![]));
+        }
+        assert_eq!(history.undo.len(), 3);
+        // Another change ends the slide, as does undoing it.
+        history.record(vec![]);
+        history.record_slide(vec![]);
+        assert_eq!(history.undo.len(), 5);
+        history.slide = Slide::Pressed;
+        history.record_slide(vec![]);
+        history.step(vec![], false);
+        history.record_slide(vec![]);
+        assert_eq!(history.undo.len(), 6);
     }
 
     /// A PNG `w` x `h` pixels, all one color.
