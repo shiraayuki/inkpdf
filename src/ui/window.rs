@@ -3181,11 +3181,23 @@ fn export_pdf_dialog(ui: &WindowUi) {
         };
         let ui = ui.clone();
         glib::spawn_future_local(async move {
+            let exported = path.clone();
             let result = gio::spawn_blocking(move || crate::engine::pdf_worker::spawn_export_worker(&doc, &path))
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("exporting stopped unexpectedly")));
-            if let Err(err) = result {
-                show_error(&ui.window, &format!("{err:#}"));
+            match result {
+                Ok(_) => ui.tell(&format!("Exported “{}”", file_label(&exported)), "Open", move |ui| {
+                    let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(&exported)));
+                    let window = ui.window.clone();
+                    launcher.launch(Some(&ui.window), gio::Cancellable::NONE, move |result| {
+                        if let Err(err) = result
+                            && !err.matches(gtk::DialogError::Dismissed)
+                        {
+                            show_error(&window, &format!("Could not open the exported file: {err}"));
+                        }
+                    });
+                }),
+                Err(err) => show_error(&ui.window, &format!("{err:#}")),
             }
         });
     });

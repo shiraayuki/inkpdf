@@ -18,6 +18,7 @@ All notable changes to inkpdf. The format follows
   "Save all"), and names the documents they are in.
 - A message says so when nothing can be drawn, typed or put on a page because the layer is hidden or
   locked, with a button to show or unlock it.
+- A message says when a PDF has been exported, with a button to open it.
 
 ### Changed
 - A zoom of 100 % now is the whole page in view, whatever its format and the window's size (was: a
