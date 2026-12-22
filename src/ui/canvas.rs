@@ -1251,6 +1251,8 @@ struct State {
     /// How the zoom is fitted to the view, if it is, and to which size.
     fit: Option<Fit>,
     fitted_view: (f64, f64),
+    /// Set while the zoom changes because the view's size did (see `refit`).
+    refitting: bool,
     /// See `set_side_room`.
     side_room: f64,
     /// The layer new marks go on (see `active_layer`).
@@ -1515,6 +1517,7 @@ impl Canvas {
             pending_view: None,
             fit: None,
             fitted_view: (0.0, 0.0),
+            refitting: false,
             side_room: PAGE_GAP / 2.0,
             active_layer: Uuid::nil(),
             touch_draws: false,
@@ -3335,16 +3338,36 @@ impl Canvas {
             return;
         };
         let top = self.view_position();
-        let middle = self.state.borrow().doc.as_ref().and_then(|d| d.pages.get(top.page)).map(|p| p.width / 2.0);
-        self.zoom_keeping(zoom, middle.map(|x| (top.page, x, top.y)), (view.0 / 2.0, 0.0));
+        self.state.borrow_mut().refitting = true;
+        self.zoom_keeping_top(zoom);
         {
             let mut st = self.state.borrow_mut();
+            st.refitting = false;
             st.fit = Some(fit);
             st.fitted_view = view;
         }
         // Still on the way there: from the new zoom on.
         if pending.is_some() {
             self.set_view_position(ViewPosition { x: self.root.hadjustment().value(), ..top });
+        }
+    }
+
+    /// Zooms to `zoom`, keeping what is at the top of the view there and
+    /// the page in its middle.
+    fn zoom_keeping_top(&self, zoom: f64) {
+        let top = self.view_position();
+        let middle = self.state.borrow().doc.as_ref().and_then(|d| d.pages.get(top.page)).map(|p| p.width / 2.0);
+        self.zoom_keeping(zoom, middle.map(|x| (top.page, x, top.y)), (self.view_size().0 / 2.0, 0.0));
+    }
+
+    /// Zooms as `other` just did, the other half of a split view: around
+    /// the middle, or where that was fitted to its new size, from the top
+    /// as it was.
+    pub fn zoom_like(&self, other: &Canvas) {
+        if other.state.borrow().refitting {
+            self.zoom_keeping_top(other.zoom());
+        } else {
+            self.set_zoom(other.zoom());
         }
     }
 

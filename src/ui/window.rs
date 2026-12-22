@@ -2115,7 +2115,7 @@ pub fn build(app: &adw::Application) -> WindowUi {
             from.connect_zoomed(move || {
                 if toggle.is_active() && pane.is_visible() && !busy.get() {
                     busy.set(true);
-                    to.set_zoom(from2.zoom());
+                    to.zoom_like(&from2);
                     busy.set(false);
                 }
             });
