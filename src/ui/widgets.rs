@@ -221,23 +221,6 @@ pub fn draw_shape_icon(c: &cairo::Context, shape: ShapeIcon, w: f64, h: f64) {
     let _ = c.stroke();
 }
 
-/// A square filled `opacity` of the way (0 none, 1 solid), as an icon of
-/// a shape's fill.
-pub fn draw_fill_icon(c: &cairo::Context, opacity: f64, w: f64, h: f64) {
-    let s = w.min(h) - 3.0;
-    let (x, y) = ((w - s) / 2.0, (h - s) / 2.0);
-    c.rectangle(x, y, s, s);
-    if opacity > 0.0
-        && let Ok(ink) = cairo::SolidPattern::try_from(c.source())
-        && let Ok((r, g, b, a)) = ink.rgba()
-    {
-        c.set_source_rgba(r, g, b, a * opacity);
-        let _ = c.fill_preserve();
-        c.set_source_rgba(r, g, b, a);
-    }
-    let _ = c.stroke();
-}
-
 /// `[-]  value  [+]`: the row, its value label, and the two buttons (wired by
 /// the caller). `what` names the quantity for the buttons' accessible names.
 pub fn stepper(what: &str) -> (gtk::Box, gtk::Label, gtk::Button, gtk::Button) {

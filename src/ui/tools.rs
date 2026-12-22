@@ -16,7 +16,7 @@ use crate::ui::canvas::{Canvas, LassoShape, Tool};
 use crate::ui::shortcuts::{self, Command, Keymap};
 use crate::ui::style;
 use crate::ui::widgets::{
-    Drawing, ShapeIcon, caption, check, color_of, draw_fill_icon, draw_shape_icon, drawn_icon, hint, icon_button,
+    Drawing, ShapeIcon, caption, check, color_of, draw_shape_icon, hint, icon_button,
     icon_segmented, figures, outline_button, rgba_of, same_rgb, segmented, separator,
 };
 use crate::ui::window::{MenuItem, add_secondary_click, insert_image_dialog, show_menu};
@@ -746,8 +746,19 @@ fn slider(
     on_change: impl Fn(f64) + 'static,
 ) -> gtk::Box {
     let decimals = if step < 1.0 { 1 } else { 0 };
-    let show = move |v: f64| format!("{v:.decimals$} pt");
+    slider_showing(label, (min, max, step), value, move |v| format!("{v:.decimals$} pt"), on_change).0
+}
 
+/// `slider` with its value shown as `show` writes it. Also returns the
+/// scale, and a function that moves it to a value without `on_change`.
+fn slider_showing(
+    label: &str,
+    (min, max, step): (f64, f64, f64),
+    value: f64,
+    show: impl Fn(f64) -> String + 'static,
+    on_change: impl Fn(f64) + 'static,
+) -> (gtk::Box, gtk::Scale, Rc<dyn Fn(f64)>) {
+    let show = Rc::new(show);
     let readout = figures(&show(value));
     let head = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     let name = caption(label);
@@ -760,7 +771,17 @@ fn slider(
     scale.set_focus_on_click(false);
     scale.set_value(value.clamp(min, max));
     scale.update_property(&[gtk::accessible::Property::Label(label)]);
-    let last = Cell::new(value);
+    let last = Rc::new(Cell::new(value));
+    let set: Rc<dyn Fn(f64)> = {
+        let (scale, readout, show, last) = (scale.downgrade(), readout.clone(), show.clone(), last.clone());
+        Rc::new(move |v| {
+            let Some(scale) = scale.upgrade() else { return };
+            if (v - last.replace(v)).abs() >= f64::EPSILON {
+                readout.set_text(&show(v));
+                scale.set_value(v);
+            }
+        })
+    };
     scale.connect_value_changed(move |scale| {
         let v = ((scale.value() / step).round() * step).clamp(min, max);
         if (v - last.replace(v)).abs() < f64::EPSILON {
@@ -773,7 +794,45 @@ fn slider(
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     column.append(&head);
     column.append(&scale);
-    column
+    (column, scale, set)
+}
+
+/// The fills the slider catches at, in percent.
+const FILL_MARKS: [(f64, &str); 3] = [(0.0, "None"), (20.0, "Light"), (100.0, "Max")];
+
+/// The fill (in percent) the slider takes when dragged to `value`: a mark's
+/// when near one.
+fn caught(value: f64) -> f64 {
+    const REACH: f64 = 4.0;
+    let value = value.clamp(0.0, 100.0);
+    FILL_MARKS.iter().map(|(mark, _)| *mark).find(|mark| (mark - value).abs() <= REACH).unwrap_or(value.round())
+}
+
+/// "Fill": how much a shape's fill covers, from not at all to fully. The
+/// slider catches a little at none, light and full. Also returns a
+/// function that shows another fill.
+fn fill_slider(fill: ShapeFill, on_change: impl Fn(f64) + 'static) -> (gtk::Box, Rc<dyn Fn(ShapeFill)>) {
+    let percent = |fill: ShapeFill| (fill.opacity * 100.0).round();
+    let (column, scale, set) = slider_showing(
+        "Fill",
+        (0.0, 100.0, 1.0),
+        percent(fill),
+        |v| if v == 0.0 { "None".to_string() } else { format!("{v:.0} %") },
+        move |v| on_change(v / 100.0),
+    );
+    for (value, name) in FILL_MARKS {
+        scale.add_mark(value, gtk::PositionType::Bottom, Some(name));
+    }
+    // A key or a notch of the wheel goes further than a mark holds on.
+    scale.set_increments(5.0, 20.0);
+    scale.connect_change_value(|scale, by, value| {
+        if by != gtk::ScrollType::Jump {
+            return glib::Propagation::Proceed;
+        }
+        scale.set_value(caught(value));
+        glib::Propagation::Stop
+    });
+    (column, Rc::new(move |fill| set(percent(fill))))
 }
 
 /// Runs `begin` when a slider in `widget` is pressed, scrolled over or
@@ -858,23 +917,17 @@ fn select_page(canvas: &Canvas, palettes: &SharedPalettes, refreshers: &Refreshe
         restyle.append(&width);
     }
     // Fills selected rectangles and ellipses (shown only when there are some).
-    let fill_row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let (fill_row, show_fill) = {
+        let canvas = canvas.clone();
+        fill_slider(ShapeFill::NONE, move |opacity| {
+            canvas.restyle_selection(None, None, Some(ShapeFill { opacity }));
+        })
+    };
     {
-        fill_row.append(&caption("Fill"));
-        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        buttons.set_homogeneous(true);
-        for (label, fill) in FILL_NAMES {
-            let button = outline_button(label);
-            button.set_child(Some(&drawn_icon(18, 18, fill_drawing(fill))));
-            button.set_tooltip_text(Some(label));
-            button.update_property(&[gtk::accessible::Property::Label(label)]);
-            let canvas = canvas.clone();
-            button.connect_clicked(move |_| canvas.restyle_selection(None, None, Some(fill)));
-            buttons.append(&button);
-        }
-        fill_row.append(&buttons);
-        restyle.append(&fill_row);
+        let canvas = canvas.clone();
+        on_slide(&fill_row, move || canvas.begin_slide());
     }
+    restyle.append(&fill_row);
     // In front of or behind the page's other objects.
     let order = gtk::Box::new(gtk::Orientation::Vertical, 2);
     order.append(&caption("Order"));
@@ -926,7 +979,11 @@ fn select_page(canvas: &Canvas, palettes: &SharedPalettes, refreshers: &Refreshe
         let keymap = canvas.keymap();
         to_front.set_tooltip_text(Some(&with_keys("Bring to front", &keymap, Command::ToFront)));
         to_back.set_tooltip_text(Some(&with_keys("Send to back", &keymap, Command::ToBack)));
-        fill_row.set_visible(canvas.selection_can_fill());
+        let fill = canvas.selection_fill();
+        fill_row.set_visible(fill.is_some());
+        if let Some(fill) = fill {
+            show_fill(fill);
+        }
         delete.set_sensitive(n > 0);
         crop.set_visible(canvas.can_crop_selection());
         // The same setting also lives in the sidebar's Settings tab.
@@ -1052,20 +1109,6 @@ fn eraser_page(canvas: &Canvas) -> gtk::Box {
     page
 }
 
-/// The fills a shape can have, by name.
-const FILL_NAMES: [(&str, ShapeFill); 3] =
-    [("None", ShapeFill::None), ("Light", ShapeFill::Light), ("Solid", ShapeFill::Solid)];
-
-/// The icon of a fill: a square filled as much.
-fn fill_drawing(fill: ShapeFill) -> Drawing {
-    let opacity = match fill {
-        ShapeFill::None => 0.0,
-        ShapeFill::Light => 0.3,
-        ShapeFill::Solid => 1.0,
-    };
-    Rc::new(move |c: &cairo::Context, w, h| draw_fill_icon(c, opacity, w, h))
-}
-
 fn shape_page(
     canvas: &Canvas,
     palettes: &SharedPalettes,
@@ -1075,23 +1118,11 @@ fn shape_page(
     let page = page_box();
 
     // How rectangles and ellipses are filled; a line has nothing to fill.
-    const FILLS: [ShapeFill; 3] = [ShapeFill::None, ShapeFill::Light, ShapeFill::Solid];
-    let initial = FILLS.iter().position(|fill| *fill == canvas.shape_fill()).unwrap_or(0);
-    let (fills, fill_buttons) = {
+    let (fill_row, _) = {
         let canvas = canvas.clone();
-        let items = FILL_NAMES.iter().map(|&(name, fill)| (name, fill_drawing(fill))).collect();
-        icon_segmented(items, (18, 18), initial, move |i| canvas.set_shape_fill(FILLS[i]))
+        fill_slider(canvas.shape_fill(), move |opacity| canvas.set_shape_fill(ShapeFill { opacity }))
     };
-    for (button, tip) in fill_buttons.iter().zip([
-        "No fill",
-        "Light: the shape's color, faintly enough to read what is under it. Tap inside a shape to fill it so.",
-        "Solid: the shape's color. Tap inside a shape to fill it so.",
-    ]) {
-        button.set_tooltip_text(Some(tip));
-    }
-    let fill_row = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    fill_row.append(&caption("Fill"));
-    fill_row.append(&fills);
+    fill_row.set_tooltip_text(Some("How much the fill covers. Tap inside a shape to fill it so."));
     fill_row.set_sensitive(canvas.shape_kind().closed());
 
     let kinds = [ShapeKind::Rectangle, ShapeKind::Ellipse, ShapeKind::Line, ShapeKind::Arrow];
@@ -1319,6 +1350,12 @@ fn image_page(canvas: &Canvas) -> gtk::Box {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fill_slider_catches_at_its_marks_and_a_key_step_gets_off_them() {
+        assert_eq!([-3.0, 3.6, 5.2, 16.4, 23.9, 25.0, 95.0, 96.5].map(caught), [0.0, 0.0, 5.0, 20.0, 20.0, 25.0, 95.0, 100.0]);
+        assert_eq!(FILL_MARKS.map(|(mark, _)| mark / 100.0), [ShapeFill::NONE, ShapeFill::LIGHT, ShapeFill::SOLID].map(|f| f.opacity));
+    }
 
     #[test]
     fn a_changed_swatch_is_named_by_its_color_and_saved_until_reset() {

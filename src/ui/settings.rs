@@ -8,7 +8,7 @@ use anyhow::Result;
 use gtk::glib;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::document::{Color, DEFAULT_PATTERN_SPACING, LineStyle, PagePattern, ShapeFill, ShapeKind, TextStyle};
+use crate::engine::document::{Color, DEFAULT_PATTERN_SPACING, LineStyle, FillName, FillRecord, PagePattern, ShapeFill, ShapeKind, TextStyle};
 
 const FILE_NAME: &str = "settings.json";
 
@@ -24,7 +24,9 @@ pub struct AppSettings {
     pub shape_kind: ShapeKind,
     pub shape_color: Color,
     pub shape_width: f64,
-    pub shape_fill: ShapeFill,
+    /// The shape tool's fill, as in a document (see `FillRecord`).
+    pub shape_fill: FillName,
+    pub shape_fill_opacity: Option<f64>,
     pub shape_dash: LineStyle,
     pub eraser_width: f64,
     /// Whether the eraser cuts away only what it touches.
@@ -86,6 +88,13 @@ pub struct AppSettings {
     pub restore_tabs: bool,
 }
 
+impl AppSettings {
+    /// The shape tool's fill.
+    pub fn fill(&self) -> ShapeFill {
+        FillRecord { fill: self.shape_fill, fill_opacity: self.shape_fill_opacity }.into()
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         let text_style = TextStyle::default();
@@ -99,7 +108,8 @@ impl Default for AppSettings {
             shape_kind: ShapeKind::Rectangle,
             shape_color: Color::BLACK,
             shape_width: 3.0,
-            shape_fill: ShapeFill::None,
+            shape_fill: FillName::None,
+            shape_fill_opacity: None,
             shape_dash: LineStyle::Solid,
             eraser_width: 10.0,
             eraser_partial: false,

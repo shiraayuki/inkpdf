@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::engine::OpenDocument;
 use crate::engine::autosave::{self, AutosaveMeta};
-use crate::engine::document::{A4, Color, Document, FILE_EXTENSION, PagePattern};
+use crate::engine::document::{A4, Color, Document, FILE_EXTENSION, FillRecord, PagePattern};
 use crate::engine::pdf::PdfDocument;
 use crate::engine::storage;
 use crate::ui::canvas::{Caches, Canvas, Relative, SnapGrid, ViewPosition};
@@ -1057,6 +1057,7 @@ impl WindowUi {
     fn current_settings(&self) -> AppSettings {
         let grid = self.canvas.snap_grid();
         let (ink_palette, marker_palette) = self.palettes.borrow().saved();
+        let fill = FillRecord::from(self.canvas.shape_fill());
         AppSettings {
             ink_palette,
             marker_palette,
@@ -1091,7 +1092,8 @@ impl WindowUi {
             shape_kind: self.canvas.shape_kind(),
             shape_color: self.canvas.shape_color(),
             shape_width: self.canvas.shape_width(),
-            shape_fill: self.canvas.shape_fill(),
+            shape_fill: fill.fill,
+            shape_fill_opacity: fill.fill_opacity,
             shape_dash: self.canvas.shape_dash(),
             eraser_width: self.canvas.eraser_width(),
             eraser_partial: self.canvas.eraser_partial(),
@@ -1787,7 +1789,7 @@ pub fn build(app: &adw::Application) -> WindowUi {
     canvas.set_shape_kind(saved.shape_kind);
     canvas.set_shape_color(saved.shape_color);
     canvas.set_shape_width(saved.shape_width);
-    canvas.set_shape_fill(saved.shape_fill);
+    canvas.set_shape_fill(saved.fill());
     canvas.set_shape_dash(saved.shape_dash);
     canvas.set_eraser_width(saved.eraser_width);
     canvas.set_eraser_partial(saved.eraser_partial);

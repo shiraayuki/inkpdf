@@ -246,29 +246,75 @@ impl ShapeKind {
     }
 }
 
-/// How a closed shape (rectangle, ellipse) is filled: not at all, lightly
-/// with its outline color (so what is under it still reads), or solidly.
+/// How a closed shape (rectangle, ellipse) is filled.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+#[serde(from = "FillRecord", into = "FillRecord")]
+pub struct ShapeFill {
+    /// How much it covers what is under it, as a share of its color's own
+    /// opacity: 0 for no fill, up to 1.
+    pub opacity: f64,
+}
+
+impl ShapeFill {
+    pub const NONE: Self = Self { opacity: 0.0 };
+    /// Faint enough to read what is under it.
+    pub const LIGHT: Self = Self { opacity: 0.2 };
+    pub const SOLID: Self = Self { opacity: 1.0 };
+
+    pub fn is_none(&self) -> bool {
+        self.opacity <= 0.0
+    }
+}
+
+/// The three fills there were up to version 0.2.0.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ShapeFill {
+pub enum FillName {
     #[default]
     None,
     Light,
     Solid,
 }
 
-impl ShapeFill {
-    /// The fill's opacity, as a share of the outline color's.
-    pub fn opacity(self) -> f64 {
+impl FillName {
+    fn opacity(self) -> f64 {
         match self {
-            ShapeFill::None => 0.0,
-            ShapeFill::Light => 0.2,
-            ShapeFill::Solid => 1.0,
+            FillName::None => ShapeFill::NONE.opacity,
+            FillName::Light => ShapeFill::LIGHT.opacity,
+            FillName::Solid => ShapeFill::SOLID.opacity,
         }
+    }
+
+    fn is_none(&self) -> bool {
+        *self == FillName::None
     }
 }
 
-fn is_unfilled(fill: &ShapeFill) -> bool {
-    *fill == ShapeFill::None
+/// A fill as it is written: the nearest of the three old ones, which is
+/// what older versions show, and beside it what that doesn't say.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct FillRecord {
+    #[serde(skip_serializing_if = "FillName::is_none")]
+    pub fill: FillName,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill_opacity: Option<f64>,
+}
+
+impl From<ShapeFill> for FillRecord {
+    fn from(fill: ShapeFill) -> Self {
+        let name = match fill.opacity {
+            o if o <= 0.0 => FillName::None,
+            o if o < 0.6 => FillName::Light,
+            _ => FillName::Solid,
+        };
+        Self { fill: name, fill_opacity: (fill.opacity != name.opacity()).then_some(fill.opacity) }
+    }
+}
+
+impl From<FillRecord> for ShapeFill {
+    fn from(record: FillRecord) -> Self {
+        Self { opacity: record.fill_opacity.unwrap_or(record.fill.opacity()).clamp(0.0, 1.0) }
+    }
 }
 
 /// A shape defined by two corner points (page points); a polygon also
@@ -282,8 +328,9 @@ pub struct ShapeAnnotation {
     pub y1: f64,
     pub color: Color,
     pub width: f64,
-    /// Lines are never filled. Missing in files from before fills existed.
-    #[serde(default, skip_serializing_if = "is_unfilled")]
+    /// Lines are never filled. Written as a `FillRecord`'s fields, which
+    /// are missing in files from before fills existed.
+    #[serde(flatten)]
     pub fill: ShapeFill,
     /// A polygon's corners, in order; the other shapes have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -295,7 +342,7 @@ pub struct ShapeAnnotation {
 impl ShapeAnnotation {
     /// Whether the shape is drawn with a fill: a closed one with a fill set.
     pub fn filled(&self) -> bool {
-        self.fill != ShapeFill::None && self.shape.closed()
+        !self.fill.is_none() && self.shape.closed()
     }
 }
 
@@ -653,12 +700,26 @@ mod tests {
     fn a_shape_without_a_fill_loads_and_saves_unfilled() {
         let old = r#"{"shape":"Rectangle","x0":1.0,"y0":2.0,"x1":3.0,"y1":4.0,"color":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"width":2.0}"#;
         let shape: ShapeAnnotation = serde_json::from_str(old).unwrap();
-        assert_eq!(shape.fill, ShapeFill::None);
+        assert_eq!(shape.fill, ShapeFill::NONE);
         assert!(!serde_json::to_string(&shape).unwrap().contains("fill"), "files stay as they were");
-        let filled = ShapeAnnotation { fill: ShapeFill::Light, ..shape.clone() };
+        let filled = ShapeAnnotation { fill: ShapeFill::LIGHT, ..shape.clone() };
         let back: ShapeAnnotation = serde_json::from_str(&serde_json::to_string(&filled).unwrap()).unwrap();
-        assert_eq!(back.fill, ShapeFill::Light);
+        assert_eq!(back.fill, ShapeFill::LIGHT);
         assert!(!serde_json::to_string(&shape).unwrap().contains("corners"));
+    }
+
+    #[test]
+    fn a_fill_between_the_old_ones_is_kept_and_older_versions_show_the_nearest() {
+        let old = r#"{"shape":"Rectangle","x0":1.0,"y0":2.0,"x1":3.0,"y1":4.0,"color":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"width":2.0,"fill":"Solid"}"#;
+        let shape: ShapeAnnotation = serde_json::from_str(old).unwrap();
+        assert_eq!(shape.fill, ShapeFill::SOLID);
+        assert_eq!(serde_json::to_value(&shape).unwrap(), serde_json::from_str::<serde_json::Value>(old).unwrap());
+        for (opacity, name) in [(0.01, "Light"), (0.35, "Light"), (0.75, "Solid")] {
+            let filled = ShapeAnnotation { fill: ShapeFill { opacity }, ..shape.clone() };
+            let json = serde_json::to_value(&filled).unwrap();
+            assert_eq!(json["fill"], name);
+            assert_eq!(serde_json::from_value::<ShapeAnnotation>(json).unwrap(), filled);
+        }
     }
 
     #[test]

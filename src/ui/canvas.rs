@@ -1467,7 +1467,7 @@ impl Canvas {
             shape_color: Color::BLACK,
             shape_width: SHAPE_WIDTH,
             shape_dash: LineStyle::Solid,
-            shape_fill: ShapeFill::None,
+            shape_fill: ShapeFill::NONE,
             eraser_width: ERASER_WIDTH,
             eraser_partial: false,
             blank_pattern: PagePattern::Plain,
@@ -4876,16 +4876,15 @@ impl Canvas {
         self.area.queue_draw();
     }
 
-    /// Whether the selection holds a rectangle or ellipse, which can be filled.
-    pub fn selection_can_fill(&self) -> bool {
-        let Some((page, ids)) = self.selection() else {
-            return false;
-        };
+    /// The fill of the selection's (first) rectangle or ellipse; `None` if
+    /// it holds nothing that can be filled.
+    pub fn selection_fill(&self) -> Option<ShapeFill> {
+        let (page, ids) = self.selection()?;
         let st = self.state.borrow();
-        st.doc.as_ref().and_then(|d| d.pages.get(page)).is_some_and(|p| {
-            p.annotations.iter().any(|a| {
-                ids.contains(&a.id) && matches!(&a.kind, AnnotationKind::Shape(s) if s.shape.closed())
-            })
+        let page = st.doc.as_ref()?.pages.get(page)?;
+        page.annotations.iter().filter(|a| ids.contains(&a.id)).find_map(|a| match &a.kind {
+            AnnotationKind::Shape(s) if s.shape.closed() => Some(s.fill),
+            _ => None,
         })
     }
 
@@ -4920,8 +4919,8 @@ impl Canvas {
         {
             let mut st = self.state.borrow_mut();
             if let Some(snapshot) = st.doc.as_ref().map(|d| d.pages.clone()) {
-                // Widths come from a slider.
-                if width.is_some() {
+                // Widths and fills come from sliders.
+                if width.is_some() || fill.is_some() {
                     st.history.record_slide(snapshot);
                 } else {
                     st.history.record(snapshot);
@@ -6030,7 +6029,7 @@ impl Canvas {
                 // A tap (a press that barely moved) with a fill chosen
                 // fills the shape under it instead of drawing a new one.
                 if !moved
-                    && fill != ShapeFill::None
+                    && !fill.is_none()
                     && shape.closed()
                     && self.fill_shape_at(page, origin, fill)
                 {
@@ -6445,7 +6444,7 @@ fn recognize_shape(
         y1,
         color,
         width,
-        fill: ShapeFill::None,
+        fill: ShapeFill::NONE,
         corners: Vec::new(),
         dash: LineStyle::Solid,
     };
@@ -9340,7 +9339,7 @@ fn draw_shape(c: &cairo::Context, s: &ShapeAnnotation) {
     }
     if s.filled() {
         // Under the outline, which is drawn over its inner half.
-        c.set_source_rgba(s.color.r, s.color.g, s.color.b, s.color.a * s.fill.opacity());
+        c.set_source_rgba(s.color.r, s.color.g, s.color.b, s.color.a * s.fill.opacity);
         let _ = c.fill_preserve();
         c.set_source_rgba(s.color.r, s.color.g, s.color.b, s.color.a);
     }
@@ -10901,7 +10900,7 @@ mod tests {
                 y1: 150.0,
                 color: Color::BLACK,
                 width: 1.0,
-            fill: ShapeFill::None,
+            fill: ShapeFill::NONE,
             corners: Vec::new(),
             dash: LineStyle::Solid,
         }),
@@ -10926,7 +10925,7 @@ mod tests {
                 y1: 150.0,
                 color: Color::BLACK,
                 width: 1.0,
-                fill: ShapeFill::None,
+                fill: ShapeFill::NONE,
                 corners: Vec::new(),
                 dash: LineStyle::Solid,
             }),
@@ -11075,7 +11074,7 @@ mod tests {
                     y1: 120.0,
                     color: Color::BLACK,
                     width: 6.0,
-            fill: ShapeFill::None,
+            fill: ShapeFill::NONE,
             corners: Vec::new(),
             dash: LineStyle::Solid,
         }),
@@ -11308,38 +11307,38 @@ mod tests {
                 dash_start: 0.0,
             }),
         };
-        let boxed = shape(ShapeKind::Rectangle, (0.0, 0.0, 200.0, 200.0), ShapeFill::None);
-        let circle = shape(ShapeKind::Ellipse, (100.0, 100.0, 180.0, 180.0), ShapeFill::None);
-        let line = shape(ShapeKind::Line, (0.0, 0.0, 200.0, 200.0), ShapeFill::None);
+        let boxed = shape(ShapeKind::Rectangle, (0.0, 0.0, 200.0, 200.0), ShapeFill::NONE);
+        let circle = shape(ShapeKind::Ellipse, (100.0, 100.0, 180.0, 180.0), ShapeFill::NONE);
+        let line = shape(ShapeKind::Line, (0.0, 0.0, 200.0, 200.0), ShapeFill::NONE);
         let page = vec![note.clone(), boxed.clone(), circle.clone(), line.clone()];
         let order = |list: &[Annotation]| list.iter().map(|a| a.id).collect::<Vec<_>>();
 
         // In the circle: the circle, not the box round it; it goes under
         // what crosses it (the box's outline is no fill to hide it).
-        let filled = filled_at(&page, &layers, (140.0, 140.0), ShapeFill::Solid).unwrap();
+        let filled = filled_at(&page, &layers, (140.0, 140.0), ShapeFill::SOLID).unwrap();
         assert_eq!(order(&filled), [note.id, circle.id, boxed.id, line.id]);
-        assert_eq!(fill_of(&filled[1]), ShapeFill::Solid);
-        assert_eq!(fill_of(&filled[2]), ShapeFill::None);
+        assert_eq!(fill_of(&filled[1]), ShapeFill::SOLID);
+        assert_eq!(fill_of(&filled[2]), ShapeFill::NONE);
         // Once more the same: nothing to do.
-        assert!(filled_at(&filled, &layers, (140.0, 140.0), ShapeFill::Solid).is_none());
+        assert!(filled_at(&filled, &layers, (140.0, 140.0), ShapeFill::SOLID).is_none());
 
         // In the box, beside the circle: the box, which goes under the
         // writing in it, while the filled circle stays above it.
-        let both = filled_at(&filled, &layers, (60.0, 150.0), ShapeFill::Light).unwrap();
+        let both = filled_at(&filled, &layers, (60.0, 150.0), ShapeFill::LIGHT).unwrap();
         assert_eq!(order(&both), [boxed.id, note.id, circle.id, line.id]);
-        assert_eq!(fill_of(&both[0]), ShapeFill::Light);
+        assert_eq!(fill_of(&both[0]), ShapeFill::LIGHT);
 
         // Filled the other way round, the circle moves up over the box.
-        let outer = filled_at(&page, &layers, (60.0, 150.0), ShapeFill::Solid).unwrap();
+        let outer = filled_at(&page, &layers, (60.0, 150.0), ShapeFill::SOLID).unwrap();
         assert_eq!(order(&outer), [boxed.id, note.id, circle.id, line.id]);
         let low = vec![circle.clone(), outer[0].clone(), note.clone(), line.clone()];
-        let inner = filled_at(&low, &layers, (140.0, 140.0), ShapeFill::Solid).unwrap();
+        let inner = filled_at(&low, &layers, (140.0, 140.0), ShapeFill::SOLID).unwrap();
         assert_eq!(order(&inner), [boxed.id, circle.id, note.id, line.id]);
 
         // Outside everything, and on a line: nothing.
-        assert!(filled_at(&page, &layers, (300.0, 300.0), ShapeFill::Solid).is_none());
+        assert!(filled_at(&page, &layers, (300.0, 300.0), ShapeFill::SOLID).is_none());
         let locked = vec![Layer { locked: true, ..layers[0].clone() }];
-        assert!(filled_at(&page, &locked, (140.0, 140.0), ShapeFill::Solid).is_none());
+        assert!(filled_at(&page, &locked, (140.0, 140.0), ShapeFill::SOLID).is_none());
     }
 
     #[test]
@@ -11372,7 +11371,7 @@ mod tests {
             y1: 50.0,
             color: Color::BLACK,
             width: 2.0,
-            fill: ShapeFill::None,
+            fill: ShapeFill::NONE,
             corners: Vec::new(),
             dash: LineStyle::Solid,
         };
@@ -11458,7 +11457,7 @@ mod tests {
                     y1: 30.0,
                     color: Color::BLACK,
                     width: 4.0,
-                    fill: ShapeFill::None,
+                    fill: ShapeFill::NONE,
                     corners: Vec::new(),
                     dash,
                 });
@@ -11537,7 +11536,7 @@ mod tests {
                 y1: 50.0,
                 color: Color::BLACK,
                 width: 4.0,
-                fill: ShapeFill::None,
+                fill: ShapeFill::NONE,
                 corners: Vec::new(),
                 dash,
             })
@@ -11674,7 +11673,7 @@ mod tests {
             y1: 10.0,
             color: Color::BLACK,
             width: 1.0,
-            fill: ShapeFill::None,
+            fill: ShapeFill::NONE,
             corners: vec![(0.0, 10.0), (20.0, 10.0), (10.0, 0.0)],
             dash: LineStyle::Solid,
         };
@@ -12215,7 +12214,7 @@ mod tests {
             y1: 4.0,
             color: Color::BLACK,
             width: 1.0,
-            fill: ShapeFill::None,
+            fill: ShapeFill::NONE,
             corners: Vec::new(),
             dash: LineStyle::Solid,
         });
@@ -12263,7 +12262,7 @@ mod tests {
             y1: 5.0,
             color: Color::BLACK,
             width: 1.0,
-            fill: ShapeFill::None,
+            fill: ShapeFill::NONE,
             corners: Vec::new(),
             dash: LineStyle::Solid,
         });
@@ -12293,7 +12292,7 @@ mod tests {
             y1: 5.0,
             color: Color::BLACK,
             width: 1.0,
-            fill: ShapeFill::None,
+            fill: ShapeFill::NONE,
             corners: Vec::new(),
             dash: LineStyle::Solid,
         });
@@ -12348,7 +12347,7 @@ mod tests {
             y1: 10.0,
             color: Color::BLACK,
             width: 1.0,
-            fill: ShapeFill::None,
+            fill: ShapeFill::NONE,
             corners: Vec::new(),
             dash: LineStyle::Solid,
         });
@@ -12401,7 +12400,7 @@ mod tests {
             y1: 110.0,
             color: red,
             width: 2.0,
-            fill: ShapeFill::None,
+            fill: ShapeFill::NONE,
             corners: Vec::new(),
             dash: LineStyle::Solid,
         };
@@ -12419,8 +12418,8 @@ mod tests {
             let data = surface.data().unwrap();
             data[60 * stride + 60 * 4 + 1]
         };
-        let light = ShapeAnnotation { fill: ShapeFill::Light, ..rect.clone() };
-        let solid = ShapeAnnotation { fill: ShapeFill::Solid, ..rect.clone() };
+        let light = ShapeAnnotation { fill: ShapeFill::LIGHT, ..rect.clone() };
+        let solid = ShapeAnnotation { fill: ShapeFill::SOLID, ..rect.clone() };
         let ellipse = ShapeAnnotation { shape: ShapeKind::Ellipse, ..solid.clone() };
         assert_eq!(middle_green(&rect), 255);
         assert!((195..=210).contains(&middle_green(&light)), "light: faint, {}", middle_green(&light));
@@ -12446,17 +12445,17 @@ mod tests {
             y1: 10.0,
             color: Color::BLACK,
             width: 2.0,
-            fill: ShapeFill::None,
+            fill: ShapeFill::NONE,
             corners: Vec::new(),
             dash: LineStyle::Solid,
         };
         let line = ShapeAnnotation { shape: ShapeKind::Line, ..rect.clone() };
-        let fill_of = |s: &ShapeAnnotation| match restyle_kind(&AnnotationKind::Shape(s.clone()), None, None, Some(ShapeFill::Solid)) {
+        let fill_of = |s: &ShapeAnnotation| match restyle_kind(&AnnotationKind::Shape(s.clone()), None, None, Some(ShapeFill::SOLID)) {
             AnnotationKind::Shape(s) => s.fill,
             _ => unreachable!(),
         };
-        assert_eq!(fill_of(&rect), ShapeFill::Solid);
-        assert_eq!(fill_of(&line), ShapeFill::None, "an unchanged line is no undo step");
+        assert_eq!(fill_of(&rect), ShapeFill::SOLID);
+        assert_eq!(fill_of(&line), ShapeFill::NONE, "an unchanged line is no undo step");
     }
 
     #[test]
@@ -12472,7 +12471,7 @@ mod tests {
             y1: 110.0,
             color: Color::BLACK,
             width: 2.0,
-            fill: ShapeFill::None,
+            fill: ShapeFill::NONE,
             corners: Vec::new(),
             dash: LineStyle::Solid,
         };

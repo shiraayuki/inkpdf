@@ -291,6 +291,10 @@ preferencespage.rl-prefs switch:checked > slider { background-color: @rl_on_ink;
 .rl-number entry.rl-number-field:focus-within { box-shadow: inset 0 0 0 1px @rl_ink; }
 
 .rl-float scale { min-height: 44px; padding: 0; }
+/* With marks (the fill): their names small, for the outer ones to stay
+   inside the card. */
+.rl-float scale.marks-after { padding-top: 10px; }
+.rl-float scale marks label { font-size: 11px; }
 .rl-float scale trough { min-height: 4px; border-radius: 2px; background-color: @rl_line; }
 .rl-float scale highlight { min-height: 4px; border-radius: 2px; background-color: @rl_ink; }
 .rl-float scale slider {

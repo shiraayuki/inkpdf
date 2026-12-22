@@ -6,6 +6,10 @@ All notable changes to inkpdf. The format follows
 
 ## [Unreleased]
 
+### Changed
+- A shape's fill is set with a slider, from none to fully covering, that catches a little at
+  none, light and max (was: one of these three).
+
 ### Fixed
 - Dragging the selection's Width slider is one step to undo, not one per width passed on the way.
 
