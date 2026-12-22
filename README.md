@@ -21,9 +21,10 @@ Website, with an install guide and FAQ: <https://shiraayuki.github.io/inkpdf/>
 
 - **Pen** with pressure (optional) and live stroke smoothing (via `ink-stroke-modeler`, the
   same smoothing Rnote uses), rendered as vector strokes, not raster ink.
-- **Highlighter** — freehand, or snapped to the PDF's own text lines.
-- **Shapes** — rectangle, ellipse, and line, with color, stroke width, an optional fill, and a
-  snap grid.
+- **Highlighter** — freehand, or snapped to the PDF's own text lines; text picked out with the
+  Select tool can be highlighted or underlined too.
+- **Shapes** — rectangle, ellipse, and line, with color, stroke width, an optional fill, and an
+  optional snap grid.
 - **Text** boxes with bold, italic, underline, strikethrough, color, and font; **Markdown**
   boxes with headings, lists, code, and inline LaTeX math (`$...$` / `$$...$$`) rendered live;
   and **LaTeX boxes** that are all math — resize a formula by right-click-dragging inside it.
