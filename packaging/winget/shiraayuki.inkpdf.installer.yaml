@@ -1,20 +1,19 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
 PackageIdentifier: shiraayuki.inkpdf
-PackageVersion: 0.1.0
+PackageVersion: 0.3.0
 InstallerType: inno
 Scope: user
 InstallModes:
   - interactive
   - silent
 UpgradeBehavior: install
-ReleaseDate: 2026-12-20
+ReleaseDate: 2026-12-22
 FileExtensions:
   - pdf
   - inkpdf
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/shiraayuki/inkpdf/releases/download/v0.1.0/inkpdf-setup-x86_64.exe
-    # Fill in from the release's SHA256SUMS.txt.
-    InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    InstallerUrl: https://github.com/shiraayuki/inkpdf/releases/download/v0.3.0/inkpdf-setup-x86_64.exe
+    InstallerSha256: 387B18109003D10D8F2A347001BDD31F4086000775365A2473D97A71141C67AE
 ManifestType: installer
 ManifestVersion: 1.10.0

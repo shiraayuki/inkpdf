@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
 PackageIdentifier: shiraayuki.inkpdf
-PackageVersion: 0.1.0
+PackageVersion: 0.3.0
 PackageLocale: en-US
 Publisher: shiraayuki
 PublisherUrl: https://github.com/shiraayuki
@@ -22,6 +22,6 @@ Tags:
   - stylus
   - latex
   - notes
-ReleaseNotesUrl: https://github.com/shiraayuki/inkpdf/releases/tag/v0.1.0
+ReleaseNotesUrl: https://github.com/shiraayuki/inkpdf/releases/tag/v0.3.0
 ManifestType: defaultLocale
 ManifestVersion: 1.10.0

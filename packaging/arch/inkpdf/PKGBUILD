@@ -6,7 +6,7 @@
 # to the AUR repository.
 
 pkgname=inkpdf
-pkgver=0.1.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc='Write on PDFs with a pen: a PDF viewer and annotator'
 arch=('x86_64' 'aarch64')
@@ -17,7 +17,7 @@ makedepends=('cargo')
 # Rust release builds have no debug symbols to split off.
 options=('!debug')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('9e057a045f1313f3042b23b6e17bab041dae41621cedb1261e801c39c3a8f574')
+sha256sums=('c92073e81bef3c8c30dc4260f7bd336c0e159ca4b1db1183abf5425bb36066ff')
 
 prepare() {
   cd "$pkgname-$pkgver"

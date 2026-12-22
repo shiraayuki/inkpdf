@@ -1,6 +1,6 @@
 pkgbase = inkpdf
 	pkgdesc = Write on PDFs with a pen: a PDF viewer and annotator
-	pkgver = 0.1.0
+	pkgver = 0.3.0
 	pkgrel = 1
 	url = https://github.com/shiraayuki/inkpdf
 	arch = x86_64
@@ -18,7 +18,7 @@ pkgbase = inkpdf
 	depends = libgcc
 	depends = glibc
 	options = !debug
-	source = inkpdf-0.1.0.tar.gz::https://github.com/shiraayuki/inkpdf/archive/refs/tags/v0.1.0.tar.gz
-	sha256sums = 9e057a045f1313f3042b23b6e17bab041dae41621cedb1261e801c39c3a8f574
+	source = inkpdf-0.3.0.tar.gz::https://github.com/shiraayuki/inkpdf/archive/refs/tags/v0.3.0.tar.gz
+	sha256sums = c92073e81bef3c8c30dc4260f7bd336c0e159ca4b1db1183abf5425bb36066ff
 
 pkgname = inkpdf
