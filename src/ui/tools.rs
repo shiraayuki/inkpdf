@@ -12,7 +12,7 @@ use adw::prelude::*;
 use gtk::{cairo, gdk, gio, glib};
 
 use crate::engine::document::{Color, FillChange, LineStyle, ShapeFill, ShapeKind};
-use crate::ui::canvas::{Canvas, LassoShape, Tool};
+use crate::ui::canvas::{Canvas, LassoShape, Restyle, Tool};
 use crate::ui::shortcuts::{self, Command, Keymap};
 use crate::ui::style;
 use crate::ui::widgets::{
@@ -1004,23 +1004,31 @@ fn select_page(canvas: &Canvas, palettes: &SharedPalettes, refreshers: &Refreshe
     {
         let canvas = canvas.clone();
         restyle.append(&color_row(palettes, Swatches::Ink, || None, move |color| {
-            canvas.restyle_selection(Some(color), None, None);
+            canvas.restyle_selection(Restyle { color: Some(color), ..Default::default() });
         }));
     }
     {
         let canvas = canvas.clone();
         let press = canvas.clone();
         let width = slider("Width", (1.0, 20.0, 1.0), 3.0, move |width| {
-            canvas.restyle_selection(None, Some(width), None);
+            canvas.restyle_selection(Restyle { width: Some(width), ..Default::default() });
         });
         on_slide(&width, move || press.begin_slide());
         restyle.append(&width);
     }
+    // Shown only with something selected whose line can be dashed.
+    let (dash_row, show_dash) = {
+        let canvas = canvas.clone();
+        line_style_row(None, move |dash| {
+            canvas.restyle_selection(Restyle { dash: Some(dash), ..Default::default() });
+        })
+    };
+    restyle.append(&dash_row);
     // Fills selected rectangles and ellipses (shown only when there are some).
     let (fill_row, show_fill) = {
         let canvas = canvas.clone();
         fill_slider(ShapeFill::NONE, move |opacity| {
-            canvas.restyle_selection(None, None, Some(FillChange::Opacity(opacity)));
+            canvas.restyle_selection(Restyle { fill: Some(FillChange::Opacity(opacity)), ..Default::default() });
         })
     };
     let (fill_colors, redraw_fill_colors) = {
@@ -1028,7 +1036,7 @@ fn select_page(canvas: &Canvas, palettes: &SharedPalettes, refreshers: &Refreshe
         fill_color_row(
             palettes,
             move || get.selection_fill().map_or((None, Color::BLACK), |(fill, outline)| (fill.color, outline)),
-            move |color| set.restyle_selection(None, None, Some(FillChange::Color(color))),
+            move |color| set.restyle_selection(Restyle { fill: Some(FillChange::Color(color)), ..Default::default() }),
         )
     };
     {
@@ -1124,6 +1132,9 @@ fn select_page(canvas: &Canvas, palettes: &SharedPalettes, refreshers: &Refreshe
         duplicate.set_tooltip_text(Some(&with_keys("Duplicate", &keymap, Command::Duplicate)));
         to_front.set_tooltip_text(Some(&with_keys("Bring to front", &keymap, Command::ToFront)));
         to_back.set_tooltip_text(Some(&with_keys("Send to back", &keymap, Command::ToBack)));
+        let dash = canvas.selection_dash();
+        dash_row.set_visible(dash.is_some());
+        show_dash(dash.flatten());
         let fill = canvas.selection_fill();
         fill_row.set_visible(fill.is_some());
         fill_colors.set_visible(fill.is_some());
@@ -1171,16 +1182,22 @@ fn pen_page(canvas: &Canvas, palettes: &SharedPalettes, redraw_dots: &Rc<dyn Fn(
     {
         let canvas = canvas.clone();
         let preview = preview.clone();
-        page.append(&line_style_row(canvas.pen_dash(), move |dash| {
+        let (row, _) = line_style_row(Some(canvas.pen_dash()), move |dash| {
             canvas.set_pen_dash(dash);
             preview.queue_draw();
-        }));
+        });
+        page.append(&row);
     }
     page
 }
 
-/// "Line": solid, dashed, dotted or dash-dot, each button showing its line.
-fn line_style_row(active: LineStyle, on_pick: impl Fn(LineStyle) + 'static) -> gtk::Box {
+/// "Line": solid, dashed, dotted or dash-dot, each button showing its line;
+/// none pressed for `None`. With it comes how to show another one as
+/// pressed (without picking it).
+fn line_style_row(
+    active: Option<LineStyle>,
+    on_pick: impl Fn(LineStyle) + 'static,
+) -> (gtk::Box, impl Fn(Option<LineStyle>)) {
     const STYLES: [(LineStyle, &str); 4] = [
         (LineStyle::Solid, "Solid"),
         (LineStyle::Dashed, "Dashed"),
@@ -1202,10 +1219,25 @@ fn line_style_row(active: LineStyle, on_pick: impl Fn(LineStyle) + 'static) -> g
             (name, draw)
         })
         .collect();
-    let active = STYLES.iter().position(|(style, _)| *style == active).unwrap_or(0);
-    let (track, _) = icon_segmented(items, (40, 14), active, move |i| on_pick(STYLES[i].0));
+    let place = |active: Option<LineStyle>| STYLES.iter().position(|(style, _)| Some(*style) == active);
+    let showing = Rc::new(Cell::new(false));
+    let (track, buttons) = {
+        let showing = showing.clone();
+        icon_segmented(items, (40, 14), place(active).unwrap_or(usize::MAX), move |i| {
+            if !showing.get() {
+                on_pick(STYLES[i].0);
+            }
+        })
+    };
     row.append(&track);
-    row
+    let show = move |active: Option<LineStyle>| {
+        showing.set(true);
+        for (i, button) in buttons.iter().enumerate() {
+            button.set_active(Some(i) == place(active));
+        }
+        showing.set(false);
+    };
+    (row, show)
 }
 
 fn marker_page(canvas: &Canvas, palettes: &SharedPalettes, redraw_dots: &Rc<dyn Fn()>) -> gtk::Box {
@@ -1349,10 +1381,11 @@ fn shape_page(
     {
         let canvas = canvas.clone();
         let preview = preview.clone();
-        page.append(&line_style_row(canvas.shape_dash(), move |dash| {
+        let (row, _) = line_style_row(Some(canvas.shape_dash()), move |dash| {
             canvas.set_shape_dash(dash);
             preview.queue_draw();
-        }));
+        });
+        page.append(&row);
     }
     page.append(&fill_row);
     page

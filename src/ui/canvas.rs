@@ -5384,11 +5384,22 @@ impl Canvas {
         })
     }
 
-    /// Recolors, re-widths and/or refills the selection (one undo entry):
-    /// strokes and shapes take color and width, rectangles and ellipses the
-    /// fill, text boxes the color. Markdown, LaTeX and image boxes have none
-    /// of these and are left alone.
-    pub fn restyle_selection(&self, color: Option<Color>, width: Option<f64>, fill: Option<FillChange>) {
+    /// How the lines of the selection's pen strokes and shapes are drawn:
+    /// `None` without any, `Some(None)` if they differ.
+    pub fn selection_dash(&self) -> Option<Option<LineStyle>> {
+        let (page, ids) = self.selection()?;
+        let st = self.state.borrow();
+        let page = st.doc.as_ref()?.pages.get(page)?;
+        let mut dashes = page.annotations.iter().filter(|a| ids.contains(&a.id)).filter_map(|a| line_style(&a.kind));
+        let first = dashes.next()?;
+        Some(dashes.all(|dash| dash == first).then_some(first))
+    }
+
+    /// Changes how the selection looks (one undo entry): strokes and shapes
+    /// take color, width and (not the highlighter's) line style, rectangles
+    /// and ellipses the fill, text boxes the color. Markdown, LaTeX and
+    /// image boxes have none of these and are left alone.
+    pub fn restyle_selection(&self, change: Restyle) {
         let Some((page, ids)) = self.selection() else {
             return;
         };
@@ -5402,7 +5413,7 @@ impl Canvas {
                         .iter()
                         .filter(|a| ids.contains(&a.id))
                         .filter_map(|a| {
-                            let kind = restyle_kind(&a.kind, color, width, fill);
+                            let kind = restyle_kind(&a.kind, change);
                             (kind != a.kind).then_some((a.id, kind))
                         })
                         .collect()
@@ -5416,7 +5427,7 @@ impl Canvas {
             let mut st = self.state.borrow_mut();
             if let Some(snapshot) = st.doc.as_ref().map(|d| d.pages.clone()) {
                 // Widths and how much a fill covers come from sliders.
-                if width.is_some() || matches!(fill, Some(FillChange::Opacity(_))) {
+                if change.width.is_some() || matches!(change.fill, Some(FillChange::Opacity(_))) {
                     st.history.record_slide(snapshot);
                 } else {
                     st.history.record(snapshot);
@@ -7157,25 +7168,43 @@ fn simplify(run: &[(f64, f64)], base: usize, epsilon: f64, keep: &mut Vec<usize>
     }
 }
 
-/// `kind` with a new color, stroke width and/or fill where the kind has
-/// one. Each stroke and shape keeps its own opacity, so recoloring a
-/// highlighter stroke leaves it translucent.
-fn restyle_kind(
-    kind: &AnnotationKind,
-    color: Option<Color>,
-    width: Option<f64>,
-    fill: Option<FillChange>,
-) -> AnnotationKind {
+/// What to change of how marks look; `None` stays as it is.
+#[derive(Clone, Copy, Default)]
+pub struct Restyle {
+    pub color: Option<Color>,
+    pub width: Option<f64>,
+    pub fill: Option<FillChange>,
+    pub dash: Option<LineStyle>,
+}
+
+/// The line style of a pen stroke or shape; the highlighter's (translucent)
+/// strokes are always solid and have none to choose.
+fn line_style(kind: &AnnotationKind) -> Option<LineStyle> {
+    match kind {
+        AnnotationKind::Stroke(s) if s.color.a >= 1.0 => Some(s.dash),
+        AnnotationKind::Shape(s) => Some(s.dash),
+        _ => None,
+    }
+}
+
+/// `kind` with the changes that apply to it. Each stroke and shape keeps
+/// its own opacity, so recoloring a highlighter stroke leaves it
+/// translucent.
+fn restyle_kind(kind: &AnnotationKind, change: Restyle) -> AnnotationKind {
+    let Restyle { color, width, fill, .. } = change;
+    let dash = |old: LineStyle| change.dash.filter(|_| line_style(kind).is_some()).unwrap_or(old);
     let tint = |old: Color| color.map_or(old, |new| Color { a: old.a, ..new });
     match kind {
         AnnotationKind::Stroke(s) => AnnotationKind::Stroke(StrokeAnnotation {
             color: tint(s.color),
             width: width.unwrap_or(s.width),
+            dash: dash(s.dash),
             ..s.clone()
         }),
         AnnotationKind::Shape(s) => AnnotationKind::Shape(ShapeAnnotation {
             color: tint(s.color),
             width: width.unwrap_or(s.width),
+            dash: dash(s.dash),
             // A line has nothing to fill.
             fill: fill.filter(|_| s.shape.closed()).map_or(s.fill, |change| s.fill.with(change)),
             ..s.clone()
@@ -13339,6 +13368,20 @@ mod tests {
     }
 
     #[test]
+    fn restyling_dashes_the_pens_strokes_but_not_the_highlighters() {
+        let pen = highlight_stroke((0.0, 0.0, 50.0, 4.0), Color::BLACK);
+        let marker = highlight_stroke((0.0, 0.0, 50.0, 4.0), Color { a: 0.35, ..Color::BLACK });
+        let dashed = |s: &StrokeAnnotation| {
+            let change = Restyle { dash: Some(LineStyle::Dashed), ..Default::default() };
+            line_style(&restyle_kind(&AnnotationKind::Stroke(s.clone()), change))
+        };
+        assert_eq!(dashed(&pen), Some(LineStyle::Dashed));
+        assert_eq!(dashed(&marker), None);
+        let kept = restyle_kind(&AnnotationKind::Stroke(marker.clone()), Restyle { dash: Some(LineStyle::Dotted), ..Default::default() });
+        assert_eq!(kept, AnnotationKind::Stroke(marker));
+    }
+
+    #[test]
     fn restyling_fills_rectangles_and_ellipses_but_not_lines() {
         let rect = ShapeAnnotation {
             shape: ShapeKind::Rectangle,
@@ -13353,7 +13396,7 @@ mod tests {
             dash: LineStyle::Solid,
         };
         let line = ShapeAnnotation { shape: ShapeKind::Line, ..rect.clone() };
-        let fill_of = |s: &ShapeAnnotation| match restyle_kind(&AnnotationKind::Shape(s.clone()), None, None, Some(FillChange::Opacity(1.0))) {
+        let fill_of = |s: &ShapeAnnotation| match restyle_kind(&AnnotationKind::Shape(s.clone()), Restyle { fill: Some(FillChange::Opacity(1.0)), ..Default::default() }) {
             AnnotationKind::Shape(s) => s.fill,
             _ => unreachable!(),
         };
@@ -13363,7 +13406,7 @@ mod tests {
         // A color of its own stays when the outline gets another one, and
         // shows at once on an unfilled shape; without one it goes along.
         let (red, blue) = (Color { r: 1.0, ..Color::BLACK }, Color { b: 1.0, ..Color::BLACK });
-        let restyled = |s: &ShapeAnnotation, color, fill| match restyle_kind(&AnnotationKind::Shape(s.clone()), color, None, fill) {
+        let restyled = |s: &ShapeAnnotation, color, fill| match restyle_kind(&AnnotationKind::Shape(s.clone()), Restyle { color, fill, ..Default::default() }) {
             AnnotationKind::Shape(s) => s,
             _ => unreachable!(),
         };
