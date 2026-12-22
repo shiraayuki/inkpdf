@@ -6045,8 +6045,10 @@ impl Canvas {
                 {
                     return;
                 }
-                // Ignore accidental zero-size shapes.
-                if (start.0 - end.0).abs() < 1.0 && (start.1 - end.1).abs() < 1.0 {
+                // Nor does any other tap leave a speck of a shape (what was
+                // shown of one while pressed goes too).
+                if !moved || ((start.0 - end.0).abs() < 1.0 && (start.1 - end.1).abs() < 1.0) {
+                    self.area.queue_draw();
                     return;
                 }
                 self.record_change();

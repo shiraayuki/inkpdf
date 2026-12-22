@@ -23,6 +23,7 @@ All notable changes to inkpdf. The format follows
   `\;` and `\quad` are shown as spaces.
 - Prices such as "5$ to 10$" are no longer taken for a formula, nor is anything in Markdown code.
 - Code blocks in Markdown boxes keep their lines and end without a stray box.
+- A tap with the shape tool no longer leaves a dot behind.
 - Presenting from a later page shows that page at once; it was shifted down, or out of sight,
   until the next one was turned to.
 - Dragging the selection's Width slider is one step to undo, not one per width passed on the way.
