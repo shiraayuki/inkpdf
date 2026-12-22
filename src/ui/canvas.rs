@@ -1161,6 +1161,8 @@ struct State {
     blank_pattern_spacing: f64,
     /// Multi-selected annotations for the Lasso tool: (page, ids).
     lasso_selected: Option<(usize, Vec<Uuid>)>,
+    /// When the arrow keys last moved the selection, and which it was.
+    nudged: Option<(Instant, (usize, Vec<Uuid>))>,
     /// Widget-space point where a Lasso-tool press began.
     lasso_press: Option<(f64, f64)>,
     /// (page, x, y) in page-local points where the press landed - promoted to
@@ -1449,6 +1451,7 @@ impl Canvas {
             outlines: HashMap::new(),
             pdf_selection: None,
             pdf_selecting: false,
+            nudged: None,
             search_listener: None,
             place_kind: None,
             editing: None,
@@ -4063,6 +4066,17 @@ impl Canvas {
         if self.state.borrow().editing.is_none() {
             // Not editing: the selection goes in front of or behind the rest.
             if self.selection().is_some() {
+                // The arrow keys move it: a point at a time, with Shift by a
+                // cell of the grid (10 points without one).
+                let others = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK;
+                if let Some((x, y)) = arrow(keyval)
+                    && !state.intersects(others)
+                {
+                    let far = self.active_snap().map_or(10.0, |grid| grid.size.clamp(SnapGrid::MIN_SIZE, SnapGrid::MAX_SIZE));
+                    let step = if state.contains(gdk::ModifierType::SHIFT_MASK) { far } else { 1.0 };
+                    self.nudge_selection(x * step, y * step);
+                    return glib::Propagation::Stop;
+                }
                 if self.state.borrow().keymap.matches(Command::Duplicate, keyval, state) {
                     self.duplicate_selection();
                     return glib::Propagation::Stop;
@@ -4886,6 +4900,44 @@ impl Canvas {
         if self.copy_selection() {
             self.delete_selection();
         }
+    }
+
+    /// Moves the selection by (`dx`, `dy`) points, as far as it stays on
+    /// its page. Moves shortly after one another (a key held) are one step
+    /// to undo.
+    fn nudge_selection(&self, dx: f64, dy: f64) {
+        let Some(selection) = self.selection() else {
+            return;
+        };
+        let (page, ids) = &selection;
+        let mut st = self.state.borrow_mut();
+        let Some(p) = st.doc.as_ref().and_then(|d| d.pages.get(*page)) else {
+            return;
+        };
+        let chosen = |a: &Annotation| ids.contains(&a.id);
+        let kinds: Vec<AnnotationKind> = p.annotations.iter().filter(|a| chosen(a)).map(|a| a.kind.clone()).collect();
+        if kinds.is_empty() {
+            return;
+        }
+        let (dx, dy) = nudge(union_bounds(&kinds), (dx, dy), (p.width, p.height));
+        if (dx, dy) == (0.0, 0.0) {
+            return;
+        }
+        let snapshot = st.doc.as_ref().map(|d| d.pages.clone()).unwrap_or_default();
+        let goes_on = st.nudged.as_ref().is_some_and(|(at, last)| at.elapsed() < NUDGE_PAUSE && *last == selection);
+        if !goes_on {
+            st.history.slide = Slide::Pressed;
+        }
+        st.history.record_slide(snapshot);
+        if let Some(p) = st.doc.as_mut().and_then(|d| d.pages.get_mut(*page)) {
+            for a in p.annotations.iter_mut().filter(|a| chosen(a)) {
+                a.kind = translate_annotation(&a.kind, dx, dy);
+            }
+        }
+        st.cache.remove(page);
+        st.nudged = Some((Instant::now(), selection));
+        drop(st);
+        self.area.queue_draw();
     }
 
     /// Adds a copy of the selection a little beside it, on the same layers,
@@ -9200,6 +9252,30 @@ fn bounds_of_points(points: &[(f64, f64)]) -> (f64, f64, f64, f64) {
     (min_x, min_y, max_x - min_x, max_y - min_y)
 }
 
+/// Arrow keys pressed longer apart than this move the selection in separate
+/// steps to undo.
+const NUDGE_PAUSE: Duration = Duration::from_secs(1);
+
+/// The way the arrow key `key` points.
+fn arrow(key: gdk::Key) -> Option<(f64, f64)> {
+    match key {
+        gdk::Key::Left | gdk::Key::KP_Left => Some((-1.0, 0.0)),
+        gdk::Key::Right | gdk::Key::KP_Right => Some((1.0, 0.0)),
+        gdk::Key::Up | gdk::Key::KP_Up => Some((0.0, -1.0)),
+        gdk::Key::Down | gdk::Key::KP_Down => Some((0.0, 1.0)),
+        _ => None,
+    }
+}
+
+/// How far objects with the `bounds` move when `wanted` to: not past the
+/// edge of the `page`, but from beyond it back in.
+fn nudge((x, y, w, h): (f64, f64, f64, f64), wanted: (f64, f64), page: (f64, f64)) -> (f64, f64) {
+    let along = |at: f64, size: f64, by: f64, most: f64| {
+        if by < 0.0 { by.max(-at).min(0.0) } else { by.min(most - size - at).max(0.0) }
+    };
+    (along(x, w, wanted.0, page.0), along(y, h, wanted.1, page.1))
+}
+
 /// How the clipboard names objects copied from a page (see `marks_to_bytes`).
 const MARKS_MIME: &str = "application/x-inkpdf-marks";
 
@@ -12709,6 +12785,20 @@ mod tests {
         assert_eq!(annotation_bounds(&moved), (5.0, 3.0, 20.0, 10.0));
         // Images are deliberately not erasable (like text boxes).
         assert!(!eraser_hits(&image, 4.0, 5.0, 50.0));
+    }
+
+    #[test]
+    fn arrow_keys_move_no_further_than_the_edge() {
+        let page = (100.0, 200.0);
+        let bounds = (10.0, 20.0, 30.0, 40.0);
+        assert_eq!(nudge(bounds, (1.0, 0.0), page), (1.0, 0.0));
+        assert_eq!(nudge(bounds, (-50.0, 0.0), page), (-10.0, 0.0));
+        assert_eq!(nudge(bounds, (0.0, 500.0), page), (0.0, 140.0));
+        // Beyond the edge: only back, and not along the other axis.
+        let out = (-5.0, 20.0, 30.0, 40.0);
+        assert_eq!(nudge(out, (-1.0, 0.0), page), (0.0, 0.0));
+        assert_eq!(nudge(out, (1.0, 0.0), page), (1.0, 0.0));
+        assert_eq!(nudge(out, (0.0, 1.0), page), (0.0, 1.0));
     }
 
     #[test]
