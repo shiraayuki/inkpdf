@@ -11,10 +11,15 @@ All notable changes to inkpdf. The format follows
   in the Select tool's options), onto other pages and into other documents too. Text among them can
   be pasted into other apps.
 - The page number in the bottom right corner can be typed over to go to a page (Ctrl+G).
-- "Fit width" beside the zoom (Ctrl+2) makes the page as wide as the view.
+- "Fit width" beside the zoom (Ctrl+2) makes the page as wide as fits beside the tools, and keeps it
+  so when the window's size changes.
 - The arrow keys move selected objects, by a point at a time or with Shift by a cell of the snap grid.
 - The question about unsaved changes on closing a tab or the window can save them ("Save", or
   "Save all"), and names the documents they are in.
+
+### Changed
+- A zoom of 100 % now is the whole page in view, whatever its format and the window's size (was: a
+  fixed size, for which an A4 page could be too tall). Documents open at it.
 
 ## [0.2.1] - 2026-12-22
 

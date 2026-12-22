@@ -1248,6 +1248,11 @@ struct State {
     /// A scroll position asked for (`set_view_position`) that the view
     /// hasn't reached yet, because the layout hasn't caught up.
     pending_view: Option<ViewPosition>,
+    /// How the zoom is fitted to the view, if it is, and to which size.
+    fit: Option<Fit>,
+    fitted_view: (f64, f64),
+    /// See `set_side_room`.
+    side_room: f64,
     /// The layer new marks go on (see `active_layer`).
     active_layer: Uuid,
     /// Whether the snap grid is drawn over the pages (on screen only).
@@ -1505,6 +1510,9 @@ impl Canvas {
             eraser_end: None,
             eraser_held: false,
             pending_view: None,
+            fit: None,
+            fitted_view: (0.0, 0.0),
+            side_room: PAGE_GAP / 2.0,
             active_layer: Uuid::nil(),
             touch_draws: false,
             live_zoom: None,
@@ -1777,18 +1785,22 @@ impl Canvas {
             let area = self.area.clone();
             self.root.hadjustment().connect_value_changed(move |_| area.queue_draw());
         }
-        // Presenting, the pages follow the view's size (going full screen,
-        // say). The size changes while GTK lays the window out, when a new
+        // Presenting, or fitted to it, the pages follow the view's size
+        // (going full screen, say). The size changes while GTK lays the window out, when a new
         // size or place for the area would get lost: so right after that.
         for adjustment in [self.root.hadjustment(), self.root.vadjustment()] {
             let this = self.clone();
             adjustment.connect_page_size_notify(move |_| {
                 let view = (this.root.hadjustment().page_size(), this.root.vadjustment().page_size());
-                let refit = this.state.borrow().presenting.is_some_and(|p| p.view != view);
-                if refit {
+                let (presenting, fitted) = {
+                    let st = this.state.borrow();
+                    (st.presenting.is_some_and(|p| p.view != view), st.fit.is_some() && st.fitted_view != view)
+                };
+                if presenting || fitted {
                     let this = this.clone();
                     glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
                         this.fit_presentation();
+                        this.refit();
                         glib::ControlFlow::Break
                     });
                 }
@@ -1891,19 +1903,15 @@ impl Canvas {
     }
 
     pub fn set_open_document(&self, open: OpenDocument) {
-        self.set_open_document_with_zoom(open, 1.0);
+        self.set_open_document_with_caches(open, Zoom::WHOLE_PAGE, None);
     }
 
-    /// Like `set_open_document`, but restores a specific zoom instead of resetting
-    /// to 1.0 (used when switching back to a tab that had its own zoom level).
-    pub fn set_open_document_with_zoom(&self, open: OpenDocument, zoom: f64) {
-        self.set_open_document_with_caches(open, zoom, None);
-    }
-
-    /// Like `set_open_document_with_zoom`, with what the canvas kept for
-    /// the document when it was last shown (see `take_open_document`), so
-    /// its pages, texts and contents are there at once.
-    pub fn set_open_document_with_caches(&self, open: OpenDocument, zoom: f64, caches: Option<Caches>) {
+    /// Like `set_open_document`, but at the zoom the document was last
+    /// shown at and with what the canvas kept for it then (see
+    /// `take_open_document`), so its pages, texts and contents are there
+    /// at once.
+    pub fn set_open_document_with_caches(&self, open: OpenDocument, zoom: Zoom, caches: Option<Caches>) {
+        let kept_fit = zoom.fit;
         {
             let mut st = self.state.borrow_mut();
             st.editing = None;
@@ -1928,6 +1936,17 @@ impl Canvas {
             st.outlines.clear();
             st.pdf_selection = None;
             st.pdf_selecting = false;
+            // Fitted to the view as it is now, if that is known already.
+            let view = self.view_size();
+            let page = st.doc.as_ref().and_then(|d| d.pages.first()).map_or(A4, |p| (p.width, p.height));
+            let (zoom, fitted) = match zoom.fit {
+                Some(fit) if view.0 >= 1.0 && view.1 >= 1.0 && zoom.view != view => {
+                    (fitting_zoom(fit, page, view, st.side_room), view)
+                }
+                _ => (zoom.at, zoom.view),
+            };
+            st.fit = kept_fit;
+            st.fitted_view = fitted;
             st.zoom = zoom;
             st.cache.clear();
             for (_, (_, ticket)) in st.rendering.drain() {
@@ -1949,6 +1968,7 @@ impl Canvas {
             st.doc_epoch += 1;
         }
         self.update_layout();
+        self.set_view_position(ViewPosition::TOP);
         // A search that is on carries over to the document now shown.
         if let Some(query) = self.search_query() {
             self.search(&query);
@@ -3189,21 +3209,107 @@ impl Canvas {
         self.zoom_around(zoom, hadj.page_size() / 2.0, vadj.page_size() / 2.0);
     }
 
-    /// Zooms so that the page in view is as wide as the view, keeping the
-    /// height it is scrolled to.
-    pub fn fit_width(&self) {
-        let (hadj, vadj) = (self.root.hadjustment(), self.root.vadjustment());
-        let (view_w, view_h) = (hadj.page_size(), vadj.page_size());
+    /// The zoom to come back to the document at (see `Zoom`).
+    pub fn kept_zoom(&self) -> Zoom {
+        let st = self.state.borrow();
+        Zoom { at: st.zoom, fit: st.fit, view: st.fitted_view }
+    }
+
+    /// The zoom as shown to the user, in percent: 100 is the page in view
+    /// just whole in the view, whatever its format.
+    pub fn shown_percent(&self) -> f64 {
+        let whole = self.zoom_to_fit(Fit::Page, self.current_index()).unwrap_or(1.0);
+        self.shown_zoom() / whole * 100.0
+    }
+
+    /// Keeps this many pixels free at either side of a page fitted to the
+    /// view, for what floats over the canvas there.
+    pub fn set_side_room(&self, room: f64) {
+        self.state.borrow_mut().side_room = room;
+    }
+
+    fn view_size(&self) -> (f64, f64) {
+        (self.root.hadjustment().page_size(), self.root.vadjustment().page_size())
+    }
+
+    /// The zoom that fits page `index` to the view; `None` before the view
+    /// has a size.
+    fn zoom_to_fit(&self, fit: Fit, index: usize) -> Option<f64> {
+        let view = self.view_size();
+        let st = self.state.borrow();
+        let page = st.doc.as_ref()?.pages.get(index)?;
+        (view.0 >= 1.0 && view.1 >= 1.0).then(|| fitting_zoom(fit, (page.width, page.height), view, st.side_room))
+    }
+
+    /// Fits the page in view to the view, whole or in its width, until
+    /// zoomed otherwise: when the view's size changes, so does the zoom.
+    /// A whole page is scrolled to its place too; else the height scrolled
+    /// to stays.
+    pub fn set_fit(&self, fit: Fit) {
+        if self.is_presenting() {
+            return;
+        }
+        let view = self.view_size();
+        let page = self.current_index();
+        let Some(zoom) = self.zoom_to_fit(fit, page) else {
+            // Once the view has a size (see `refit`).
+            let mut st = self.state.borrow_mut();
+            st.fit = Some(fit);
+            st.fitted_view = (0.0, 0.0);
+            return;
+        };
         let spot = {
             let st = self.state.borrow();
             let pages = st.doc.as_ref().map_or(&[][..], |d| &d.pages[..]);
-            let middle = (hadj.value() + view_w / 2.0, vadj.value() + view_h / 2.0);
-            page_spot(pages, &st.tops, st.zoom, self.area.width() as f64, middle)
-                .and_then(|(page, _, y)| Some((page, pages.get(page)?.width, y)))
+            match fit {
+                Fit::Page => pages.get(page).map(|p| (page, p.width / 2.0, p.height / 2.0)),
+                Fit::Width => {
+                    let middle = (0.0, self.root.vadjustment().value() + view.1 / 2.0);
+                    page_spot(pages, &st.tops, st.zoom, self.area.width() as f64, middle)
+                        .and_then(|(page, _, y)| Some((page, pages.get(page)?.width / 2.0, y)))
+                }
+            }
         };
-        if let Some((page, width, y)) = spot {
-            let zoom = fitting_zoom(width, view_w);
-            self.zoom_keeping(zoom, Some((page, width / 2.0, y)), (view_w / 2.0, view_h / 2.0));
+        self.zoom_keeping(zoom, spot, (view.0 / 2.0, view.1 / 2.0));
+        let mut st = self.state.borrow_mut();
+        st.fit = Some(fit);
+        st.fitted_view = view;
+    }
+
+    /// Fits the page to the view again if the view's size changed since,
+    /// keeping what is at its top there. Not in the middle of typing or
+    /// drawing: a screen keyboard coming up makes the view smaller too.
+    fn refit(&self) {
+        let view = self.view_size();
+        let (fit, pending) = {
+            let st = self.state.borrow();
+            let busy = st.presenting.is_some()
+                || st.live_zoom.is_some()
+                || st.editing.is_some()
+                || st.crop.is_some()
+                || st.draw_op.is_some()
+                || st.dragging.is_some()
+                || st.lasso_op.is_some();
+            match st.fit {
+                Some(fit) if !busy && st.fitted_view != view => (fit, st.pending_view),
+                _ => return,
+            }
+        };
+        let page = pending.map_or(self.current_index(), |p| p.page);
+        let Some(zoom) = self.zoom_to_fit(fit, page) else {
+            return;
+        };
+        let top = self.view_position();
+        let middle = self.state.borrow().doc.as_ref().and_then(|d| d.pages.get(top.page)).map(|p| p.width / 2.0);
+        self.zoom_keeping(zoom, middle.map(|x| (top.page, x, top.y)), (view.0 / 2.0, 0.0));
+        {
+            let mut st = self.state.borrow_mut();
+            st.fit = Some(fit);
+            st.fitted_view = view;
+        }
+        // Still on the way there: from the new zoom on.
+        if pending.is_some() {
+            self.set_view_position(ViewPosition { x: self.root.hadjustment().value(), ..top });
         }
     }
 
@@ -3242,6 +3348,8 @@ impl Canvas {
         self.commit_editing();
         let changed = {
             let mut st = self.state.borrow_mut();
+            // Whoever fits the page says so afterwards.
+            st.fit = None;
             let new = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
             let changed = (new - st.zoom).abs() >= f64::EPSILON;
             if changed {
@@ -4055,7 +4163,7 @@ impl Canvas {
             let zoom = self.state.borrow().keymap.find(&zooms, keyval, state);
             match zoom {
                 Some(Command::ZoomIn) => self.zoom_in(),
-                Some(Command::FitWidth) => self.fit_width(),
+                Some(Command::FitWidth) => self.set_fit(Fit::Width),
                 Some(_) => self.zoom_out(),
                 None if ctrl && matches!(keyval, gdk::Key::c | gdk::Key::C) => {
                     if let Some(text) = self.pdf_selection_text() {
@@ -4079,7 +4187,7 @@ impl Canvas {
                 Command::Redo => self.redo(),
                 Command::Undo => self.undo(),
                 Command::ZoomIn => self.zoom_in(),
-                Command::FitWidth => self.fit_width(),
+                Command::FitWidth => self.set_fit(Fit::Width),
                 _ => self.zoom_out(),
             }
             return glib::Propagation::Stop;
@@ -5799,7 +5907,12 @@ impl Canvas {
     /// Scrolls back to `view` (from `view_position`). The scroll range
     /// only grows with the next layout pass, so for a document just shown
     /// this tries again shortly, unless the view was scrolled meanwhile.
-    pub fn set_view_position(&self, view: ViewPosition) {
+    pub fn set_view_position(&self, mut view: ViewPosition) {
+        // Pages fitted to the view are in its middle; where they were to
+        // the side when the view was another size doesn't count.
+        if self.state.borrow().fit.is_some() {
+            view.x = ((content_size(&self.state.borrow()).0 - self.view_size().0) / 2.0).max(0.0);
+        }
         let target = {
             let st = self.state.borrow();
             let count = st.doc.as_ref().map_or(0, |d| d.pages.len());
@@ -7049,10 +7162,38 @@ fn presenting_tops(pages: &[Page], z: f64, view_h: f64) -> Vec<f64> {
     tops
 }
 
-/// The zoom at which a page `width` points wide takes up a view `view`
-/// wide, but for a little room at the sides.
-fn fitting_zoom(width: f64, view: f64) -> f64 {
-    ((view - PAGE_GAP) / width.max(1.0)).clamp(MIN_ZOOM, MAX_ZOOM)
+/// How a page is fitted to the view.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Fit {
+    Page,
+    Width,
+}
+
+/// The zoom of a document while it isn't shown: `at`, or if it was fitted
+/// to the view, how, and the size the view had.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Zoom {
+    pub at: f64,
+    pub fit: Option<Fit>,
+    view: (f64, f64),
+}
+
+impl Zoom {
+    /// The page just whole in the view: 100 %.
+    pub const WHOLE_PAGE: Zoom = Zoom { at: 1.0, fit: Some(Fit::Page), view: (0.0, 0.0) };
+}
+
+/// The zoom at which a page of `size` (in points) fits a `view`, with
+/// `side_room` left free at either side, and above and below the gap there
+/// is between pages.
+fn fitting_zoom(fit: Fit, size: (f64, f64), view: (f64, f64), side_room: f64) -> f64 {
+    let wide = (view.0 - 2.0 * side_room) / size.0.max(1.0);
+    let high = (view.1 - 2.0 * PAGE_GAP) / size.1.max(1.0);
+    match fit {
+        Fit::Page => wide.min(high),
+        Fit::Width => wide,
+    }
+    .clamp(MIN_ZOOM, MAX_ZOOM)
 }
 
 /// The zoom that fits each of `pages` whole into a `view`.
@@ -12816,10 +12957,14 @@ mod tests {
     }
 
     #[test]
-    fn a_page_fits_the_width_of_the_view() {
-        assert_eq!(fitting_zoom(600.0, 1216.0), 2.0);
-        assert_eq!(fitting_zoom(600.0, 1.0), MIN_ZOOM);
-        assert_eq!(fitting_zoom(1.0, 1000.0), MAX_ZOOM);
+    fn a_page_fits_the_view_whatever_its_format() {
+        let view = (1200.0, 832.0);
+        // Upright, its height counts; lying, its width.
+        assert_eq!(fitting_zoom(Fit::Page, (500.0, 800.0), view, 100.0), 1.0);
+        assert_eq!(fitting_zoom(Fit::Page, (2000.0, 800.0), view, 100.0), 0.5);
+        assert_eq!(fitting_zoom(Fit::Width, (500.0, 800.0), view, 100.0), 2.0);
+        assert_eq!(fitting_zoom(Fit::Width, (500.0, 800.0), (50.0, 50.0), 100.0), MIN_ZOOM);
+        assert_eq!(fitting_zoom(Fit::Page, (1.0, 1.0), view, 100.0), MAX_ZOOM);
     }
 
     #[test]

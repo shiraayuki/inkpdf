@@ -14,7 +14,7 @@ use crate::engine::autosave::{self, AutosaveMeta};
 use crate::engine::document::{A4, Color, Document, FILE_EXTENSION, FillRecord, PagePattern};
 use crate::engine::pdf::PdfDocument;
 use crate::engine::storage;
-use crate::ui::canvas::{Caches, Canvas, Relative, SnapGrid, ViewPosition};
+use crate::ui::canvas::{Caches, Canvas, Fit, Relative, SnapGrid, ViewPosition, Zoom};
 use crate::ui::settings::{self, AppSettings, Session, SessionSplit, SessionTab};
 use crate::ui::shortcuts::{self, Command, Keymap};
 use crate::ui::tab_strip::TabStripLayout;
@@ -48,7 +48,7 @@ struct Tab {
     /// Snapshot of the document as it was last loaded/saved, to detect unsaved
     /// changes before an action that would discard them.
     saved_snapshot: Option<Document>,
-    zoom: f64,
+    zoom: Zoom,
     label: String,
     /// Stable identity of this tab's crash-recovery autosave file.
     autosave_id: Uuid,
@@ -412,7 +412,7 @@ impl Tab {
             pdf: None,
             save_path: None,
             opened_from: None,
-            zoom: 1.0,
+            zoom: Zoom::WHOLE_PAGE,
             label: UNTITLED.to_string(),
             autosave_id: Uuid::new_v4(),
             autosaved_snapshot: None,
@@ -424,7 +424,7 @@ impl Tab {
 
     /// What the canvas needs to show the tab: its document - with its PDF
     /// workers, started again if they were stopped - zoom and caches.
-    fn take_for_canvas(&mut self) -> (OpenDocument, f64, Option<Caches>) {
+    fn take_for_canvas(&mut self) -> (OpenDocument, Zoom, Option<Caches>) {
         self.hidden_at = None;
         let pdf = self.pdf.take().or_else(|| {
             PdfDocument::from_sources(self.model.sources().map(|source| source.bytes.clone())).unwrap_or_else(|e| {
@@ -950,14 +950,14 @@ impl WindowUi {
                 continue;
             };
             let (zoom, view) = if i == active {
-                (self.canvas.zoom(), self.canvas.view_position())
+                (self.canvas.kept_zoom(), self.canvas.view_position())
             } else if Some(i) == beside {
-                (self.beside.canvas.zoom(), self.beside.canvas.view_position())
+                (self.beside.canvas.kept_zoom(), self.beside.canvas.view_position())
             } else {
                 (tab.zoom, tab.view)
             };
             position.push(Some(session.tabs.len()));
-            session.tabs.push(SessionTab { path, label: tab.label.clone(), zoom, view: Some(view) });
+            session.tabs.push(SessionTab { path, label: tab.label.clone(), zoom: zoom.at, fit: zoom.fit, view: Some(view) });
         }
         session.active = position.get(active).copied().flatten().unwrap_or(0);
         for split in self.splits.borrow().iter() {
@@ -992,8 +992,13 @@ impl WindowUi {
             if self.tabs.borrow()[idx].label != tab.label {
                 self.rename_tab(idx, &tab.label);
             }
-            if tab.zoom.is_finite() && tab.zoom > 0.0 {
-                self.canvas.set_zoom(tab.zoom);
+            match tab.fit {
+                Some(fit) => self.canvas.set_fit(fit),
+                // Before 0.3.0, 100 % was this zoom; now it is the whole
+                // page, which the document has been opened at.
+                None if tab.zoom == 1.0 => {}
+                None if tab.zoom.is_finite() && tab.zoom > 0.0 => self.canvas.set_zoom(tab.zoom),
+                None => {}
             }
             if let Some(view) = tab.view.filter(|v| v.y.is_finite() && v.x.is_finite()) {
                 self.canvas.set_view_position(view);
@@ -1244,7 +1249,7 @@ impl WindowUi {
 
         let view = self.canvas.view_position();
         if let Some((open, caches)) = self.canvas.take_open_document() {
-            let zoom = self.canvas.zoom();
+            let zoom = self.canvas.kept_zoom();
             let mut tabs = self.tabs.borrow_mut();
             let tab = &mut tabs[old_idx];
             tab.view = view;
@@ -1406,7 +1411,7 @@ impl WindowUi {
         let Some((open, caches)) = self.beside.canvas.take_open_document() else {
             return;
         };
-        let zoom = self.beside.canvas.zoom();
+        let zoom = self.beside.canvas.kept_zoom();
         if let Some(tab) = self.tabs.borrow_mut().iter_mut().find(|t| t.autosave_id == id) {
             tab.view = view;
             // Only read in there: the tab's document is as it was.
@@ -1547,7 +1552,9 @@ impl WindowUi {
             }
             self.active_tab.set(shown);
             let (open, zoom, caches) = self.tabs.borrow_mut()[shown].take_for_canvas();
+            let view = self.tabs.borrow()[shown].view;
             self.canvas.set_open_document_with_caches(open, zoom, caches);
+            self.canvas.set_view_position(view);
             self.sync_title();
             self.sync_beside();
         } else {
@@ -2500,7 +2507,7 @@ fn build_status_chip(canvas: &Canvas) -> StatusChip {
     zoom_label.set_width_chars(5);
     let zoom_reset = gtk::Button::builder()
         .child(&zoom_label)
-        .tooltip_text("Reset zoom to 100%")
+        .tooltip_text("Whole page (100%)")
         .focus_on_click(false)
         .build();
     zoom_reset.add_css_class("rl-btn");
@@ -2569,10 +2576,10 @@ fn build_status_chip(canvas: &Canvas) -> StatusChip {
                 page_field.set_text(&page.to_string());
             }
             page_count.set_text(&format!("/ {count}"));
-            let percent = (canvas.shown_zoom() * 100.0).round() as i32;
+            let percent = canvas.shown_percent().round() as i32;
             zoom_label.set_text(&format!("{percent}%"));
             zoom_reset.update_property(&[gtk::accessible::Property::Label(&format!(
-                "Zoom {percent} percent, reset to 100"
+                "Zoom {percent} percent, show the whole page"
             ))]);
         })
     };
@@ -2624,7 +2631,7 @@ fn build_status_chip(canvas: &Canvas) -> StatusChip {
         let canvas = canvas.clone();
         let refresh = refresh.clone();
         fit_width.connect_clicked(move |_| {
-            canvas.fit_width();
+            canvas.set_fit(Fit::Width);
             refresh();
         });
     }
@@ -2648,7 +2655,7 @@ fn build_status_chip(canvas: &Canvas) -> StatusChip {
         let canvas = canvas.clone();
         let refresh = refresh.clone();
         zoom_reset.connect_clicked(move |_| {
-            canvas.set_zoom(1.0);
+            canvas.set_fit(Fit::Page);
             refresh();
         });
     }

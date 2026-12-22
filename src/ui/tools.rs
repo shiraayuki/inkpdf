@@ -373,6 +373,8 @@ pub fn build(canvas: &Canvas, overlay: &gtk::Overlay, palettes: &SharedPalettes)
     rail.append(&redo);
 
     overlay.add_overlay(&rail);
+    // A page fitted to the view leaves the rail beside it.
+    canvas.set_side_room(CARD_LEFT.into());
     overlay.add_overlay(&card);
 
     // The card sits beside the active tool's button, sliding up only as far as
