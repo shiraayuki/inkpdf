@@ -3024,12 +3024,13 @@ impl Canvas {
         st.doc.as_ref().map(|d| d.pages.iter().map(|p| (p.width, p.height)).collect()).unwrap_or_default()
     }
 
-    /// Inserts a blank page before or after the current page.
+    /// Inserts a blank page before or after the current page, and scrolls
+    /// to it.
     pub fn insert_blank_page(&self, rel: Relative) {
-        self.cancel_editing();
+        self.commit_editing();
         self.record_change();
         let current = self.current_index();
-        {
+        let at = {
             let mut st = self.state.borrow_mut();
             let (w, h) = st
                 .doc
@@ -3047,9 +3048,18 @@ impl Canvas {
             };
             doc.insert_blank_page(at, w, h, Color::WHITE, pattern, spacing);
             st.cache.clear();
-        }
+            at
+        };
         self.update_layout();
         self.pages_rearranged();
+        self.scroll_to_new_page(at);
+    }
+
+    /// Like `scroll_to_page`, for a page just added: the scroll range only
+    /// takes it in with the next layout.
+    fn scroll_to_new_page(&self, index: usize) {
+        let gap = PAGE_GAP / 2.0 / self.zoom();
+        self.set_view_position(ViewPosition { page: index, y: -gap, x: self.root.hadjustment().value() });
     }
 
     /// Embeds the PDF `bytes` and inserts all of its pages before or after

@@ -23,6 +23,7 @@ All notable changes to inkpdf. The format follows
 ### Changed
 - A zoom of 100 % now is the whole page in view, whatever its format and the window's size (was: a
   fixed size, for which an A4 page could be too tall). Documents open at it.
+- Adding a page scrolls to it.
 
 ### Fixed
 - The text tool types over shapes, strokes and pictures too, so that a box can be labelled; a click
