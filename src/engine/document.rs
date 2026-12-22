@@ -660,6 +660,14 @@ impl Document {
         Self { source: None, extra_sources: Vec::new(), pages: Vec::new(), layers: default_layers() }
     }
 
+    /// The bytes of every picture placed on the pages, in order.
+    pub fn pictures(&self) -> impl Iterator<Item = &std::sync::Arc<[u8]>> {
+        self.pages.iter().flat_map(|page| &page.annotations).filter_map(|a| match &a.kind {
+            AnnotationKind::Image(image) => Some(&image.bytes),
+            _ => None,
+        })
+    }
+
     /// Every embedded PDF, in the order `PageKind::Pdf::source` indexes them.
     pub fn sources(&self) -> impl Iterator<Item = &PdfSource> {
         self.source.iter().chain(self.extra_sources.iter())

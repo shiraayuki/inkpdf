@@ -15,7 +15,7 @@
 //! export worker opens the one file it writes before the sandbox closes in,
 //! and writes through that.
 
-use std::io::{Write, stdin, stdout};
+use std::io::{stdin, stdout};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -77,14 +77,28 @@ pub fn spawn_export_worker(doc: &Document, path: &Path) -> Result<()> {
     // As in a saved file: the PDFs and pictures raw, not as JSON numbers.
     let packed = crate::engine::storage::to_bytes(doc).context("serializing document for export")?;
     write_message(&mut stdin, &ExportRequest::Export, &packed)?;
-    drop(stdin); // EOF, so the worker's single read_message call unblocks
+    drop(packed);
 
-    let (resp, _): (ExportResponse, Vec<u8>) = read_message(&mut stdout)?;
+    let result = loop {
+        match read_message(&mut stdout)?.0 {
+            ExportResponse::Picture(index) => {
+                let surface = doc.pictures().nth(index).and_then(|bytes| crate::ui::canvas::decode_picture(bytes, 1));
+                let size = surface.as_ref().map(|s| (s.width(), s.height()));
+                match surface {
+                    Some(mut surface) => {
+                        let pixels = surface.data().context("reading a decoded picture")?;
+                        write_message(&mut stdin, &ExportRequest::Picture(size), &pixels)?;
+                    }
+                    None => write_message(&mut stdin, &ExportRequest::Picture(None), &[])?,
+                }
+            }
+            ExportResponse::Done => break Ok(()),
+            ExportResponse::Error(msg) => break Err(anyhow::anyhow!("{msg}")),
+        }
+    };
+    drop(stdin);
     child.wait().ok();
-    match resp {
-        ExportResponse::Done => Ok(()),
-        ExportResponse::Error(msg) => bail!("{msg}"),
-    }
+    result
 }
 
 /// Entry point when re-invoked with [`RENDER_WORKER_ARG`]. Never returns
@@ -343,18 +357,21 @@ fn render_to_memory(
 
 /// Entry point when re-invoked with [`EXPORT_WORKER_ARG`]. Opens `dest`,
 /// then sandboxes itself - no write access anywhere, the open file aside -
-/// reads exactly one request, does the job, replies once, and exits.
+/// reads the document, does the job (asking the app for the pictures in
+/// it, decoded), replies, and exits.
 pub fn run_export_worker(dest: PathBuf) -> ! {
     let file = std::fs::File::create(&dest).with_context(|| format!("could not write {}", dest.display()));
     sandbox::apply();
 
-    let mut stdin = stdin().lock();
-    let mut stdout = stdout().lock();
-
     let result: Result<()> = (|| {
         let file = file?;
-        let (_req, blob): (ExportRequest, Vec<u8>) = read_message(&mut stdin)?;
+        let (_req, blob): (ExportRequest, Vec<u8>) = read_message(&mut stdin())?;
         let doc: Document = crate::engine::storage::from_bytes(&blob).context("parsing document to export")?;
+        let pictures: Vec<std::sync::Arc<[u8]>> = doc.pictures().cloned().collect();
+        crate::ui::canvas::decode_pictures_with(move |bytes| {
+            let index = pictures.iter().position(|picture| std::sync::Arc::ptr_eq(picture, bytes))?;
+            ask_for_picture(index).inspect_err(|err| eprintln!("no picture for the export: {err:#}")).ok()?
+        });
         // Reaches into `ui::canvas` for the actual drawing code (annotation
         // rendering, page patterns, math/markdown layout) rather than
         // duplicating ~thousands of lines of pure-Cairo logic that happens
@@ -367,9 +384,22 @@ pub fn run_export_worker(dest: PathBuf) -> ! {
         Ok(()) => ExportResponse::Done,
         Err(e) => ExportResponse::Error(format!("{e:#}")),
     };
-    let _ = write_message(&mut stdout, &resp, &[]);
-    let _ = stdout.flush();
+    let _ = write_message(&mut stdout(), &resp, &[]);
     std::process::exit(0);
+}
+
+/// In the export worker: has the app decode picture `index` of the document.
+fn ask_for_picture(index: usize) -> Result<Option<cairo::ImageSurface>> {
+    write_message(&mut stdout(), &ExportResponse::Picture(index), &[])?;
+    let (ExportRequest::Picture(size), pixels) = read_message(&mut stdin())? else {
+        bail!("an answer that is no picture");
+    };
+    let Some((width, height)) = size else {
+        return Ok(None);
+    };
+    let format = cairo::Format::ARgb32;
+    let stride = format.stride_for_width(width.try_into()?)?;
+    Ok(Some(cairo::ImageSurface::create_for_data(pixels, format, width, height, stride)?))
 }
 
 #[cfg(test)]

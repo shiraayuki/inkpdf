@@ -8665,7 +8665,10 @@ impl PictureCache {
             entry.last_used = self.clock;
             return entry.surface.clone().map(|surface| (surface, entry.shrink));
         }
-        let surface = decode_picture(bytes, shrink);
+        let elsewhere = DECODER.with(|decoder| decoder.borrow().as_ref().map(|decode| decode(bytes)));
+        // Decoded elsewhere it comes at full size.
+        let shrink = if elsewhere.is_some() { 1 } else { shrink };
+        let surface = elsewhere.unwrap_or_else(|| decode_picture(bytes, shrink));
         if surface.is_none() {
             eprintln!("failed to decode embedded image ({} bytes)", bytes.len());
         }
@@ -8694,11 +8697,20 @@ impl PictureCache {
 
 thread_local! {
     static PICTURES: RefCell<PictureCache> = RefCell::new(PictureCache::default());
+    static DECODER: RefCell<Option<Box<Decoder>>> = const { RefCell::new(None) };
+}
+
+type Decoder = dyn Fn(&std::sync::Arc<[u8]>) -> Option<cairo::ImageSurface>;
+
+/// Has this thread's pictures decoded by `decode` (at full size) from now
+/// on, for the export worker, which can't do it itself.
+pub(crate) fn decode_pictures_with(decode: impl Fn(&std::sync::Arc<[u8]>) -> Option<cairo::ImageSurface> + 'static) {
+    DECODER.with(|decoder| *decoder.borrow_mut() = Some(Box::new(decode)));
 }
 
 /// Decodes `bytes` at its full size divided by `shrink`, into a surface
 /// cairo can draw directly.
-fn decode_picture(bytes: &[u8], shrink: u32) -> Option<cairo::ImageSurface> {
+pub(crate) fn decode_picture(bytes: &[u8], shrink: u32) -> Option<cairo::ImageSurface> {
     use gtk::gdk::prelude::GdkCairoContextExt;
     use gtk::gdk_pixbuf::PixbufLoader;
     let loader = PixbufLoader::new();
@@ -8753,12 +8765,11 @@ fn draw_image(c: &cairo::Context, img: &ImageAnnotation) {
     let vector = matches!(c.target().type_(), cairo::SurfaceType::Pdf | cairo::SurfaceType::Svg | cairo::SurfaceType::Ps);
     let decoded = PICTURES.with(|pictures| {
         let mut pictures = pictures.borrow_mut();
-        let size = picture_size_hint(&img.bytes);
         // The share of its full size the picture is drawn at.
         let need = if vector {
             1.0
         } else {
-            size.map_or(1.0, |(w, h)| (dw / w as f64).max(dh / h as f64))
+            picture_size_hint(&img.bytes).map_or(1.0, |(w, h)| (dw / w as f64).max(dh / h as f64))
         };
         pictures.get(&img.bytes, need)
     });
@@ -11949,6 +11960,36 @@ mod tests {
 
         let pdf = PdfDocument::from_bytes(bytes.into()).expect("exported bytes should be a valid PDF");
         assert_eq!(pdf.n_pages(), 1);
+    }
+
+    #[test]
+    fn the_export_worker_puts_pictures_into_the_pdf() {
+        let mut page = a4_page();
+        let picture = |x: f64, bytes: std::sync::Arc<[u8]>| Annotation {
+            id: Uuid::new_v4(),
+            layer: Uuid::nil(),
+            kind: AnnotationKind::Image(ImageAnnotation { x, y: 50.0, width: 100.0, height: 100.0, bytes, crop: None }),
+        };
+        let red = png(20, 20, (1.0, 0.0, 0.0));
+        page.annotations.push(picture(50.0, red.clone()));
+        page.annotations.push(picture(200.0, png(20, 20, (0.0, 0.0, 1.0))));
+        page.annotations.push(picture(350.0, red));
+        let mut doc = Document::new();
+        doc.pages.push(page);
+
+        let path = std::env::temp_dir().join(format!("inkpdf-export-picture-test-{}.pdf", Uuid::new_v4()));
+        crate::engine::pdf_worker::spawn_export_worker(&doc, &path).expect("export worker should succeed");
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+
+        let pdf = poppler::Document::from_bytes(&gtk::glib::Bytes::from_owned(bytes), None).unwrap();
+        let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 600, 850).unwrap();
+        pdf.page(0).unwrap().render(&cairo::Context::new(&surface).unwrap());
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let at = |x: usize| <[u8; 3]>::try_from(&data[100 * stride + x * 4..][..3]).unwrap();
+        assert_eq!([at(100), at(250), at(400)], [[0, 0, 255], [255, 0, 0], [0, 0, 255]], "blue, green, red");
     }
 
     #[test]

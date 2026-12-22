@@ -67,10 +67,17 @@ pub enum RenderResponse {
 pub enum ExportRequest {
     /// The `Document` to flatten (JSON-serialized) follows as the raw blob.
     Export,
+    /// The answer to `ExportResponse::Picture`: its size, with its pixels
+    /// (cairo's ARGB32) as the raw blob. `None` if it doesn't decode.
+    Picture(Option<(i32, i32)>),
 }
 
 #[derive(Serialize, Deserialize)]
 pub enum ExportResponse {
+    /// Asks for picture `.0` of the document (see `Document::pictures`),
+    /// decoded: the libraries that decode them may start a program of their
+    /// own to do so, which the worker's sandbox forbids.
+    Picture(usize),
     Done,
     Error(String),
 }
