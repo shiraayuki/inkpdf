@@ -37,6 +37,18 @@ All notable changes to inkpdf. The format follows
 - Text typed past the bottom of a page moves up instead of being cut off.
 - Saving through a link writes the file it leads to instead of replacing the link, and a file only
   you may read stays that way.
+- Starting inkpdf again, or opening a file with it, uses the window there is. A second window knew
+  nothing of the first, so the same document open in both lost changes, and the first one's unsaved
+  documents were offered (or discarded) as if it had crashed.
+- After a crash, only documents with changes since the last save are offered for recovery.
+- "Open" in a new tab opens the tab once a file is chosen, and none for a file that can't be read;
+  the message about that names the file. A document that is open already is shown instead of opened
+  twice.
+- Undo, redo and zoom keys work after using a page's menu in the sidebar, too.
+- Searching while presenting turns to the page of the hit instead of stopping between two pages.
+- A document with a low, wide first page opens on page 1.
+- Closing a document whose file was put in the trash asks first. "Save as" and "Export as PDF" start
+  in the document's folder.
 
 ## [0.3.0] - 2026-12-22
 

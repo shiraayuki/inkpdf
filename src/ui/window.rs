@@ -565,33 +565,53 @@ impl WindowUi {
         ));
     }
 
-    /// Loads a `.pdf` or `.inkpdf` file into the active tab, dispatched by extension.
-    pub fn load_path(&self, path: &Path) {
-        let is_inkpdf = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case(FILE_EXTENSION));
+    /// Brings the window to the front.
+    pub fn present(&self) {
+        self.window.present();
+    }
 
-        let opened = if is_inkpdf {
-            OpenDocument::from_inkpdf_path(path)
-        } else {
-            OpenDocument::from_pdf_path(path)
-        };
-
-        match opened {
-            Ok(open) => {
-                let save_path = is_inkpdf.then(|| path.to_path_buf());
-                let opened_from = (!is_inkpdf).then(|| path.to_path_buf());
-                self.with_active_tab(|t| {
-                    t.saved_snapshot = Some(open.model.clone());
-                    t.save_path = save_path;
-                    t.opened_from = opened_from;
-                });
-                self.canvas.set_open_document(open);
-                self.show_title(Some(path));
-                self.note_recent(path, true);
-            }
-            Err(err) => show_error(&self.window, &format!("{err:#}")),
+    /// Loads a `.pdf` or `.inkpdf` file into the active tab.
+    fn load_path(&self, path: &Path) {
+        if let Some(open) = self.read_path(path) {
+            self.show_opened(open, path);
         }
+    }
+
+    /// Reads the `.pdf` or `.inkpdf` file `path`, or says why that failed.
+    fn read_path(&self, path: &Path) -> Option<OpenDocument> {
+        let opened = if is_inkpdf(path) { OpenDocument::from_inkpdf_path(path) } else { OpenDocument::from_pdf_path(path) };
+        opened
+            .inspect_err(|err| show_error(&self.window, &format!("“{}” could not be opened: {err:#}", file_label(path))))
+            .ok()
+    }
+
+    /// Puts the document read from `path` into the active tab.
+    fn show_opened(&self, open: OpenDocument, path: &Path) {
+        let is_inkpdf = is_inkpdf(path);
+        self.with_active_tab(|t| {
+            t.saved_snapshot = Some(open.model.clone());
+            t.save_path = is_inkpdf.then(|| path.to_path_buf());
+            t.opened_from = (!is_inkpdf).then(|| path.to_path_buf());
+        });
+        self.canvas.set_open_document(open);
+        self.show_title(Some(path));
+        self.note_recent(path, true);
+    }
+
+    /// The tab `id` was written to its file as `model`: there is nothing
+    /// left to recover, and a copy kept for that would soon be older than
+    /// the file.
+    fn note_saved(&self, id: Uuid, model: Document) {
+        // One being written right now is dropped by the next autosave tick.
+        let writing = self.autosave_busy.load(Ordering::SeqCst);
+        self.with_tab(id, |t| {
+            t.saved_snapshot = Some(model);
+            if !writing {
+                t.autosaved_snapshot = None;
+            }
+        });
+        autosave::remove(&autosave_dir(), id);
+        self.refresh_dirty();
     }
 
     pub(crate) fn canvas(&self) -> Canvas {
@@ -782,12 +802,18 @@ impl WindowUi {
         };
         self.save_in_background(model.clone(), path, move |ui, result| match result {
             Ok(()) => {
-                ui.with_tab(id, |t| t.saved_snapshot = Some(model));
-                ui.refresh_dirty();
+                ui.note_saved(id, model);
                 and_then(ui);
             }
             Err(err) => show_error(&ui.window, &format!("{err:#}")),
         });
+    }
+
+    /// The folder the document in tab `idx` came from, if any.
+    fn folder_of(&self, idx: usize) -> Option<gio::File> {
+        let tabs = self.tabs.borrow();
+        let path = tabs[idx].save_path.as_ref().or(tabs[idx].opened_from.as_ref())?;
+        path.parent().filter(|p| p.is_dir()).map(gio::File::for_path)
     }
 
     /// The document in the tab `id`, as it is now.
@@ -919,6 +945,8 @@ impl WindowUi {
         for tab in self.tabs.borrow_mut().iter_mut() {
             if tab.save_path.as_deref().is_some_and(|p| p.starts_with(path)) {
                 tab.save_path = None;
+                // Now it is only here: closing it asks first.
+                tab.saved_snapshot = None;
             }
             if tab.opened_from.as_deref().is_some_and(|p| p.starts_with(path)) {
                 tab.opened_from = None;
@@ -1217,17 +1245,30 @@ impl WindowUi {
     /// instead of duplicating it;
     /// else if the active tab is still the untouched initial blank page, that
     /// tab is replaced rather than leaving it around unused; else opens a
-    /// fresh tab.
+    /// fresh tab. An `.inkpdf` open already is never opened twice: the two
+    /// would overwrite each other's changes.
     pub(crate) fn open_from_browser(&self, path: &Path, force_new_tab: bool) {
-        if !force_new_tab && let Some(idx) = self.tab_index_for_path(path) {
+        if (!force_new_tab || is_inkpdf(path))
+            && let Some(idx) = self.tab_index_for_path(path)
+        {
             self.switch_to_tab(idx);
             return;
         }
-        if !force_new_tab && self.active_tab_is_untouched() {
-            self.load_path(path);
-        } else {
+        let Some(open) = self.read_path(path) else {
+            return;
+        };
+        if force_new_tab || !self.active_tab_is_untouched() {
             self.new_tab();
-            self.load_path(path);
+        }
+        self.show_opened(open, path);
+    }
+
+    /// Opens `path` in place of the active tab's document - or goes to the
+    /// tab it is open in already.
+    fn open_instead(&self, path: &Path) {
+        match self.tab_index_for_path(path).filter(|&idx| idx != self.active_tab.get()) {
+            Some(idx) => self.switch_to_tab(idx),
+            None => self.load_path(path),
         }
     }
 
@@ -1406,8 +1447,11 @@ impl WindowUi {
         let opened = match self.tab_index_for_path(path) {
             Some(idx) => self.tab_id(idx),
             None => {
+                let Some(open) = self.read_path(path) else {
+                    return;
+                };
                 self.new_tab();
-                self.load_path(path);
+                self.show_opened(open, path);
                 self.tab_id(self.active_tab.get())
             }
         };
@@ -1825,8 +1869,13 @@ impl WindowUi {
                 return;
             }
         };
-        if !self.active_tab_is_untouched() {
-            self.new_tab();
+        // The file as it was last saved may be open from the last session:
+        // that is the tab this belongs in.
+        let there = rec.meta.original_path.as_deref().and_then(|p| self.tab_index_for_path(p));
+        match there.filter(|&idx| !self.tab_has_changes(idx)) {
+            Some(idx) => self.switch_to_tab(idx),
+            None if self.active_tab_is_untouched() => {}
+            None => self.new_tab(),
         }
         let model = open.model.clone();
         self.canvas.set_open_document(open);
@@ -2254,9 +2303,8 @@ pub fn build(app: &adw::Application) -> WindowUi {
     window.present();
     canvas.focus();
 
-    // The tabs open at the last close, in the first window only.
+    // The tabs open at the last close.
     if saved.restore_tabs
-        && app.windows().len() == 1
         && let Some(session) = settings::load_session()
     {
         ui.restore_session(&session);
@@ -2265,7 +2313,12 @@ pub fn build(app: &adw::Application) -> WindowUi {
     // Crash recovery: leftover autosaves mean the last session never reached
     // its clean-close cleanup. Ignoring the bar keeps the files for the next
     // start; only an explicit "Discard" deletes them.
-    let recovered = Rc::new(autosave::scan(&autosave_dir()));
+    // Should inkpdf be running already (without a D-Bus session, nothing
+    // keeps it from starting twice), they are the other one's.
+    let recovered = Rc::new(match autosave::claim(&autosave_dir()) {
+        true => autosave::scan(&autosave_dir()),
+        false => Vec::new(),
+    });
     if !recovered.is_empty() {
         recover_text.set_text(&match recovered.len() {
             1 => "inkpdf closed last time with unsaved changes in 1 document.".to_string(),
@@ -2990,6 +3043,16 @@ fn add_tool_keys(ui: &WindowUi, overlay: &gtk::Overlay, pick: Rc<dyn Fn(usize)>,
         }
     });
     overlay.add_controller(keys);
+
+    // Undo, redo and zoom work wherever the focus is - a menu that closed
+    // or the sidebar may have it - except in a text field.
+    let keys = gtk::EventControllerKey::new();
+    let ui2 = ui.clone();
+    keys.connect_key_pressed(move |_, key, _, mods| {
+        let typing = gtk::prelude::GtkWindowExt::focus(&ui2.window).is_some_and(|w| w.is::<gtk::Text>() || w.is::<gtk::TextView>());
+        if typing { glib::Propagation::Proceed } else { ui2.canvas.on_view_key(key, mods) }
+    });
+    ui.window.add_controller(keys);
 }
 
 /// Entry point for "Open": asks whether to replace the active tab's document or
@@ -3010,17 +3073,18 @@ fn open_entry(ui: &WindowUi) {
         Some(&parent),
         gio::Cancellable::NONE,
         move |response| match response {
-            Ok(1) => {
-                ui.new_tab();
-                open_dialog(&ui);
-            }
-            Ok(2) => ui.once_saved(&[ui.tab_id(ui.active_tab.get())], Rc::new(open_dialog)),
+            Ok(1) => open_dialog(&ui, |ui, path| ui.open_from_browser(path, false)),
+            Ok(2) => ui.once_saved(
+                &[ui.tab_id(ui.active_tab.get())],
+                Rc::new(|ui| open_dialog(ui, |ui, path| ui.open_instead(path))),
+            ),
             _ => {}
         },
     );
 }
 
-fn open_dialog(ui: &WindowUi) {
+/// Asks for a document's file and hands it to `open`.
+fn open_dialog(ui: &WindowUi, open: impl Fn(&WindowUi, &Path) + 'static) {
     let filter = gtk::FileFilter::new();
     filter.set_name(Some("PDF or inkpdf"));
     filter.add_mime_type("application/pdf");
@@ -3044,7 +3108,7 @@ fn open_dialog(ui: &WindowUi) {
             Err(_) => return,
         };
         match file.path() {
-            Some(path) => ui.load_path(&path),
+            Some(path) => open(&ui, &path),
             None => show_error(&ui.window, "The file has no local path."),
         }
     });
@@ -3119,6 +3183,7 @@ fn save_dialog_then(ui: &WindowUi, tab: Uuid, and_then: impl Fn(&WindowUi) + 'st
         .initial_name(initial)
         .modal(true)
         .build();
+    dialog.set_initial_folder(ui.folder_of(idx).as_ref());
 
     let ui = ui.clone();
     let parent = ui.window.clone();
@@ -3137,12 +3202,11 @@ fn save_dialog_then(ui: &WindowUi, tab: Uuid, and_then: impl Fn(&WindowUi) + 'st
                 Ok(()) => {
                     ui.with_tab(tab, |t| {
                         t.save_path = Some(path.clone());
-                        t.saved_snapshot = Some(saved);
                         t.label = file_label(&path);
                     });
                     ui.note_recent(&path, true);
                     ui.sync_title();
-                    ui.refresh_dirty();
+                    ui.note_saved(tab, saved);
                     and_then(ui);
                 }
                 Err(err) => show_error(&ui.window, &format!("{err:#}")),
@@ -3163,6 +3227,7 @@ fn export_pdf_dialog(ui: &WindowUi) {
         .initial_name(suggested_name(&ui.active_label(), "pdf"))
         .modal(true)
         .build();
+    dialog.set_initial_folder(ui.folder_of(ui.active_tab.get()).as_ref());
 
     let ui = ui.clone();
     let parent = ui.window.clone();
@@ -3238,6 +3303,10 @@ fn suggested_name(label: &str, extension: &str) -> String {
         return format!("untitled.{extension}");
     }
     format!("{name}.{extension}")
+}
+
+fn is_inkpdf(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case(FILE_EXTENSION))
 }
 
 /// `path` with the ending `extension`, added to the name if it isn't there.

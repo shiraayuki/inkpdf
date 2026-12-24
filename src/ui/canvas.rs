@@ -3879,6 +3879,11 @@ impl Canvas {
             return 0;
         }
         let adj = self.root.vadjustment();
+        // At the very top the first page is it, also a low one with the
+        // middle of the view already on the next.
+        if adj.value() < 1.0 {
+            return 0;
+        }
         let center = adj.value() + adj.page_size() / 2.0;
         // The page whose bottom, half a gap down, is below the middle.
         page_slot(&st.tops, center + PAGE_GAP / 2.0).unwrap_or(0).min(doc.pages.len() - 1)
@@ -4257,6 +4262,31 @@ impl Canvas {
         self.area.queue_draw();
     }
 
+    /// The keys to undo, redo and zoom, which also work while the pages
+    /// don't have the focus.
+    pub fn on_view_key(&self, keyval: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
+        // Undo, redo and zoom work in every mode (any active edit is
+        // committed first) - on whatever keys they are set to, as long as
+        // those take a modifier: a plain letter types while editing.
+        let commands =
+            [Command::Redo, Command::Undo, Command::ZoomIn, Command::ZoomOut, Command::WholePage, Command::FitWidth];
+        let command = self.state.borrow().keymap.find(&commands, keyval, state);
+        let plain_while_editing = self.state.borrow().editing.is_some()
+            && !state.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK);
+        if let Some(command) = command.filter(|_| !plain_while_editing) {
+            match command {
+                Command::Redo => self.redo(),
+                Command::Undo => self.undo(),
+                Command::ZoomIn => self.zoom_in(),
+                Command::WholePage => self.set_fit(Fit::Page),
+                Command::FitWidth => self.set_fit(Fit::Width),
+                _ => self.zoom_out(),
+            }
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    }
+
     fn on_key(&self, keyval: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
         // While cropping: Enter keeps the crop, Escape drops it.
         if self.state.borrow().crop.is_some() {
@@ -4285,23 +4315,7 @@ impl Canvas {
             }
             return glib::Propagation::Stop;
         }
-        // Undo, redo and zoom work in every mode (any active edit is
-        // committed first) - on whatever keys they are set to, as long as
-        // those take a modifier: a plain letter types while editing.
-        let commands =
-            [Command::Redo, Command::Undo, Command::ZoomIn, Command::ZoomOut, Command::WholePage, Command::FitWidth];
-        let command = self.state.borrow().keymap.find(&commands, keyval, state);
-        let plain_while_editing = self.state.borrow().editing.is_some()
-            && !state.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK);
-        if let Some(command) = command.filter(|_| !plain_while_editing) {
-            match command {
-                Command::Redo => self.redo(),
-                Command::Undo => self.undo(),
-                Command::ZoomIn => self.zoom_in(),
-                Command::WholePage => self.set_fit(Fit::Page),
-                Command::FitWidth => self.set_fit(Fit::Width),
-                _ => self.zoom_out(),
-            }
+        if self.on_view_key(keyval, state) == glib::Propagation::Stop {
             return glib::Propagation::Stop;
         }
 
@@ -6029,6 +6043,14 @@ impl Canvas {
 
     /// Scrolls the current search hit into view, a third of the way down.
     fn reveal_search_hit(&self) {
+        if self.is_presenting() {
+            // Pages show whole then, one at a time.
+            let page = self.state.borrow().search.as_ref().and_then(|s| s.hits.get(s.current)).map(|hit| hit.0);
+            if let Some(page) = page {
+                self.present_page(page);
+            }
+            return;
+        }
         let target = {
             let st = self.state.borrow();
             let (Some(doc), Some(search)) = (st.doc.as_ref(), st.search.as_ref()) else {

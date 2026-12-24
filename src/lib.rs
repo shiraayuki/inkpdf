@@ -3,6 +3,8 @@ pub mod ui;
 
 use adw::prelude::*;
 use gtk::gio;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 pub const APP_ID: &str = "io.github.shiraayuki.inkpdf";
 
@@ -35,12 +37,27 @@ pub fn run() -> gtk::glib::ExitCode {
         .flags(gio::ApplicationFlags::HANDLES_OPEN)
         .build();
 
-    app.connect_activate(|app| {
-        ui::window::build(app);
-    });
+    // One window: started again, the program brings up the one there is,
+    // which knows what is open and unsaved in it.
+    let window: Rc<RefCell<Option<ui::window::WindowUi>>> = Rc::default();
+    let the_window = move |app: &adw::Application| {
+        if app.windows().is_empty() {
+            window.take();
+        }
+        let ui = window.borrow_mut().get_or_insert_with(|| ui::window::build(app)).clone();
+        ui.present();
+        ui
+    };
 
-    app.connect_open(|app, files, _hint| {
-        let ui = ui::window::build(app);
+    {
+        let the_window = the_window.clone();
+        app.connect_activate(move |app| {
+            the_window(app);
+        });
+    }
+
+    app.connect_open(move |app, files, _hint| {
+        let ui = the_window(app);
         let paths: Vec<_> = files.iter().filter_map(|file| file.path()).collect();
         // Each in a tab of its own beside any tabs reopened from last time
         // (or back to the one it is already open in), the first on show.

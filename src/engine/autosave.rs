@@ -60,6 +60,27 @@ pub fn remove(dir: &Path, id: Uuid) {
     let _ = std::fs::remove_file(meta_path(dir, id));
 }
 
+/// Marks the autosaves in `dir` as this process's for as long as it runs;
+/// `false` if another one has them.
+pub fn claim(dir: &Path) -> bool {
+    static CLAIM: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+    let mut claim = CLAIM.lock().unwrap_or_else(|e| e.into_inner());
+    if claim.is_some() {
+        return true;
+    }
+    let lock = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::File::options().create(true).append(true).open(dir.join("in-use.lock")));
+    let Ok(lock) = lock else {
+        return true;
+    };
+    // A file system without locks can't tell: as if there were no other.
+    if matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+        return false;
+    }
+    *claim = Some(lock);
+    true
+}
+
 /// Lists every recoverable autosave in `dir`. A missing/broken sidecar
 /// degrades to a default meta (no original path) instead of dropping the
 /// snapshot - the document data matters more than its label.
@@ -118,6 +139,20 @@ mod tests {
 
         remove(&dir, id);
         assert!(scan(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn autosaves_are_claimed_once_per_process() {
+        let dir = test_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        // Another holder of the lock stands for another process.
+        let other = std::fs::File::create(dir.join("in-use.lock")).unwrap();
+        other.lock().unwrap();
+        assert!(!claim(&dir));
+        drop(other);
+        assert!(claim(&dir));
+        assert!(claim(&dir), "still this process's");
         std::fs::remove_dir_all(&dir).ok();
     }
 
