@@ -2462,11 +2462,12 @@ fn build_search_bar(canvas: &Canvas) -> SearchBar {
     {
         let count = count.clone();
         let entry = entry.clone();
+        let searched = canvas.clone();
         canvas.set_search_listener(move |found| {
             count.set_text(&match found {
                 Some((current, total)) => format!("{} / {}", current + 1, total),
                 None if entry.text().trim().is_empty() => String::new(),
-                None => "No match".to_string(),
+                None => searched.search_progress().map_or("No match".to_string(), |percent| format!("{percent} %")),
             });
         });
     }

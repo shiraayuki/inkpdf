@@ -188,6 +188,12 @@ impl PdfDocument {
         worker.page_text(index)
     }
 
+    /// Whether a worker is rendering or about to: asking it for text now
+    /// would wait for that.
+    pub fn is_rendering(&self) -> bool {
+        self.sources.iter().any(Worker::is_rendering)
+    }
+
     /// The table of contents of PDF `source` (empty if it has none).
     pub fn outline(&self, source: usize) -> Result<Vec<OutlineEntry>> {
         let worker = self.sources.get(source).ok_or_else(|| anyhow::anyhow!("no embedded PDF #{source}"))?;
@@ -270,6 +276,11 @@ impl Worker {
 
     fn io(&self) -> MutexGuard<'_, Io> {
         lock(&self.io)
+    }
+
+    fn is_rendering(&self) -> bool {
+        let waiting = lock(&self.queue.0).jobs.iter().any(|job| !job.ticket.cancelled());
+        waiting || matches!(self.io.try_lock(), Err(std::sync::TryLockError::WouldBlock))
     }
 
     fn queue_render(&self, job: Job) {

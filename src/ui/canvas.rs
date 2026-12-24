@@ -5508,11 +5508,22 @@ impl Canvas {
             id
         };
         self.area.queue_draw();
-        if self.search_some(id) {
-            let canvas = self.clone();
-            glib::idle_add_local(move || {
-                if canvas.search_some(id) { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
-            });
+        self.search_on(id);
+    }
+
+    /// Goes on with search `id` bit by bit until every page was looked
+    /// through. While a page is being rendered it waits, rather than have
+    /// the window wait for the render to get at the PDF's text.
+    fn search_on(&self, id: u64) {
+        let rendering = self.state.borrow().pdf.as_ref().is_some_and(PdfDocument::is_rendering);
+        if !rendering && !self.search_some(id) {
+            return;
+        }
+        let canvas = self.clone();
+        if rendering {
+            glib::timeout_add_local_once(SEARCH_SLICE, move || canvas.search_on(id));
+        } else {
+            glib::idle_add_local_once(move || canvas.search_on(id));
         }
     }
 
@@ -5556,12 +5567,17 @@ impl Canvas {
             self.reveal_search_hit();
         }
         self.area.queue_draw();
-        // Nothing found yet: said only once every page was looked through.
-        let found = self.search_found();
-        if found.is_some() || !more {
-            self.notify_search(found);
-        }
+        self.notify_search(self.search_found());
         more
+    }
+
+    /// How much of the document the search has looked through, in percent,
+    /// while it is still at it.
+    pub fn search_progress(&self) -> Option<usize> {
+        let st = self.state.borrow();
+        let left = st.search.as_ref()?.todo.len();
+        let pages = st.doc.as_ref()?.pages.len().max(1);
+        (left > 0).then(|| 100 * pages.saturating_sub(left) / pages)
     }
 
     /// (current hit, number of hits) of the search, if it found any.
@@ -5678,7 +5694,8 @@ impl Canvas {
     }
 
     /// Lets `listener` know (current hit, number of hits) whenever the
-    /// search changes; `None` when nothing is found or the search ended.
+    /// search changes or got further; `None` when nothing is found (yet, see
+    /// `search_progress`) or the search ended.
     pub fn set_search_listener(&self, listener: impl Fn(Option<(usize, usize)>) + 'static) {
         self.state.borrow_mut().search_listener = Some(Rc::new(listener));
     }
