@@ -22,6 +22,7 @@ use crate::engine::document::{
 };
 use crate::engine::storage;
 use crate::engine::pdf::{CharBox, OutlineEntry, PageText, PdfDocument, RenderTicket, Urgency};
+use crate::ui::fonts;
 use crate::ui::math::{Formula, formula_lines};
 use crate::ui::page_area::PageArea;
 use crate::ui::shortcuts::{Command, Keymap};
@@ -7551,7 +7552,7 @@ fn layout(c: &cairo::Context, size: f64, glyphs: &[Glyph], wrap: f64) -> TextLay
             continue;
         }
         apply_glyph_font(c, size, &g.style);
-        let adv = c.text_extents(&g.ch.to_string()).map(|e| e.x_advance()).unwrap_or(0.0);
+        let adv = fonts::advance(c, g.ch.encode_utf8(&mut [0; 4]));
         if x + adv > wrap && i > line_start && g.ch != ' ' {
             // Carry the part after the last space down (or just this glyph).
             let from = break_at.filter(|&b| b <= i && b > line_start).unwrap_or(i);
@@ -8569,7 +8570,7 @@ pub(crate) fn render_document_to_pdf<W: std::io::Write + 'static>(doc: &Document
 /// strikethrough) and returns its advance width.
 fn draw_one_glyph(c: &cairo::Context, gx: f64, line_top: f64, ascent: f64, line_height: f64, size: f64, g: &Glyph) -> f64 {
     apply_glyph_font(c, size, &g.style);
-    let adv = c.text_extents(&g.ch.to_string()).map(|e| e.x_advance()).unwrap_or(0.0);
+    let adv = fonts::advance(c, g.ch.encode_utf8(&mut [0; 4]));
 
     if let Some(h) = g.style.highlight {
         c.set_source_rgba(h.r, h.g, h.b, h.a);
@@ -8581,7 +8582,7 @@ fn draw_one_glyph(c: &cairo::Context, gx: f64, line_top: f64, ascent: f64, line_
     let Color { r, g: gg, b, a } = g.style.color;
     c.set_source_rgba(r, gg, b, a);
     c.move_to(gx, baseline);
-    let _ = c.show_text(&g.ch.to_string());
+    fonts::show(c, g.ch.encode_utf8(&mut [0; 4]));
 
     if g.style.underline || g.style.strikethrough {
         c.set_line_width((size * 0.06).max(0.5));
@@ -8731,7 +8732,7 @@ fn layout_and_draw_glyphs_with_math(c: &cairo::Context, x: f64, y: f64, size: f6
             gx += draw_one_glyph(c, gx, line_top, ascent, line_height, size, &glyphs[i]);
         } else {
             apply_glyph_font(c, size, &glyphs[i].style);
-            gx += c.text_extents(&glyphs[i].ch.to_string()).map(|e| e.x_advance()).unwrap_or(0.0);
+            gx += fonts::advance(c, glyphs[i].ch.encode_utf8(&mut [0; 4]));
         }
         i += 1;
     }
@@ -8772,7 +8773,7 @@ fn measure_text(c: &cairo::Context, text: &str, size: f64, bold: bool, italic: b
     }
     select_font(c, bold, italic, mono);
     c.set_font_size(size);
-    c.text_extents(text).map(|e| e.x_advance()).unwrap_or(0.0)
+    fonts::advance(c, text)
 }
 
 fn draw_text_run(c: &cairo::Context, x: f64, baseline_y: f64, text: &str, size: f64, bold: bool, italic: bool, mono: bool) {
@@ -8782,7 +8783,7 @@ fn draw_text_run(c: &cairo::Context, x: f64, baseline_y: f64, text: &str, size: 
     select_font(c, bold, italic, mono);
     c.set_font_size(size);
     c.move_to(x, baseline_y);
-    let _ = c.show_text(text);
+    fonts::show(c, text);
 }
 
 /// The color of quoted lines in a Markdown box, their bars included.

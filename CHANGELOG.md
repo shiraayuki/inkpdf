@@ -56,6 +56,9 @@ All notable changes to inkpdf. The format follows
   shut it off, inkpdf says so.
 - A PDF that hangs or crashes that part no longer hangs or closes inkpdf, and a document made of
   very many PDFs no longer starts a process for each.
+- Letters a font doesn't have (Greek, Chinese, arrows, emoji and others) show in text boxes,
+  Markdown and formulas, in a font that has them, instead of an empty box. Scripts written from
+  right to left, or whose letters join, still aren't set properly.
 
 ## [0.3.0] - 2026-12-22
 

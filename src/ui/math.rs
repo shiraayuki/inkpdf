@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use gtk::cairo;
 
 use crate::ui::canvas::{line_metrics, system_family};
+use crate::ui::fonts;
 
 /// How deep formulas may nest: past this the source is shown as it is. Each
 /// level is a level of recursion here, and running out of stack ends the
@@ -762,7 +763,7 @@ impl Formula {
                 Op::Text { x: dx, y: dy, text, size, face, family } => {
                     select(c, family, *face, *size);
                     c.move_to(x + dx, y + dy);
-                    let _ = c.show_text(text);
+                    fonts::show(c, text);
                 }
                 Op::Line { from, to, width } => {
                     c.set_line_width(*width);
@@ -1153,7 +1154,7 @@ fn text_box(c: &cairo::Context, text: &str, face: Face, size: f64) -> Formula {
             return;
         }
         select(c, family, face, size);
-        let width = c.text_extents(run).map_or(0.0, |e| e.x_advance());
+        let width = fonts::advance(c, run);
         out.ops.push(Op::Text { x: out.width, y: 0.0, text: std::mem::take(run), size, face, family });
         out.width += width;
     };
@@ -1170,7 +1171,7 @@ fn text_box(c: &cairo::Context, text: &str, face: Face, size: f64) -> Formula {
 }
 
 /// The font for `ch`: the everyday one if it has it, else the first of some
-/// with many signs that does - cairo by itself shows an empty box then.
+/// made for formulas that does. Failing that, `fonts` finds one.
 fn family_with(c: &cairo::Context, ch: char, face: Face) -> &'static str {
     let usual = system_family(if face.mono { "Monospace" } else { "Sans" });
     if ch.is_ascii() {
@@ -1211,9 +1212,9 @@ fn ink_of(formula: &Formula, c: &cairo::Context) -> (f64, f64) {
         let (top, bottom) = match op {
             Op::Text { y, text, size, face, family, .. } => {
                 select(c, family, *face, *size);
-                match c.text_extents(text) {
-                    Ok(e) if e.height() > 0.0 => (y + e.y_bearing(), y + e.y_bearing() + e.height()),
-                    _ => continue,
+                match fonts::ink(c, text) {
+                    Some((top, bottom)) => (y + top, y + bottom),
+                    None => continue,
                 }
             }
             _ => (-formula.up, formula.down),

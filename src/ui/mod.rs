@@ -1,6 +1,7 @@
 pub mod canvas;
 pub mod file_browser;
 pub mod flare_layout;
+pub mod fonts;
 pub mod math;
 pub mod page_area;
 pub mod picked_text;
