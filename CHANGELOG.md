@@ -10,6 +10,10 @@ All notable changes to inkpdf. The format follows
 - Long documents full of notes take far less memory: a step to undo keeps only the page it changed
   (was: a copy of every mark in the document), and drawing in them is quicker for it.
 
+### Fixed
+- The last pages of very long documents (some thousand pages) are there when zoomed in; they stayed
+  blank.
+
 ## [0.3.0] - 2026-12-22
 
 ### Added

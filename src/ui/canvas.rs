@@ -22,6 +22,7 @@ use crate::engine::document::{
 };
 use crate::engine::storage;
 use crate::engine::pdf::{CharBox, OutlineEntry, PageText, PdfDocument, RenderTicket, Urgency};
+use crate::ui::page_area::PageArea;
 use crate::ui::shortcuts::{Command, Keymap};
 
 const PAGE_GAP: f64 = 16.0;
@@ -1411,7 +1412,7 @@ type LayerListeners = Rc<RefCell<Vec<Rc<dyn Fn(&Layer)>>>>;
 #[derive(Clone)]
 pub struct Canvas {
     pub root: gtk::ScrolledWindow,
-    area: gtk::DrawingArea,
+    area: PageArea,
     state: Rc<RefCell<State>>,
     listeners: Listeners,
     /// Callbacks run right after the zoom changed - see `connect_zoomed`.
@@ -1442,7 +1443,8 @@ impl Canvas {
     }
 
     pub fn new() -> Self {
-        let area = gtk::DrawingArea::builder().focusable(true).build();
+        let area = PageArea::new();
+        area.set_focusable(true);
         let root = gtk::ScrolledWindow::builder()
             .hexpand(true)
             .vexpand(true)
@@ -1552,9 +1554,12 @@ impl Canvas {
             let state = state.clone();
             let listeners = listeners.clone();
             let pending = Rc::new(Cell::new(false));
-            let (hadj, vadj) = (root.hadjustment(), root.vadjustment());
+            let this = area.downgrade();
             let frames = RefCell::new(crate::engine::perf::Frames::default());
-            area.set_draw_func(move |area, ctx, width, _height| {
+            area.set_painter(root.hadjustment(), root.vadjustment(), move |ctx, width, view| {
+                let Some(area) = this.upgrade() else {
+                    return;
+                };
                 let began = std::time::Instant::now();
                 // Rendered anew for another screen scale.
                 let scale = f64::from(area.scale_factor().max(1));
@@ -1568,9 +1573,6 @@ impl Canvas {
                         }
                     }
                 }
-                // Only what is in view is drawn: the drawing area is as big as
-                // the whole document, and so is the cairo context's clip.
-                let view = (hadj.value(), vadj.value(), hadj.page_size(), vadj.page_size());
                 let _ = ctx.save();
                 let frame = draw(&state, ctx, width, view);
                 let _ = ctx.restore();
@@ -1589,7 +1591,7 @@ impl Canvas {
                         area.queue_draw();
                     });
                 }
-                request_backgrounds(&state, area, &frame.wanted);
+                request_backgrounds(&state, area.upcast_ref(), &frame.wanted);
                 if !pending.replace(true) {
                     let listeners = listeners.clone();
                     let pending = pending.clone();
