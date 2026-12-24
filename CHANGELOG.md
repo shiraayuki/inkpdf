@@ -49,6 +49,8 @@ All notable changes to inkpdf. The format follows
 - A document with a low, wide first page opens on page 1.
 - Closing a document whose file was put in the trash asks first. "Save as" and "Export as PDF" start
   in the document's folder.
+- A broken or malicious .inkpdf file can no longer hang inkpdf with ruling lines no distance apart,
+  and pictures that claim to be enormous aren't decoded.
 
 ## [0.3.0] - 2026-12-22
 

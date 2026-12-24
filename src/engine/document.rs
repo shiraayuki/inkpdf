@@ -76,6 +76,9 @@ pub enum PagePattern {
     Lined,
 }
 
+/// The longest side a page may have, in points (35 m).
+const MAX_PAGE_SIDE: f64 = 100_000.0;
+
 /// Default spacing (in PDF points) between grid lines / dots / ruled lines.
 pub const DEFAULT_PATTERN_SPACING: f64 = 20.0;
 
@@ -533,6 +536,18 @@ pub struct Page {
 }
 
 impl Page {
+    /// Brings numbers no page made here can have - in a file that is broken
+    /// or was made to do harm - back to ones that can be drawn.
+    pub fn repair(&mut self) {
+        self.width = self.width.clamp(1.0, MAX_PAGE_SIDE);
+        self.height = self.height.clamp(1.0, MAX_PAGE_SIDE);
+        if let PageKind::Blank { pattern_spacing, .. } = &mut self.kind
+            && *pattern_spacing < 1.0
+        {
+            *pattern_spacing = DEFAULT_PATTERN_SPACING;
+        }
+    }
+
     /// Where the background sits on the page: (x, y, width, height).
     pub fn background_rect(&self) -> (f64, f64, f64, f64) {
         let Margins { left, top, right, bottom } = self.margins;

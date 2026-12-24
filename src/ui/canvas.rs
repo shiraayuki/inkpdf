@@ -8279,6 +8279,11 @@ fn draw_snap_grid(c: &cairo::Context, grid: &SnapGrid, pw: f64, ph: f64, zoom: f
 /// context must already be scaled to zoom). `spacing` is the gap in points
 /// between grid lines / dots / ruled lines, user-configurable per page.
 pub(crate) fn draw_page_pattern(c: &cairo::Context, pattern: PagePattern, spacing: f64, width: f64, height: f64) {
+    // Closer than can be told apart, it would only take forever.
+    const MOST_MARKS: f64 = 4_000_000.0;
+    if spacing.is_nan() || spacing <= 0.0 || (width / spacing) * (height / spacing) > MOST_MARKS {
+        return;
+    }
     match pattern {
         PagePattern::Plain => {}
         PagePattern::Grid => {
@@ -9247,8 +9252,7 @@ pub(crate) fn decode_picture(bytes: &[u8], shrink: u32) -> Option<cairo::ImageSu
             loader.set_size((w / s).max(1), (h / s).max(1));
         }
     });
-    loader.write(bytes).ok()?;
-    loader.close().ok()?;
+    feed_picture(&loader, bytes)?;
     let pixbuf = loader.pixbuf()?;
     let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, pixbuf.width(), pixbuf.height()).ok()?;
     {
@@ -9273,10 +9277,36 @@ fn picture_size(bytes: &[u8]) -> Option<(i32, i32)> {
             loader.set_size((w / 64).max(1), (h / 64).max(1));
         });
     }
-    loader.write(bytes).ok()?;
-    loader.close().ok()?;
+    feed_picture(&loader, bytes)?;
     loader.pixbuf()?;
     size.get()
+}
+
+/// Pictures with more pixels than this aren't decoded: a small file can
+/// claim to be so big that decoding it takes all memory there is.
+const MAX_PICTURE_PIXELS: i64 = 250_000_000;
+
+/// Decodes `bytes` with `loader`, bit by bit, so that a picture which says
+/// it is too big (`MAX_PICTURE_PIXELS`) is given up on before its pixels.
+fn feed_picture(loader: &gtk::gdk_pixbuf::PixbufLoader, bytes: &[u8]) -> Option<()> {
+    let too_big = Rc::new(Cell::new(false));
+    {
+        let too_big = too_big.clone();
+        loader.connect_size_prepared(move |loader, w, h| {
+            if i64::from(w) * i64::from(h) > MAX_PICTURE_PIXELS {
+                too_big.set(true);
+                loader.set_size(1, 1);
+            }
+        });
+    }
+    for part in bytes.chunks(1 << 16) {
+        if loader.write(part).is_err() || too_big.get() {
+            loader.close().ok();
+            return None;
+        }
+    }
+    loader.close().ok()?;
+    (!too_big.get()).then_some(())
 }
 
 fn draw_image(c: &cairo::Context, img: &ImageAnnotation) {

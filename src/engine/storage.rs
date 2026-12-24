@@ -118,6 +118,14 @@ pub fn from_bytes(bytes: &[u8]) -> Result<Document> {
 }
 
 fn from_bytes_capped(bytes: &[u8], max_bytes: u64) -> Result<Document> {
+    let mut doc = parse(bytes, max_bytes)?;
+    for page in &mut doc.pages {
+        page.repair();
+    }
+    Ok(doc)
+}
+
+fn parse(bytes: &[u8], max_bytes: u64) -> Result<Document> {
     if bytes.starts_with(&[0x1f, 0x8b]) {
         let json = gunzip_capped(bytes, max_bytes)?;
         return serde_json::from_slice(&json).context("parsing document");
@@ -255,6 +263,21 @@ mod tests {
         assert_eq!(load(&file).unwrap().pages.len(), 2);
         assert_eq!(std::fs::read_dir(dir.join("real")).unwrap().count(), 1, "no temporary file is left");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn impossible_pages_are_repaired_on_loading() {
+        for spacing in [0.0, -5.0, 1e-300] {
+            let mut doc = sample();
+            let PageKind::Blank { pattern_spacing, .. } = &mut doc.pages[1].kind else { unreachable!() };
+            *pattern_spacing = spacing;
+            doc.pages[1].width = -1e300;
+            doc.pages[0].height = 1e300;
+            let loaded = from_bytes(&to_bytes(&doc).unwrap()).unwrap();
+            let PageKind::Blank { pattern_spacing, .. } = loaded.pages[1].kind else { unreachable!() };
+            assert_eq!(pattern_spacing, DEFAULT_PATTERN_SPACING);
+            assert!(loaded.pages[1].width >= 1.0 && loaded.pages[0].height <= 1e6);
+        }
     }
 
     #[test]
