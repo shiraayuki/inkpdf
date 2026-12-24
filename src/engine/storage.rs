@@ -20,13 +20,12 @@ const MAGIC: &[u8; 8] = b"INKPDF\x00\x02";
 /// or a full disk mid-save never leaves a broken file behind.
 pub fn save(doc: &Document, path: &Path) -> Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let bytes = to_bytes(doc)?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_file_name(format!(".{name}.{}-{n}.tmp", std::process::id()));
     let written = (|| -> Result<()> {
         let mut file = File::create(&temp).with_context(|| format!("creating {}", temp.display()))?;
-        file.write_all(&bytes).context("writing document")?;
+        write_to(doc, &mut file)?;
         file.sync_all().context("writing document")?;
         std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))
     })();
@@ -36,27 +35,35 @@ pub fn save(doc: &Document, path: &Path) -> Result<()> {
     written
 }
 
-/// A document as `.inkpdf` bytes: the magic, then the document as gzipped
-/// JSON in which embedded PDFs and pictures are only blob numbers, then
-/// those blobs as they are (they are compressed formats already).
+/// A document as `.inkpdf` bytes: see `write_to`.
 pub fn to_bytes(doc: &Document) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    write_to(doc, &mut out)?;
+    Ok(out)
+}
+
+/// Writes a document in the `.inkpdf` format: the magic, then the document
+/// as gzipped JSON in which embedded PDFs and pictures are only blob
+/// numbers, then those blobs as they are (they are compressed formats
+/// already) - each straight from the document, so that saving one with a
+/// big PDF doesn't take its size in memory again.
+fn write_to(doc: &Document, out: &mut impl Write) -> Result<()> {
     let (json, blobs) = blobs::collect(|| serde_json::to_vec(doc));
     let json = json.context("serializing document")?;
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(&json).context("compressing document")?;
     let packed = encoder.finish().context("compressing document")?;
 
-    let total = 8 + 8 + packed.len() + 4 + blobs.iter().map(|b| 8 + b.len()).sum::<usize>();
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&(packed.len() as u64).to_le_bytes());
-    out.extend_from_slice(&packed);
-    out.extend_from_slice(&(blobs.len() as u32).to_le_bytes());
+    let mut write = |bytes: &[u8]| out.write_all(bytes).context("writing document");
+    write(MAGIC)?;
+    write(&(packed.len() as u64).to_le_bytes())?;
+    write(&packed)?;
+    write(&(blobs.len() as u32).to_le_bytes())?;
     for blob in &blobs {
-        out.extend_from_slice(&(blob.len() as u64).to_le_bytes());
-        out.extend_from_slice(blob);
+        write(&(blob.len() as u64).to_le_bytes())?;
+        write(blob)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Refuses to decompress more than this many bytes, so a small malicious
