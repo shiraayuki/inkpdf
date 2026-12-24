@@ -27,6 +27,14 @@ All notable changes to inkpdf. The format follows
 - Page numbers of three and more digits are no longer cut off in the bottom right corner.
 - "Save as" and "Export as PDF" with a dot in the name ("Lecture 1.2") keep the whole name. The part
   after the dot was dropped, and with it another file ("Lecture 1") overwritten without asking.
+- Autosave and Ctrl+S no longer end what is being typed; the letters typed on switched tools then.
+- Switching tools, undoing or saving in the middle of dragging objects no longer loses or doubles
+  them.
+- Turning, moving, copying and deleting a page from the sidebar keep the text just being typed.
+- Moved, resized and edited objects stay in front of and behind the same ones; they came to the
+  front.
+- Undoing leaves nothing selected that is no longer there.
+- Text typed past the bottom of a page moves up instead of being cut off.
 
 ## [0.3.0] - 2026-12-22
 

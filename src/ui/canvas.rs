@@ -132,8 +132,8 @@ struct TextEdit {
     /// Selection anchor (glyph index); the selection spans anchor..cursor.
     anchor: Option<usize>,
     id: Uuid,
-    /// The annotation this edit replaces (restored if the edit is abandoned).
-    original: Option<Annotation>,
+    /// Where among the page's annotations the box was, if it isn't new.
+    index: Option<usize>,
     /// The layer the box goes on (or stays on).
     layer: Uuid,
     kind: TextEditKind,
@@ -151,6 +151,31 @@ impl TextEdit {
             (TextEditKind::Markdown | TextEditKind::Latex, Some(width)) => (width - x - EDIT_EDGE_GAP).max(MIN_WRAP),
             _ => f64::INFINITY,
         }
+    }
+
+    /// Puts the box on `page` as it is now: back where it was, or on top if
+    /// it is new. One with nothing in it isn't kept.
+    fn put_on(&self, page: &mut Page) {
+        if self.is_blank() {
+            return;
+        }
+        let (x, y, size) = (self.x, self.y, self.size);
+        let kind = match self.kind {
+            TextEditKind::Text => AnnotationKind::Text(TextAnnotation { x, y, size, runs: self.to_runs() }),
+            TextEditKind::Markdown => {
+                AnnotationKind::Markdown(MarkdownAnnotation { x, y, size, source: self.plain_text() })
+            }
+            TextEditKind::Latex => AnnotationKind::Latex(LatexAnnotation { x, y, size, source: self.plain_text() }),
+        };
+        // A box that came out wider than the room to the page's right edge
+        // (a rendered formula, say) moves left to fit, one that goes on
+        // past the bottom edge moves up.
+        let (bx, by, bw, bh) = annotation_bounds(&kind);
+        let over = (bx + bw + EDIT_EDGE_GAP - page.width).min(bx).max(0.0);
+        let below = (by + bh - page.height).min(by).max(0.0);
+        let kind = if over > 0.0 || below > 0.0 { translate_annotation(&kind, -over, -below) } else { kind };
+        let index = self.index.unwrap_or(usize::MAX);
+        put_back(&mut page.annotations, [(index, Annotation { id: self.id, layer: self.layer, kind })]);
     }
 
     /// The box's lines laid out, wrapped where the edit wraps.
@@ -386,6 +411,8 @@ fn glyphs_from_plain(source: &str) -> Vec<Glyph> {
 /// frame's state is `apply(orig, total offset)` - never accumulated.
 struct DragState {
     page: usize,
+    /// Where among the page's annotations it goes back to.
+    index: usize,
     annotation: Annotation,
     orig: AnnotationKind,
     kind: DragKind,
@@ -1349,7 +1376,8 @@ enum LassoOp {
     Freeform { page: usize, points: Vec<(f64, f64)> },
     /// Group-dragging the lifted annotations; `orig` is the pre-drag snapshot,
     /// parallel to `lifted` by index, and translated fresh from it each frame.
-    Move { page: usize, orig: Vec<AnnotationKind>, lifted: Vec<Annotation> },
+    /// `at`, parallel too: where among the page's annotations each belongs.
+    Move { page: usize, orig: Vec<AnnotationKind>, lifted: Vec<Annotation>, at: Vec<usize> },
     /// Resizing the lifted annotations by dragging corner `corner` of their
     /// frame (`bounds` as it was at the start); the opposite corner stays
     /// put. `uniform`: the group holds something that has one size rather
@@ -1358,6 +1386,7 @@ enum LassoOp {
         page: usize,
         orig: Vec<AnnotationKind>,
         lifted: Vec<Annotation>,
+        at: Vec<usize>,
         bounds: (f64, f64, f64, f64),
         corner: usize,
         uniform: bool,
@@ -2039,21 +2068,11 @@ impl Canvas {
     /// so it is safe to call from a change listener.
     pub fn differs_from(&self, other: Option<&Document>) -> bool {
         let st = self.state.borrow();
-        // A picture being cropped is off its page meanwhile: compare with
-        // it back in place.
-        if let (Some(op), Some(doc)) = (st.crop.as_ref(), st.doc.as_ref()) {
-            let mut whole = doc.clone();
-            if let Some(page) = whole.pages.get_mut(op.page) {
-                let at = op.index.min(page.annotations.len());
-                page.annotations.insert(at, op.annotation.clone());
-            }
-            return other != Some(&whole);
+        let differs = |doc: &Document| other != Some(doc);
+        if anything_lifted(&st) {
+            return whole_document(&st).as_ref().is_some_and(differs);
         }
-        match (st.doc.as_ref(), other) {
-            (Some(current), Some(other)) => current != other,
-            (Some(_), None) => true,
-            (None, _) => false,
-        }
+        st.doc.as_ref().is_some_and(differs)
     }
 
     /// Identifies the document currently on the canvas: changes whenever
@@ -2078,10 +2097,10 @@ impl Canvas {
         !self.state.borrow().history.redo.is_empty()
     }
 
-    /// Snapshot of the current document model (for saving).
+    /// The document as it is now, for saving: with what is being typed or
+    /// dragged in its place, and without ending that.
     pub fn document(&self) -> Option<Document> {
-        self.commit_editing();
-        self.state.borrow().doc.clone()
+        whole_document(&self.state.borrow())
     }
 
     /// Takes the document + pdf handle out of the canvas (e.g. when switching away
@@ -2153,7 +2172,7 @@ impl Canvas {
     /// stored snapshot in for the current pages. Returns whether anything changed.
     fn swap_history(&self, forward: bool) -> bool {
         let mut st = self.state.borrow_mut();
-        let State { doc, history, selected, cache, .. } = &mut *st;
+        let State { doc, history, selected, lasso_selected, cache, .. } = &mut *st;
         let Some(doc) = doc.as_mut() else {
             return false;
         };
@@ -2166,6 +2185,8 @@ impl Canvas {
         };
         doc.pages = prev;
         *selected = None;
+        // What the step took away can't stay selected.
+        keep_selected(lasso_selected, &doc.pages);
         // Only the pages the step changed need rendering anew.
         let now = &doc.pages;
         let then = history.peek_opposite(forward);
@@ -2196,6 +2217,7 @@ impl Canvas {
             Tool::Latex => Some(TextEditKind::Latex),
             _ => None,
         };
+        self.settle_drag();
         self.set_place_kind(kind);
         {
             let mut st = self.state.borrow_mut();
@@ -2725,6 +2747,7 @@ impl Canvas {
     /// changed now is let go, and if what is shown changed (`redraw`), the
     /// pages and their thumbnails are put together again.
     fn layers_changed(&self, redraw: bool) {
+        self.settle_drag();
         {
             let mut st = self.state.borrow_mut();
             let State { doc, selected, lasso_selected, lasso_op, cache, doc_epoch, .. } = &mut *st;
@@ -2865,6 +2888,7 @@ impl Canvas {
     /// Takes the room added around page `index` back in, as far as its
     /// content allows (one undo step).
     pub fn trim_margins(&self, index: usize) {
+        self.commit_editing();
         let Some(page) = self.page_snapshot(index) else {
             return;
         };
@@ -2875,7 +2899,6 @@ impl Canvas {
         if trimmed == page.margins {
             return;
         }
-        self.cancel_editing();
         self.record_change();
         if let Some(p) = self.state.borrow_mut().doc.as_mut().and_then(|d| d.pages.get_mut(index)) {
             set_margins(p, trimmed);
@@ -3149,7 +3172,7 @@ impl Canvas {
 
     /// Removes page `index`.
     pub fn remove_page(&self, index: usize) {
-        self.cancel_editing();
+        self.commit_editing();
         let valid = self.state.borrow().doc.as_ref().is_some_and(|d| index < d.pages.len());
         if !valid {
             return;
@@ -3174,7 +3197,7 @@ impl Canvas {
         if from >= count || to >= count || from == to {
             return;
         }
-        self.cancel_editing();
+        self.commit_editing();
         self.record_change();
         {
             let mut st = self.state.borrow_mut();
@@ -3193,13 +3216,13 @@ impl Canvas {
 
     /// Puts a copy of page `index`, annotations and all, right after it.
     pub fn duplicate_page(&self, index: usize) {
+        self.commit_editing();
         let Some(mut copy) = self.page_snapshot(index) else {
             return;
         };
         for annotation in &mut copy.annotations {
             annotation.id = Uuid::new_v4();
         }
-        self.cancel_editing();
         self.record_change();
         {
             let mut st = self.state.borrow_mut();
@@ -3220,7 +3243,7 @@ impl Canvas {
         if index >= self.page_count() {
             return;
         }
-        self.cancel_editing();
+        self.commit_editing();
         self.record_change();
         {
             let mut st = self.state.borrow_mut();
@@ -4111,7 +4134,7 @@ impl Canvas {
                 cursor: 0,
                 anchor: None,
                 id: Uuid::new_v4(),
-                original: None,
+                index: None,
                 layer,
                 kind,
                 wrap,
@@ -4164,7 +4187,7 @@ impl Canvas {
                 anchor: None,
                 id,
                 layer: annotation.layer,
-                original: Some(annotation),
+                index: Some(index),
                 kind,
                 wrap,
             });
@@ -4216,8 +4239,20 @@ impl Canvas {
     }
 
     fn edit_mut(&self, f: impl FnOnce(&mut TextEdit)) {
-        if let Some(ed) = self.state.borrow_mut().editing.as_mut() {
-            f(ed);
+        {
+            let mut st = self.state.borrow_mut();
+            let State { doc, editing, .. } = &mut *st;
+            if let Some(ed) = editing.as_mut() {
+                f(ed);
+                // Lines typed on past the page's bottom push the box up. Not
+                // a source: how high it is says nothing of what it renders to.
+                if ed.kind == TextEditKind::Text
+                    && let Some(page) = doc.as_ref().and_then(|d| d.pages.get(ed.page))
+                {
+                    let below = ed.y + ed.extent().1 - page.height;
+                    ed.y -= below.min(ed.y).max(0.0);
+                }
+            }
         }
         self.area.queue_draw();
     }
@@ -4391,6 +4426,7 @@ impl Canvas {
     }
 
     pub fn commit_editing(&self) {
+        self.settle_drag();
         self.finish_crop(true);
         let editing = self.state.borrow_mut().editing.take();
         let Some(ed) = editing else {
@@ -4399,35 +4435,8 @@ impl Canvas {
         {
             let mut st = self.state.borrow_mut();
             // Non-empty text is (re)added; clearing an existing box deletes it.
-            if !ed.is_blank()
-                && let Some(page) = st.doc.as_mut().and_then(|d| d.pages.get_mut(ed.page))
-            {
-                let kind = match ed.kind {
-                    TextEditKind::Text => AnnotationKind::Text(TextAnnotation {
-                        x: ed.x,
-                        y: ed.y,
-                        size: ed.size,
-                        runs: ed.to_runs(),
-                    }),
-                    TextEditKind::Markdown => AnnotationKind::Markdown(MarkdownAnnotation {
-                        x: ed.x,
-                        y: ed.y,
-                        size: ed.size,
-                        source: ed.plain_text(),
-                    }),
-                    TextEditKind::Latex => AnnotationKind::Latex(LatexAnnotation {
-                        x: ed.x,
-                        y: ed.y,
-                        size: ed.size,
-                        source: ed.plain_text(),
-                    }),
-                };
-                // A box that came out wider than the room to the page's
-                // right edge (a rendered formula, say) moves left to fit.
-                let (bx, _, bw, _) = annotation_bounds(&kind);
-                let over = (bx + bw + EDIT_EDGE_GAP - page.width).min(bx);
-                let kind = if over > 0.0 { translate_annotation(&kind, -over, 0.0) } else { kind };
-                page.annotations.push(Annotation { id: ed.id, layer: ed.layer, kind });
+            if let Some(page) = st.doc.as_mut().and_then(|d| d.pages.get_mut(ed.page)) {
+                ed.put_on(page);
             }
             st.cache.remove(&ed.page);
             // Record the session as one undo entry, but only if it changed the pages.
@@ -4440,19 +4449,15 @@ impl Canvas {
         self.area.queue_draw();
     }
 
-    fn cancel_editing(&self) {
-        self.finish_crop(true);
-        self.state.borrow_mut().edit_baseline = None;
-        let editing = self.state.borrow_mut().editing.take();
-        if let Some(ed) = editing {
-            if let Some(original) = ed.original {
-                let mut st = self.state.borrow_mut();
-                if let Some(page) = st.doc.as_mut().and_then(|d| d.pages.get_mut(ed.page)) {
-                    page.annotations.push(original);
-                }
-                st.cache.remove(&ed.page);
-            }
-            self.area.queue_draw();
+    /// Ends a drag that has annotations lifted off their page: they go back
+    /// where they are now, before anything else is done to the document.
+    fn settle_drag(&self) {
+        let lifted = matches!(self.state.borrow().lasso_op, Some(LassoOp::Move { .. } | LassoOp::Scale { .. }));
+        if lifted {
+            self.end_lasso();
+        }
+        if self.state.borrow().dragging.is_some() {
+            self.end_dragging();
         }
     }
 
@@ -4751,7 +4756,7 @@ impl Canvas {
             st.cache.remove(&page);
             st.selected = Some((page, annotation.id));
             let orig = annotation.kind.clone();
-            st.dragging = Some(DragState { page, annotation, orig, kind });
+            st.dragging = Some(DragState { page, index, annotation, orig, kind });
         }
     }
 
@@ -4900,8 +4905,12 @@ impl Canvas {
         };
         let mut lifted = Vec::new();
         let mut orig = Vec::new();
+        let mut at = Vec::new();
+        let mut index = 0;
         p.annotations.retain(|a| {
+            index += 1;
             if ids.contains(&a.id) {
+                at.push(index - 1);
                 orig.push(a.kind.clone());
                 lifted.push(a.clone());
                 false
@@ -4920,9 +4929,9 @@ impl Canvas {
             Some(corner) => {
                 let bounds = union_bounds(&orig);
                 let uniform = orig.iter().any(|kind| !matches!(kind, AnnotationKind::Stroke(_) | AnnotationKind::Shape(_)));
-                LassoOp::Scale { page, orig, lifted, bounds, corner, uniform }
+                LassoOp::Scale { page, orig, lifted, at, bounds, corner, uniform }
             }
-            None => LassoOp::Move { page, orig, lifted },
+            None => LassoOp::Move { page, orig, lifted, at },
         });
     }
 
@@ -4948,7 +4957,7 @@ impl Canvas {
         let grid = (st.snap.enabled && !st.alt).then_some(st.snap);
         let State { doc, lasso_op, .. } = &mut *st;
         match lasso_op {
-            Some(LassoOp::Scale { page, orig, lifted, bounds, corner, uniform }) => {
+            Some(LassoOp::Scale { page, orig, lifted, bounds, corner, uniform, .. }) => {
                 let (pw, ph) =
                     doc.as_ref().and_then(|d| d.pages.get(*page)).map(|p| (p.width, p.height)).unwrap_or(A4);
                 let corners = frame_corners(*bounds);
@@ -4979,7 +4988,7 @@ impl Canvas {
                     points.push((lx, ly));
                 }
             }
-            Some(LassoOp::Move { page, orig, lifted }) => {
+            Some(LassoOp::Move { page, orig, lifted, .. }) => {
                 let (pw, ph) =
                     doc.as_ref().and_then(|d| d.pages.get(*page)).map(|p| (p.width, p.height)).unwrap_or(A4);
                 let bounds = union_bounds(orig);
@@ -5002,11 +5011,11 @@ impl Canvas {
             st.lasso_op.take()
         };
         match op {
-            Some(LassoOp::Move { page, lifted, .. } | LassoOp::Scale { page, lifted, .. }) => {
+            Some(LassoOp::Move { page, lifted, at, .. } | LassoOp::Scale { page, lifted, at, .. }) => {
                 let mut st = self.state.borrow_mut();
                 let ids: Vec<Uuid> = lifted.iter().map(|a| a.id).collect();
                 if let Some(p) = st.doc.as_mut().and_then(|d| d.pages.get_mut(page)) {
-                    p.annotations.extend(lifted);
+                    put_back(&mut p.annotations, at.into_iter().zip(lifted));
                 }
                 st.lasso_selected = Some((page, ids));
                 st.cache.remove(&page);
@@ -6238,21 +6247,28 @@ impl Canvas {
             return;
         }
 
-        let (dragging, was_text_drag) = {
-            let mut st = self.state.borrow_mut();
-            st.drag_start = None;
-            let text_drag = st.text_drag.take().is_some();
-            (st.dragging.take(), text_drag)
-        };
+        let was_text_drag = self.state.borrow_mut().text_drag.take().is_some();
         if was_text_drag {
+            self.state.borrow_mut().drag_start = None;
             return;
         }
+        self.end_dragging();
+    }
+
+    /// Puts the annotation being dragged or resized, if one is, back on its
+    /// page.
+    fn end_dragging(&self) {
+        let dragging = {
+            let mut st = self.state.borrow_mut();
+            st.drag_start = None;
+            st.dragging.take()
+        };
         if let Some(ds) = dragging {
             let page_index = ds.page;
             let id = ds.annotation.id;
             let mut st = self.state.borrow_mut();
             if let Some(page) = st.doc.as_mut().and_then(|d| d.pages.get_mut(page_index)) {
-                page.annotations.push(ds.annotation);
+                put_back(&mut page.annotations, [(ds.index, ds.annotation)]);
             }
             // The Lasso tool tracks its selection as a group, even of one.
             if st.tool == Tool::Lasso {
@@ -9311,6 +9327,61 @@ fn picture_size_hint(bytes: &std::sync::Arc<[u8]>) -> Option<(i32, i32)> {
     })
 }
 
+/// Whether something is off its page right now: being typed in, dragged or
+/// cropped.
+fn anything_lifted(st: &State) -> bool {
+    st.crop.is_some()
+        || st.editing.is_some()
+        || st.dragging.is_some()
+        || matches!(st.lasso_op, Some(LassoOp::Move { .. } | LassoOp::Scale { .. }))
+}
+
+/// The open document with everything that is off its page meanwhile (see
+/// `anything_lifted`) in place, as it would be if that ended now; a crop
+/// that isn't done yet leaves its picture as it was.
+fn whole_document(st: &State) -> Option<Document> {
+    let mut doc = st.doc.clone()?;
+    if let Some(op) = &st.crop
+        && let Some(page) = doc.pages.get_mut(op.page)
+    {
+        put_back(&mut page.annotations, [(op.index, op.annotation.clone())]);
+    }
+    if let Some(ed) = &st.editing
+        && let Some(page) = doc.pages.get_mut(ed.page)
+    {
+        ed.put_on(page);
+    }
+    if let Some(ds) = &st.dragging
+        && let Some(page) = doc.pages.get_mut(ds.page)
+    {
+        put_back(&mut page.annotations, [(ds.index, ds.annotation.clone())]);
+    }
+    if let Some(LassoOp::Move { page, lifted, at, .. } | LassoOp::Scale { page, lifted, at, .. }) = &st.lasso_op
+        && let Some(page) = doc.pages.get_mut(*page)
+    {
+        put_back(&mut page.annotations, at.iter().copied().zip(lifted.iter().cloned()));
+    }
+    Some(doc)
+}
+
+/// Puts annotations back where they were lifted from: each with the index
+/// it had, in rising order.
+fn put_back(annotations: &mut Vec<Annotation>, lifted: impl IntoIterator<Item = (usize, Annotation)>) {
+    for (index, annotation) in lifted {
+        annotations.insert(index.min(annotations.len()), annotation);
+    }
+}
+
+/// Takes what is no longer on its page out of the selection.
+fn keep_selected(selected: &mut Option<(usize, Vec<Uuid>)>, pages: &[SharedPage]) {
+    if let Some((page, ids)) = selected {
+        ids.retain(|id| pages.get(*page).is_some_and(|p| p.annotations.iter().any(|a| a.id == *id)));
+        if ids.is_empty() {
+            *selected = None;
+        }
+    }
+}
+
 /// Removes and returns the annotation at `(page, index)`, or `None` if either
 /// index is out of range (or there's no open document).
 fn remove_annotation_at(doc: &mut Option<Document>, page: usize, index: usize) -> Option<Annotation> {
@@ -11208,11 +11279,52 @@ mod tests {
             cursor: 0,
             anchor: None,
             id: Uuid::new_v4(),
-            original: None,
+            index: None,
             layer: Uuid::nil(),
             kind: TextEditKind::Text,
             wrap: f64::INFINITY,
         }
+    }
+
+    #[test]
+    fn what_was_lifted_goes_back_to_its_place() {
+        let mut page = text_page(10.0, 10.0, "0");
+        for i in 1..5 {
+            page.annotations.push(text_page(10.0, 10.0, &i.to_string()).annotations.remove(0));
+        }
+        let before = page.annotations.clone();
+        let lifted = vec![(1, before[1].clone()), (3, before[3].clone()), (4, before[4].clone())];
+        page.annotations.retain(|a| lifted.iter().all(|(_, l)| l.id != a.id));
+        put_back(&mut page.annotations, lifted);
+        assert_eq!(page.annotations, before);
+
+        // What a step to undo took away doesn't stay selected.
+        let pages = [SharedPage::from(page)];
+        let mut selected = Some((0, vec![before[2].id, Uuid::new_v4()]));
+        keep_selected(&mut selected, &pages);
+        assert_eq!(selected, Some((0, vec![before[2].id])));
+        selected = Some((0, vec![Uuid::new_v4()]));
+        keep_selected(&mut selected, &pages);
+        assert_eq!(selected, None);
+    }
+
+    #[test]
+    fn a_box_typed_past_the_pages_bottom_moves_up() {
+        let mut page = text_page(10.0, 10.0, "first");
+        let typed = |y: f64, text: &str, index| {
+            let glyphs = glyphs_of(text);
+            TextEdit { y, glyphs, index, ..empty_edit() }
+        };
+        let bottom = page.height;
+        typed(bottom - 5.0, "one\ntwo\nthree", None).put_on(&mut page);
+        let (_, y, _, h) = annotation_bounds(&page.annotations[1].kind);
+        assert!((y + h - bottom).abs() < 0.01, "{y} + {h} ends at {bottom}");
+        // One that was there keeps its place among the others and on the page.
+        typed(50.0, "under", Some(0)).put_on(&mut page);
+        assert_eq!(annotation_bounds(&page.annotations[0].kind).1, 50.0);
+        // Nothing typed, nothing kept.
+        typed(50.0, "", None).put_on(&mut page);
+        assert_eq!(page.annotations.len(), 3);
     }
 
     #[test]
