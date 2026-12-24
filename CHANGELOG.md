@@ -13,6 +13,7 @@ All notable changes to inkpdf. The format follows
 ### Fixed
 - The last pages of very long documents (some thousand pages) are there when zoomed in; they stayed
   blank.
+- Page numbers of three and more digits are no longer cut off in the bottom right corner.
 
 ## [0.3.0] - 2026-12-22
 

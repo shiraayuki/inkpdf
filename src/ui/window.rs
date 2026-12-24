@@ -2615,7 +2615,10 @@ fn build_status_chip(canvas: &Canvas) -> StatusChip {
         Rc::new(move || {
             let count = canvas.page_count();
             let page = if count == 0 { 0 } else { canvas.current_index() + 1 };
+            // The entry counts in average characters, which digits are wider
+            // than: from three on it takes one more not to cut the last.
             let digits = count.to_string().len() as i32;
+            let digits = if digits > 2 { digits + 1 } else { digits };
             page_field.set_width_chars(digits);
             page_field.set_max_width_chars(digits);
             // Not while a page is being typed.
