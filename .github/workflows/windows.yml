@@ -25,13 +25,13 @@ jobs:
     name: Build for Windows
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build the bundle and the installer
         run: packaging/windows/build.sh --smoke
       - name: Gather the source packages
         if: inputs.release
         run: packaging/windows/fetch-sources.sh
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: inkpdf-windows
           if-no-files-found: error
@@ -39,7 +39,7 @@ jobs:
             target/windows/inkpdf-windows-x86_64.zip
             target/windows/inkpdf-setup-x86_64.exe
             target/windows/inkpdf-*-windows-sources.tar
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: windows-smoke-test

@@ -15,9 +15,23 @@ RUN printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.c
     && pacman -Scc --noconfirm
 
 ARG LLVM_MINGW=20261215
-RUN curl -sSfL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW}/llvm-mingw-${LLVM_MINGW}-ucrt-ubuntu-22.04-x86_64.tar.xz" \
-    | tar -xJ -C /opt \
+ARG LLVM_MINGW_SHA256=7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be
+RUN curl -sSfL -o /tmp/llvm-mingw.tar.xz "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW}/llvm-mingw-${LLVM_MINGW}-ucrt-ubuntu-22.04-x86_64.tar.xz" \
+    && echo "${LLVM_MINGW_SHA256}  /tmp/llvm-mingw.tar.xz" | sha256sum -c - \
+    && tar -xJf /tmp/llvm-mingw.tar.xz -C /opt && rm /tmp/llvm-mingw.tar.xz \
     && mv /opt/llvm-mingw-* /opt/llvm-mingw
+
+# The keys MSYS2 signs its packages with, for pacman to check them. This
+# package is checked by its sum; a newer one is needed only when MSYS2's
+# packagers change.
+ARG MSYS2_KEYRING=1~20261203-1
+ARG MSYS2_KEYRING_SHA256=6a06d25ea320bb9626aec103f63383c975e12434b56f3846cc88f665a3cac431
+RUN curl -sSfL -o /tmp/keyring.tar.zst "https://repo.msys2.org/msys/x86_64/msys2-keyring-${MSYS2_KEYRING}-any.pkg.tar.zst" \
+    && echo "${MSYS2_KEYRING_SHA256}  /tmp/keyring.tar.zst" | sha256sum -c - \
+    && mkdir /tmp/keyring && tar --zstd -xf /tmp/keyring.tar.zst -C /tmp/keyring \
+    && pacman-key --gpgdir /etc/pacman.d/gnupg-msys2 --init \
+    && pacman-key --gpgdir /etc/pacman.d/gnupg-msys2 --populate-from /tmp/keyring/usr/share/pacman/keyrings --populate msys2 \
+    && rm -r /tmp/keyring /tmp/keyring.tar.zst
 
 # The Windows libraries, unpacked into /msys/clang64 straight from MSYS2's
 # repository (install scripts skipped: they are Windows programs).
@@ -50,8 +64,9 @@ RUN pacman -Sy --noconfirm --needed ttf-liberation && pacman -Scc --noconfirm
 
 # The SPDX license texts, for the license notices put into the bundle
 # (notices.py): Arch's own collection has only a few of them.
-RUN curl -fsSL https://github.com/spdx/license-list-data/archive/refs/tags/v3.29.0.tar.gz \
-        | tar -xz -C /opt && mv /opt/license-list-data-3.29.0/text /opt/spdx-licenses \
+RUN curl -fsSL -o /tmp/spdx.tar.gz https://github.com/spdx/license-list-data/archive/refs/tags/v3.29.0.tar.gz \
+        && echo "d69195f5b11d4b84ffccd12d943e90732694d00fea42dc81fcc66f79d6cc8104  /tmp/spdx.tar.gz" | sha256sum -c - \
+        && tar -xzf /tmp/spdx.tar.gz -C /opt && rm /tmp/spdx.tar.gz && mv /opt/license-list-data-3.29.0/text /opt/spdx-licenses \
         && rm -rf /opt/license-list-data-3.29.0
 
 # Inno Setup, which builds the installer (inkpdf.iss), installed into a
