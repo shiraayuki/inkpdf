@@ -25,6 +25,8 @@ All notable changes to inkpdf. The format follows
 - The last pages of very long documents (some thousand pages) are there when zoomed in; they stayed
   blank.
 - Page numbers of three and more digits are no longer cut off in the bottom right corner.
+- "Save as" and "Export as PDF" with a dot in the name ("Lecture 1.2") keep the whole name. The part
+  after the dot was dropped, and with it another file ("Lecture 1") overwritten without asking.
 
 ## [0.3.0] - 2026-12-22
 

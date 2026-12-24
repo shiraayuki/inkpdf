@@ -3112,14 +3112,7 @@ fn save_dialog_then(ui: &WindowUi, tab: Uuid, and_then: impl Fn(&WindowUi) + 'st
     };
 
     // Default the file name to the opened document's name (with the .inkpdf ext).
-    let title = ui.tabs.borrow()[idx].label.clone();
-    let stem = Path::new(title.as_str())
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned());
-    let initial = match stem {
-        Some(s) if !s.is_empty() && title != UNTITLED => format!("{s}.{FILE_EXTENSION}"),
-        _ => format!("untitled.{FILE_EXTENSION}"),
-    };
+    let initial = suggested_name(&ui.tabs.borrow()[idx].label, FILE_EXTENSION);
 
     let dialog = gtk::FileDialog::builder()
         .title("Save as")
@@ -3138,22 +3131,22 @@ fn save_dialog_then(ui: &WindowUi, tab: Uuid, and_then: impl Fn(&WindowUi) + 'st
             show_error(&ui.window, "The file has no local path.");
             return;
         };
-        let path = with_extension(path);
-
-        let saved = model.clone();
-        ui.save_in_background(model.clone(), path.clone(), move |ui, result| match result {
-            Ok(()) => {
-                ui.with_tab(tab, |t| {
-                    t.save_path = Some(path.clone());
-                    t.saved_snapshot = Some(saved);
-                    t.label = file_label(&path);
-                });
-                ui.note_recent(&path, true);
-                ui.sync_title();
-                ui.refresh_dirty();
-                and_then(ui);
-            }
-            Err(err) => show_error(&ui.window, &format!("{err:#}")),
+        once_replaceable(&ui, &path, FILE_EXTENSION, move |ui, path| {
+            let saved = model.clone();
+            ui.save_in_background(model, path.clone(), move |ui, result| match result {
+                Ok(()) => {
+                    ui.with_tab(tab, |t| {
+                        t.save_path = Some(path.clone());
+                        t.saved_snapshot = Some(saved);
+                        t.label = file_label(&path);
+                    });
+                    ui.note_recent(&path, true);
+                    ui.sync_title();
+                    ui.refresh_dirty();
+                    and_then(ui);
+                }
+                Err(err) => show_error(&ui.window, &format!("{err:#}")),
+            });
         });
     });
 }
@@ -3165,18 +3158,9 @@ fn export_pdf_dialog(ui: &WindowUi) {
         return;
     }
 
-    let title = ui.active_label();
-    let stem = Path::new(title.as_str())
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned());
-    let initial = match stem {
-        Some(s) if !s.is_empty() && title != UNTITLED => format!("{s}.pdf"),
-        _ => "untitled.pdf".to_string(),
-    };
-
     let dialog = gtk::FileDialog::builder()
         .title("Export as PDF")
-        .initial_name(initial)
+        .initial_name(suggested_name(&ui.active_label(), "pdf"))
         .modal(true)
         .build();
 
@@ -3187,38 +3171,39 @@ fn export_pdf_dialog(ui: &WindowUi) {
             Ok(file) => file,
             Err(_) => return,
         };
-        let Some(mut path) = file.path() else {
-            show_error(&ui.window, "The file has no local path.");
-            return;
-        };
-        if path.extension().is_none_or(|e| !e.eq_ignore_ascii_case("pdf")) {
-            path.set_extension("pdf");
+        match file.path() {
+            Some(path) => once_replaceable(&ui, &path, "pdf", export_pdf),
+            None => show_error(&ui.window, "The file has no local path."),
         }
-        // Flattening a long document takes a while: in the background.
-        let Some(doc) = ui.canvas.document() else {
-            return;
-        };
-        let ui = ui.clone();
-        glib::spawn_future_local(async move {
-            let exported = path.clone();
-            let result = gio::spawn_blocking(move || crate::engine::pdf_worker::spawn_export_worker(&doc, &path))
-                .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("exporting stopped unexpectedly")));
-            match result {
-                Ok(_) => ui.tell(&format!("Exported “{}”", file_label(&exported)), "Open", move |ui| {
-                    let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(&exported)));
-                    let window = ui.window.clone();
-                    launcher.launch(Some(&ui.window), gio::Cancellable::NONE, move |result| {
-                        if let Err(err) = result
-                            && !err.matches(gtk::DialogError::Dismissed)
-                        {
-                            show_error(&window, &format!("Could not open the exported file: {err}"));
-                        }
-                    });
-                }),
-                Err(err) => show_error(&ui.window, &format!("{err:#}")),
-            }
-        });
+    });
+}
+
+/// Flattens the active document into a PDF at `path`, in the background:
+/// for a long document that takes a while.
+fn export_pdf(ui: &WindowUi, path: PathBuf) {
+    let Some(doc) = ui.canvas.document() else {
+        return;
+    };
+    let ui = ui.clone();
+    glib::spawn_future_local(async move {
+        let exported = path.clone();
+        let result = gio::spawn_blocking(move || crate::engine::pdf_worker::spawn_export_worker(&doc, &path))
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("exporting stopped unexpectedly")));
+        match result {
+            Ok(_) => ui.tell(&format!("Exported “{}”", file_label(&exported)), "Open", move |ui| {
+                let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(&exported)));
+                let window = ui.window.clone();
+                launcher.launch(Some(&ui.window), gio::Cancellable::NONE, move |result| {
+                    if let Err(err) = result
+                        && !err.matches(gtk::DialogError::Dismissed)
+                    {
+                        show_error(&window, &format!("Could not open the exported file: {err}"));
+                    }
+                });
+            }),
+            Err(err) => show_error(&ui.window, &format!("{err:#}")),
+        }
     });
 }
 
@@ -3240,15 +3225,56 @@ fn unsaved_text(names: &[String]) -> String {
     text
 }
 
-/// Ensures the path ends in `.inkpdf`.
-fn with_extension(mut path: PathBuf) -> PathBuf {
-    if path
-        .extension()
-        .is_none_or(|e| !e.eq_ignore_ascii_case(FILE_EXTENSION))
-    {
-        path.set_extension(FILE_EXTENSION);
+/// The file name to suggest for a document called `label`: its name with
+/// the ending `extension` in place of a document's one, if it has that.
+/// Anything else after a dot is part of the name ("Lecture 1.2").
+fn suggested_name(label: &str, extension: &str) -> String {
+    // A tab can be given any name, a file can't.
+    let safe = label.replace(['/', '\\'], "-");
+    let path = Path::new(&safe);
+    let ours = path.extension().is_some_and(|e| e.eq_ignore_ascii_case(FILE_EXTENSION) || e.eq_ignore_ascii_case("pdf"));
+    let name = if ours { path.file_stem().unwrap_or_default().to_string_lossy() } else { safe.as_str().into() };
+    if name.trim().is_empty() || label == UNTITLED {
+        return format!("untitled.{extension}");
     }
-    path
+    format!("{name}.{extension}")
+}
+
+/// `path` with the ending `extension`, added to the name if it isn't there.
+fn with_extension(path: &Path, extension: &str) -> PathBuf {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(extension)) {
+        return path.to_path_buf();
+    }
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".");
+    name.push(extension);
+    path.with_file_name(name)
+}
+
+/// Calls `write` with the path chosen in a file dialog, once it has the
+/// ending `extension`. If adding that names a file which is there already,
+/// asks first: the dialog asked only about the name as it was typed.
+fn once_replaceable(ui: &WindowUi, chosen: &Path, extension: &str, write: impl FnOnce(&WindowUi, PathBuf) + 'static) {
+    let path = with_extension(chosen, extension);
+    if path == chosen || !path.exists() {
+        write(ui, path);
+        return;
+    }
+    let dialog = gtk::AlertDialog::builder()
+        .message(format!("Replace “{}”?", file_label(&path)))
+        .detail("A file with this name is there already. Replacing it overwrites what is in it.")
+        .buttons(["Cancel", "Replace"])
+        .cancel_button(0)
+        .default_button(0)
+        .modal(true)
+        .build();
+    let ui = ui.clone();
+    let window = ui.window.clone();
+    dialog.choose(Some(&window), gio::Cancellable::NONE, move |response| {
+        if response == Ok(1) {
+            write(&ui, path);
+        }
+    });
 }
 
 fn show_error(window: &adw::ApplicationWindow, message: &str) {
@@ -3351,6 +3377,20 @@ mod tests {
         assert_eq!(typed_page("", 40), None);
         assert_eq!(typed_page("-3", 40), None);
         assert_eq!(typed_page("x", 40), None);
+    }
+
+    #[test]
+    fn a_dot_in_a_name_is_no_ending() {
+        let ended = |name: &str| with_extension(Path::new(name), "inkpdf");
+        assert_eq!(ended("/a.b/VL 1.2"), Path::new("/a.b/VL 1.2.inkpdf"));
+        assert_eq!(ended("/a/VL 1"), Path::new("/a/VL 1.inkpdf"));
+        assert_eq!(ended("/a/VL 1.INKPDF"), Path::new("/a/VL 1.INKPDF"));
+        assert_eq!(with_extension(Path::new("a.inkpdf"), "pdf"), Path::new("a.inkpdf.pdf"));
+
+        assert_eq!(suggested_name("VL 1.2", "inkpdf"), "VL 1.2.inkpdf");
+        assert_eq!(suggested_name("VL 1.2.pdf", "inkpdf"), "VL 1.2.inkpdf");
+        assert_eq!(suggested_name("a/b.inkpdf", "pdf"), "a-b.pdf");
+        assert_eq!(suggested_name(UNTITLED, "pdf"), "untitled.pdf");
     }
 
     #[test]
