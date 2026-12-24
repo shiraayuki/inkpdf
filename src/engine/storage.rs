@@ -1,15 +1,18 @@
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use serde::{Deserialize, Serialize};
 
 use crate::engine::document::{Document, blobs};
+use crate::engine::merge::{Merged, identify_pages, merge};
 
 /// The start of a `.inkpdf` file in the current format. Files from before
 /// are plain gzipped JSON (starting 1f 8b) and still load.
@@ -19,13 +22,13 @@ const MAGIC: &[u8; 8] = b"INKPDF\x00\x02";
 /// temporary file beside it first and then renamed over it, so a crash
 /// or a full disk mid-save never leaves a broken file behind. A link is
 /// followed to the file it leads to, and that keeps who may read it.
-pub fn save(doc: &Document, path: &Path) -> Result<()> {
+pub fn save(doc: &Document, path: &Path) -> Result<Stamp> {
     let path = &link_target(path);
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_file_name(format!(".{name}.{}-{n}.tmp", std::process::id()));
-    let written = (|| -> Result<()> {
+    let written = (|| -> Result<Stamp> {
         let kept = std::fs::metadata(path).ok().map(|m| m.permissions());
         let mut file = create_temp(&temp, kept.is_some()).with_context(|| format!("creating {}", temp.display()))?;
         write_to(doc, &mut file)?;
@@ -34,12 +37,91 @@ pub fn save(doc: &Document, path: &Path) -> Result<()> {
             file.set_permissions(kept).ok();
         }
         file.sync_all().context("writing document")?;
-        std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))
+        let stamp = Stamp::of(&file.metadata().context("writing document")?);
+        std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))?;
+        Ok(stamp)
     })();
     if written.is_err() {
         std::fs::remove_file(&temp).ok();
     }
     written
+}
+
+/// Tells whether a file is still the one that was read or written.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Stamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl Stamp {
+    fn of(metadata: &Metadata) -> Self {
+        Self { modified: metadata.modified().ok(), len: metadata.len() }
+    }
+
+    /// The stamp of the file at `path`, if there is one.
+    pub fn at(path: &Path) -> Option<Self> {
+        std::fs::metadata(path).ok().filter(Metadata::is_file).map(|m| Self::of(&m))
+    }
+}
+
+/// What `save_merged` wrote.
+pub struct Saved {
+    pub stamp: Stamp,
+    /// The document as it is in the file, if that has changes from
+    /// elsewhere in it.
+    pub merged: Option<Merged>,
+}
+
+/// Saves `doc` like `save`. If the file was changed since it was read or
+/// written last - `seen` is its stamp from then, `base` what was in it -
+/// those changes are merged in and not overwritten.
+pub fn save_merged(doc: &Document, path: &Path, base: Option<&Document>, seen: Option<Stamp>) -> Result<Saved> {
+    let there = Stamp::at(path);
+    if seen.is_none() || there.is_none() || there == seen {
+        return Ok(Saved { stamp: save(doc, path)?, merged: None });
+    }
+    let (theirs, _) = load_stamped(path)
+        .context("The file was changed by another program and can't be read now. Try again, or save under another name")?;
+    let merged = merge(base, doc, &theirs);
+    Ok(Saved { stamp: save(&merged.doc, path)?, merged: (merged.doc != *doc).then_some(merged) })
+}
+
+/// The document at `path` with the stamp of the file it was read from.
+pub fn load_stamped(path: &Path) -> Result<(Document, Stamp)> {
+    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let metadata = file.metadata().with_context(|| format!("opening {}", path.display()))?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.read_to_end(&mut bytes).with_context(|| format!("reading {}", path.display()))?;
+    Ok((from_bytes_capped(&bytes, MAX_DECOMPRESSED_BYTES)?, Stamp::of(&metadata)))
+}
+
+/// The copies of the document at `path` that sync programs put beside it
+/// when it was changed in two places: Syncthing's `.sync-conflict-…`,
+/// Dropbox's and Nextcloud's `(… conflicted copy …)`.
+pub fn conflict_copies(path: &Path) -> Vec<PathBuf> {
+    let (Some(folder), Some(stem)) = (path.parent(), path.file_stem().and_then(|s| s.to_str())) else {
+        return Vec::new();
+    };
+    let folder = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+    let is_copy = |name: &str| {
+        let Some(rest) = name.strip_prefix(stem).and_then(|rest| rest.strip_suffix(".inkpdf")) else {
+            return false;
+        };
+        let rest = rest.to_lowercase();
+        rest.starts_with(".sync-conflict-")
+            || rest.starts_with("_conflict-")
+            || (rest.starts_with(" (") && (rest.contains("conflict") || rest.contains("konflikt")))
+    };
+    let mut copies: Vec<PathBuf> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_str().is_some_and(is_copy))
+        .map(|entry| entry.path())
+        .collect();
+    copies.sort();
+    copies
 }
 
 /// Where `path` leads if it is a link, also to a file that isn't there
@@ -89,10 +171,16 @@ fn write_to(doc: &Document, out: &mut impl Write) -> Result<()> {
     encoder.write_all(&json).context("compressing document")?;
     let packed = encoder.finish().context("compressing document")?;
 
+    // Zeros after it (which reading skips), so that it seldom changes how
+    // much room it takes: what follows stays where it was in the file, and
+    // programs that sync it needn't send a big PDF again for a few strokes.
+    let room = if blobs.is_empty() { packed.len() } else { steady_size(packed.len()) };
+
     let mut write = |bytes: &[u8]| out.write_all(bytes).context("writing document");
     write(MAGIC)?;
-    write(&(packed.len() as u64).to_le_bytes())?;
+    write(&(room as u64).to_le_bytes())?;
     write(&packed)?;
+    write(&vec![0; room - packed.len()])?;
     write(&(blobs.len() as u32).to_le_bytes())?;
     for blob in &blobs {
         write(&(blob.len() as u64).to_le_bytes())?;
@@ -101,14 +189,21 @@ fn write_to(doc: &Document, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+/// The next of a few sizes from 64 KiB on, each at most a quarter bigger
+/// than the one before.
+fn steady_size(len: usize) -> usize {
+    let len = len.max(64 << 10);
+    let step = (1 << len.ilog2()) / 4;
+    len.next_multiple_of(step)
+}
+
 /// Refuses to decompress more than this many bytes, so a small malicious
 /// `.inkpdf` (a "gzip bomb") can't exhaust memory before we even get to
 /// parsing it.
 const MAX_DECOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 
 pub fn load(path: &Path) -> Result<Document> {
-    let bytes = std::fs::read(path).with_context(|| format!("opening {}", path.display()))?;
-    from_bytes_capped(&bytes, MAX_DECOMPRESSED_BYTES)
+    Ok(load_stamped(path)?.0)
 }
 
 /// Reads a document from `.inkpdf` bytes, in the current format or the
@@ -122,6 +217,7 @@ fn from_bytes_capped(bytes: &[u8], max_bytes: u64) -> Result<Document> {
     for page in &mut doc.pages {
         page.repair();
     }
+    identify_pages(&mut doc);
     Ok(doc)
 }
 
@@ -190,6 +286,7 @@ mod tests {
             layers: vec![Layer::first()],
             pages: vec![
                 Page {
+                    id: Uuid::new_v4(),
                     kind: PageKind::Pdf { page_index: 0, source: 0, turns: 0 },
                     width: 595.0,
                     height: 842.0,
@@ -210,6 +307,7 @@ mod tests {
                 }
                 .into(),
                 Page {
+                    id: Uuid::new_v4(),
                     kind: PageKind::Blank {
                         color: Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
                         pattern: PagePattern::Plain,
@@ -239,6 +337,81 @@ mod tests {
         std::fs::remove_file(&path).ok();
 
         assert_eq!(doc, loaded);
+    }
+
+    #[test]
+    fn a_few_strokes_leave_the_embedded_pdf_where_it_is() {
+        let mut doc = sample();
+        doc.source.as_mut().unwrap().bytes = (0..200_000u32).map(|i| (i.wrapping_mul(i) >> 7) as u8).collect::<Vec<_>>().into();
+        let pdf = doc.source.as_ref().unwrap().bytes.clone();
+        let at = |bytes: &[u8]| bytes.windows(64).position(|w| *w == pdf[..64]).unwrap();
+        let before = to_bytes(&doc).unwrap();
+        for _ in 0..50 {
+            let copy = Annotation { id: Uuid::new_v4(), ..doc.pages[0].annotations[0].clone() };
+            doc.pages[0].annotations.push(copy);
+        }
+        let after = to_bytes(&doc).unwrap();
+        assert_eq!((at(&before), before.len()), (at(&after), after.len()));
+        assert_eq!(from_bytes(&after).unwrap(), doc);
+        for len in [1, 65_536, 65_537, 100_000, 1_000_000, 123_456_789] {
+            let room = steady_size(len);
+            assert!(room >= len && room <= (len + len / 4 + 1).max(64 << 10), "{len}: {room}");
+            assert_eq!(steady_size(room), room);
+        }
+    }
+
+    #[test]
+    fn numbers_read_back_exactly() {
+        let mut doc = sample();
+        for i in 1..2000 {
+            let AnnotationKind::Text(mut text) = doc.pages[0].annotations[0].kind.clone() else { unreachable!() };
+            text.x = (i as f64).sqrt() * 123.456;
+            text.y = 1.0 / i as f64;
+            doc.pages[1].annotations.push(Annotation { id: Uuid::new_v4(), layer: Uuid::nil(), kind: AnnotationKind::Text(text) });
+        }
+        assert_eq!(from_bytes(&to_bytes(&doc).unwrap()).unwrap(), doc);
+    }
+
+    #[test]
+    fn saving_over_a_file_changed_elsewhere_keeps_both() {
+        let path = temp_path();
+        let base = sample();
+        let seen = save(&base, &path).unwrap();
+        assert_eq!(Stamp::at(&path), Some(seen));
+        // Unchanged since: just saved.
+        let saved = save_merged(&base, &path, Some(&base), Some(seen)).unwrap();
+        assert!(saved.merged.is_none());
+        let seen = saved.stamp;
+        let (mut ours, mut theirs) = (base.clone(), load(&path).unwrap());
+        ours.insert_blank_page(0, 10.0, 10.0, Color::WHITE, PagePattern::Plain, 20.0);
+        theirs.insert_blank_page(2, 20.0, 20.0, Color::WHITE, PagePattern::Plain, 20.0);
+        save(&theirs, &path).unwrap();
+        let saved = save_merged(&ours, &path, Some(&base), Some(seen)).unwrap();
+        let there = load(&path).unwrap();
+        assert_eq!(saved.merged.unwrap().doc, there);
+        assert_eq!(there.pages.len(), 4);
+        // Not to be read: left alone.
+        std::fs::write(&path, b"half a fi").unwrap();
+        assert!(save_merged(&ours, &path, Some(&there), Some(saved.stamp)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"half a fi");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn copies_made_by_sync_programs_are_found() {
+        let dir = std::env::temp_dir().join(format!("inkpdf-copies-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copies = [
+            "VL 1 (In Konflikt stehende Kopie von Tablet 2026-12-24).inkpdf",
+            "VL 1 (conflicted copy 2026-12-24 101010).inkpdf",
+            "VL 1.sync-conflict-20261224-101010-ABCDEFG.inkpdf",
+        ];
+        let others = ["VL 1.inkpdf", "VL 10.inkpdf", "VL 1 (2).inkpdf", "VL 1 about conflicts.inkpdf", "VL 1.sync-conflict-1.pdf"];
+        for name in copies.iter().chain(&others) {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        assert_eq!(conflict_copies(&dir.join("VL 1.inkpdf")), copies.map(|name| dir.join(name)));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[cfg(unix)]
@@ -320,7 +493,7 @@ mod tests {
         let bytes = to_bytes(&doc).unwrap();
         assert!(bytes.starts_with(MAGIC));
         // Raw, once each: hardly bigger than the two blobs together.
-        assert!(bytes.len() < pdf.len() + picture.len() + 2_000, "{} bytes", bytes.len());
+        assert!(bytes.len() < pdf.len() + picture.len() + (64 << 10) + 100, "{} bytes", bytes.len());
         let windows = |needle: &[u8]| bytes.windows(needle.len()).filter(|w| *w == needle).count();
         assert_eq!(windows(&picture[..64]), 1);
         let loaded = from_bytes(&bytes).unwrap();

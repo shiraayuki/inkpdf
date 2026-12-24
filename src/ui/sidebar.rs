@@ -1689,6 +1689,7 @@ mod tests {
     #[test]
     fn thumbnails_are_kept_up_to_a_number_of_bytes_least_recently_shown_first() {
         let page: SharedPage = Page {
+            id: uuid::Uuid::new_v4(),
             kind: PageKind::Blank { color: Color::WHITE, pattern: PagePattern::Plain, pattern_spacing: 20.0 },
             width: 595.0,
             height: 842.0,

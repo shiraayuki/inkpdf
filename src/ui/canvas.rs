@@ -22,6 +22,7 @@ use crate::engine::document::{
 };
 use crate::engine::storage;
 use crate::engine::pdf::{CharBox, OutlineEntry, PageText, PdfDocument, RenderTicket, Urgency};
+use crate::engine::merge::{Merged, merge};
 use crate::ui::fonts;
 use crate::ui::math::{Formula, formula_lines};
 use crate::ui::page_area::PageArea;
@@ -2127,6 +2128,72 @@ impl Canvas {
         Some((OpenDocument { model, pdf }, caches))
     }
 
+    /// Whether something is being drawn, typed or dragged right now.
+    pub fn is_busy(&self) -> bool {
+        let st = self.state.borrow();
+        anything_lifted(&st)
+            || st.draw_op.is_some()
+            || st.lasso_op.is_some()
+            || st.edge_drag.is_some()
+            || st.drag_start.is_some()
+            || st.pdf_selecting
+            || st.presenting.is_some()
+            || st.live_zoom.is_some()
+    }
+
+    /// Brings the changes in `theirs` since `base` into the document, as
+    /// one step to undo, with the page in view staying there. Returns how
+    /// many marks and pages are there twice for it (see `merge::Merged`).
+    pub fn merge_in(&self, base: Option<&Document>, theirs: &Document) -> anyhow::Result<usize> {
+        self.commit_editing();
+        self.settle_drag();
+        let current = self.current_index();
+        let kept_twice = {
+            let mut st = self.state.borrow_mut();
+            let State { doc, pdf, history, cache, selected, lasso_selected, .. } = &mut *st;
+            let Some(ours) = doc.as_mut() else {
+                return Ok(0);
+            };
+            let Merged { doc: merged, kept_twice } = merge(base, ours, theirs);
+            if merged == *ours {
+                return Ok(0);
+            }
+            // The renderers first: a PDF that can't be opened must not end
+            // up in the document.
+            let new: Vec<_> = merged.sources().skip(ours.sources().count()).map(|s| s.bytes.clone()).collect();
+            match pdf.as_mut() {
+                Some(pdf) => {
+                    for bytes in new {
+                        pdf.add_source(bytes)?;
+                    }
+                }
+                None => *pdf = PdfDocument::from_sources(new)?,
+            }
+            let shown = ours.pages.get(current).map(|p| p.id);
+            for index in 0..ours.pages.len().max(merged.pages.len()) {
+                if ours.pages.get(index) != merged.pages.get(index) {
+                    cache.remove(&index);
+                }
+            }
+            if ours.layers != merged.layers {
+                cache.clear();
+            }
+            let before = std::mem::replace(ours, merged);
+            history.record(before.pages);
+            *selected = None;
+            *lasso_selected = None;
+            let now = ours.pages.iter().position(|p| Some(p.id) == shown);
+            (kept_twice, now.filter(|&now| now != current))
+        };
+        let (kept_twice, moved_to) = kept_twice;
+        self.update_layout();
+        self.pages_rearranged();
+        if let Some(index) = moved_to {
+            self.scroll_to_page(index);
+        }
+        Ok(kept_twice)
+    }
+
     /// Pushes the current page state onto the undo stack before a mutation.
     fn record_change(&self) {
         let mut st = self.state.borrow_mut();
@@ -3221,6 +3288,7 @@ impl Canvas {
         let Some(mut copy) = self.page_snapshot(index) else {
             return;
         };
+        copy.id = Uuid::new_v4();
         for annotation in &mut copy.annotations {
             annotation.id = Uuid::new_v4();
         }
@@ -11063,6 +11131,7 @@ mod tests {
         let mut doc = Document::new();
         doc.add_source(PdfSource { name: "margin.pdf".into(), bytes: source });
         let mut page = Page {
+            id: Uuid::new_v4(),
             kind: PageKind::Pdf { page_index: 0, source: 0, turns: 0 },
             width: 100.0,
             height: 100.0,
@@ -11289,6 +11358,7 @@ mod tests {
 
     fn a4_page() -> SharedPage {
         Page {
+            id: Uuid::new_v4(),
             kind: PageKind::Blank {
                 color: Color::WHITE,
                 pattern: PagePattern::Plain,
@@ -11913,6 +11983,7 @@ mod tests {
     #[test]
     fn pdf_page_annotations_scale_with_zoom() {
         let page = Page {
+            id: Uuid::new_v4(),
             kind: PageKind::Pdf { page_index: 0, source: 0, turns: 0 },
             width: 200.0,
             height: 200.0,
@@ -12758,6 +12829,7 @@ mod tests {
         let mut doc = Document::new();
         doc.add_source(PdfSource { name: "turn.pdf".into(), bytes: source });
         doc.pages.push(Page {
+            id: Uuid::new_v4(),
             kind: PageKind::Pdf { page_index: 0, source: 0, turns: 1 },
             width: 200.0,
             height: 100.0,

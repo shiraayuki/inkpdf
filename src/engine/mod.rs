@@ -3,6 +3,7 @@
 pub mod autosave;
 pub mod document;
 pub mod ipc;
+pub mod merge;
 pub mod pdf;
 pub mod pdf_worker;
 pub mod perf;
@@ -40,6 +41,7 @@ impl OpenDocument {
             .map(|i| {
                 let (w, h) = pdf.page_size(i);
                 Page {
+                    id: uuid::Uuid::new_v4(),
                     kind: PageKind::Pdf { page_index: i, source: 0, turns: 0 },
                     width: w,
                     height: h,
@@ -54,11 +56,12 @@ impl OpenDocument {
         Ok(Self { model, pdf: Some(pdf) })
     }
 
-    pub fn from_inkpdf_path(path: &Path) -> Result<Self> {
-        let model = storage::load(path)?;
+    /// The document in the file, and the stamp of that.
+    pub fn from_inkpdf_path(path: &Path) -> Result<(Self, storage::Stamp)> {
+        let (model, seen) = storage::load_stamped(path)?;
         // Cheap Arc clones (refcount bumps), not duplicates of the bytes.
         let pdf = PdfDocument::from_sources(model.sources().map(|src| src.bytes.clone()))?;
-        Ok(Self { model, pdf })
+        Ok((Self { model, pdf }, seen))
     }
 }
 
@@ -107,7 +110,7 @@ mod tests {
 
         let out = std::env::temp_dir().join(format!("inkpdf-it-{}.inkpdf", uuid::Uuid::new_v4()));
         storage::save(&opened.model, &out).unwrap();
-        let reopened = OpenDocument::from_inkpdf_path(&out).unwrap();
+        let reopened = OpenDocument::from_inkpdf_path(&out).unwrap().0;
         std::fs::remove_file(&out).ok();
 
         assert_eq!(opened.model, reopened.model);
@@ -134,7 +137,7 @@ mod tests {
         let out = std::env::temp_dir().join(format!("inkpdf-it-{}.inkpdf", uuid::Uuid::new_v4()));
         storage::save(&opened.model, &out).unwrap();
 
-        let reopened = OpenDocument::from_inkpdf_path(&out).unwrap();
+        let reopened = OpenDocument::from_inkpdf_path(&out).unwrap().0;
         std::fs::remove_file(&out).ok();
 
         assert_eq!(opened.model, reopened.model);

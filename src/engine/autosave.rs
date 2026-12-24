@@ -19,6 +19,10 @@ use crate::engine::storage;
 pub struct AutosaveMeta {
     pub original_path: Option<PathBuf>,
     pub label: String,
+    /// The file as it was last read or written, to tell after a crash
+    /// whether it was changed elsewhere since.
+    #[serde(default)]
+    pub seen: Option<storage::Stamp>,
 }
 
 /// One recoverable autosave found on disk.
@@ -125,6 +129,7 @@ mod tests {
         let meta = AutosaveMeta {
             original_path: Some(PathBuf::from("/tmp/foo.inkpdf")),
             label: "foo.inkpdf".into(),
+            seen: None,
         };
 
         write(&dir, id, &doc, &meta).unwrap();

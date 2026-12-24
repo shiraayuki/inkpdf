@@ -527,6 +527,10 @@ impl Margins {
 /// `width`/`height` are the whole page, margins included.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Page {
+    /// Tells the page from the others wherever it is moved, also to the
+    /// other devices a file is shared with (see `engine::merge`).
+    #[serde(default)]
+    pub id: Uuid,
     pub kind: PageKind,
     pub width: f64,
     pub height: f64,
@@ -745,6 +749,7 @@ impl Document {
         let at = at.min(self.pages.len());
         let pages = sizes.iter().enumerate().map(|(page_index, &(width, height))| {
             Page {
+                id: Uuid::new_v4(),
                 kind: PageKind::Pdf { page_index, source, turns: 0 },
                 width,
                 height,
@@ -766,6 +771,7 @@ impl Document {
         pattern_spacing: f64,
     ) {
         let page = Page {
+            id: Uuid::new_v4(),
             kind: PageKind::Blank { color, pattern, pattern_spacing },
             width,
             height,

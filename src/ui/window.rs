@@ -13,7 +13,8 @@ use crate::engine::OpenDocument;
 use crate::engine::autosave::{self, AutosaveMeta};
 use crate::engine::document::{A4, Color, Document, FILE_EXTENSION, FillRecord, PagePattern};
 use crate::engine::pdf::PdfDocument;
-use crate::engine::storage;
+use crate::engine::merge::merge;
+use crate::engine::storage::{self, Stamp};
 use crate::ui::canvas::{Caches, Canvas, Fit, Relative, SnapGrid, ViewPosition, Zoom};
 use crate::ui::settings::{self, AppSettings, Session, SessionSplit, SessionTab};
 use crate::ui::shortcuts::{self, Command, Keymap};
@@ -30,6 +31,8 @@ const SIDEBAR_WIDTH: f64 = 472.0;
 const TOGGLE_LEFT: i32 = crate::ui::tools::RAIL_LEFT + 1 + 6;
 /// Longest crash-recovery autosave interval that can be set, in minutes.
 const AUTOSAVE_MAX_MINUTES: u32 = 60;
+/// Seconds between looks at the open file, whether it was changed elsewhere.
+const LOOK_EVERY: u32 = 5;
 /// Label of a document that has no file yet.
 const UNTITLED: &str = "Untitled";
 
@@ -48,6 +51,13 @@ struct Tab {
     /// Snapshot of the document as it was last loaded/saved, to detect unsaved
     /// changes before an action that would discard them.
     saved_snapshot: Option<Document>,
+    /// The file in `save_path` as it was then.
+    seen: Option<Stamp>,
+    /// What the file has from elsewhere and the document doesn't yet.
+    pending: Option<Pending>,
+    /// The file as it was when it last couldn't be read (it may still be
+    /// on its way here).
+    unreadable: Option<Stamp>,
     zoom: Zoom,
     label: String,
     /// Stable identity of this tab's crash-recovery autosave file.
@@ -61,6 +71,18 @@ struct Tab {
     hidden_at: Option<Instant>,
     /// Where it was scrolled to when last shown.
     view: ViewPosition,
+}
+
+/// A version of a tab's document written to its file from elsewhere (or by
+/// a save that found one there and merged it), to be brought into the
+/// document as soon as nothing is being drawn or typed.
+struct Pending {
+    /// What `theirs` and the document in the tab have in common.
+    base: Option<Document>,
+    theirs: Document,
+    seen: Stamp,
+    /// How many things are in `theirs` twice already.
+    kept_twice: usize,
 }
 
 /// The two documents of a split view (their tabs' `autosave_id`), which of
@@ -408,6 +430,9 @@ impl Tab {
         model.insert_blank_page(0, A4.0, A4.1, Color::WHITE, pattern, spacing);
         Tab {
             saved_snapshot: Some(model.clone()),
+            seen: None,
+            pending: None,
+            unreadable: None,
             model,
             pdf: None,
             save_path: None,
@@ -419,6 +444,14 @@ impl Tab {
             caches: None,
             view: ViewPosition::TOP,
             hidden_at: None,
+        }
+    }
+
+    /// The document without unsaved changes, to tell whether there are any.
+    fn clean(&self) -> Option<&Document> {
+        match &self.pending {
+            Some(pending) => pending.base.as_ref(),
+            None => self.saved_snapshot.as_ref(),
         }
     }
 
@@ -500,6 +533,8 @@ pub struct WindowUi {
     /// shown last.
     messages: adw::ToastOverlay,
     message: Rc<RefCell<Option<adw::Toast>>>,
+    /// Whether a file is being looked at for changes (see `look_at_file`).
+    looking: Rc<Cell<bool>>,
 }
 
 impl WindowUi {
@@ -509,12 +544,20 @@ impl WindowUi {
         let toast = adw::Toast::builder().title(text).use_markup(false).button_label(button).build();
         let ui = self.clone();
         toast.connect_button_clicked(move |_| action(&ui));
+        self.show_toast(toast);
+    }
+
+    /// Like `tell`, without a button.
+    fn say(&self, text: &str) {
+        self.show_toast(adw::Toast::builder().title(text).use_markup(false).build());
+    }
+
+    fn show_toast(&self, toast: adw::Toast) {
         if let Some(before) = self.message.replace(Some(toast.clone())) {
             before.dismiss();
         }
         self.messages.add_toast(toast);
     }
-
 
     /// The keyboard shortcuts in force.
     pub fn keymap(&self) -> Keymap {
@@ -572,24 +615,31 @@ impl WindowUi {
 
     /// Loads a `.pdf` or `.inkpdf` file into the active tab.
     fn load_path(&self, path: &Path) {
-        if let Some(open) = self.read_path(path) {
-            self.show_opened(open, path);
+        if let Some((open, seen)) = self.read_path(path) {
+            self.show_opened(open, seen, path);
         }
     }
 
     /// Reads the `.pdf` or `.inkpdf` file `path`, or says why that failed.
-    fn read_path(&self, path: &Path) -> Option<OpenDocument> {
-        let opened = if is_inkpdf(path) { OpenDocument::from_inkpdf_path(path) } else { OpenDocument::from_pdf_path(path) };
+    fn read_path(&self, path: &Path) -> Option<(OpenDocument, Option<Stamp>)> {
+        let opened = if is_inkpdf(path) {
+            OpenDocument::from_inkpdf_path(path).map(|(open, seen)| (open, Some(seen)))
+        } else {
+            OpenDocument::from_pdf_path(path).map(|open| (open, None))
+        };
         opened
             .inspect_err(|err| show_error(&self.window, &format!("“{}” could not be opened: {err:#}", file_label(path))))
             .ok()
     }
 
     /// Puts the document read from `path` into the active tab.
-    fn show_opened(&self, open: OpenDocument, path: &Path) {
+    fn show_opened(&self, open: OpenDocument, seen: Option<Stamp>, path: &Path) {
         let is_inkpdf = is_inkpdf(path);
         self.with_active_tab(|t| {
             t.saved_snapshot = Some(open.model.clone());
+            t.seen = seen;
+            t.pending = None;
+            t.unreadable = None;
             t.save_path = is_inkpdf.then(|| path.to_path_buf());
             t.opened_from = (!is_inkpdf).then(|| path.to_path_buf());
         });
@@ -597,6 +647,131 @@ impl WindowUi {
         self.show_title(Some(path));
         self.note_recent(path, true);
         self.warn_if_unprotected();
+        if is_inkpdf {
+            self.look_for_copies(path);
+        }
+    }
+
+    /// Looks whether the file of the active tab was changed elsewhere since
+    /// it was read or written, and brings such changes in.
+    fn look_at_file(&self) {
+        let id = self.tab_id(self.active_tab.get());
+        self.take_pending();
+        let (path, seen, unreadable) = {
+            let tabs = self.tabs.borrow();
+            let tab = &tabs[self.active_tab.get()];
+            let (Some(path), Some(seen), None) = (tab.save_path.clone(), tab.seen, &tab.pending) else {
+                return;
+            };
+            (path, seen, tab.unreadable)
+        };
+        if self.looking.replace(true) {
+            return;
+        }
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            let there = path.clone();
+            let changed = gio::spawn_blocking(move || {
+                let now = Stamp::at(&there).filter(|&now| now != seen && Some(now) != unreadable)?;
+                Some(storage::load_stamped(&there).map_err(|_| now))
+            })
+            .await
+            .unwrap_or(None);
+            ui.looking.set(false);
+            // Not if it was saved or renamed meanwhile.
+            ui.with_tab(id, |t| {
+                if t.seen != Some(seen) || t.pending.is_some() || t.save_path.as_ref() != Some(&path) {
+                    return;
+                }
+                match changed {
+                    Some(Ok((theirs, seen))) => {
+                        t.pending = Some(Pending { base: t.saved_snapshot.clone(), theirs, seen, kept_twice: 0 });
+                    }
+                    Some(Err(now)) => t.unreadable = Some(now),
+                    None => {}
+                }
+            });
+            ui.take_pending();
+        });
+    }
+
+    /// Brings what is pending for the active tab into its document, unless
+    /// something is being drawn or typed: then it waits.
+    fn take_pending(&self) {
+        if self.canvas.is_busy() {
+            return;
+        }
+        let Some(Pending { base, theirs, seen, kept_twice }) = self.with_active_tab(|t| t.pending.take()) else {
+            return;
+        };
+        let before = self.canvas.document();
+        let merged = self.canvas.merge_in(base.as_ref(), &theirs).map(|twice| twice + kept_twice);
+        let news = self.canvas.document() != before;
+        self.with_active_tab(|t| {
+            t.seen = Some(seen);
+            t.saved_snapshot = Some(theirs);
+        });
+        self.refresh_dirty();
+        match merged {
+            Ok(0) if news => self.say(&format!("“{}” was changed elsewhere: its changes are in now", self.active_label())),
+            Ok(0) => {}
+            Ok(twice) => self.say(&format!("“{}” was changed elsewhere. {}", self.active_label(), kept_twice_text(twice))),
+            Err(err) => show_error(&self.window, &format!("The changes made elsewhere could not be brought in: {err:#}")),
+        }
+    }
+
+    /// Says so if a sync program put a copy with other changes beside the
+    /// document just opened from `path`.
+    fn look_for_copies(&self, path: &Path) {
+        let (ui, id, path) = (self.clone(), self.tab_id(self.active_tab.get()), path.to_path_buf());
+        glib::spawn_future_local(async move {
+            let copies = gio::spawn_blocking(move || storage::conflict_copies(&path)).await.unwrap_or_default();
+            if let Some(copy) = copies.into_iter().next() {
+                ui.tell("There is a copy of this document with other changes", "Merge", move |ui| {
+                    if let Some(idx) = ui.index_of(id) {
+                        ui.switch_to_tab(idx);
+                        ui.merge_copy(&copy);
+                    }
+                });
+            }
+        });
+    }
+
+    /// Brings what the document at `path`, another copy of the active one,
+    /// has and this one doesn't into it.
+    fn merge_copy(&self, path: &Path) {
+        let theirs = match storage::load(path) {
+            Ok(theirs) => theirs,
+            Err(err) => {
+                show_error(&self.window, &format!("“{}” could not be opened: {err:#}", file_label(path)));
+                return;
+            }
+        };
+        let before = self.canvas.document();
+        match self.canvas.merge_in(None, &theirs) {
+            Ok(twice) => {
+                let text = match twice {
+                    0 if self.canvas.document() == before => "Everything in the copy was here already".to_string(),
+                    0 => "The copy's changes are in now".to_string(),
+                    _ => kept_twice_text(twice),
+                };
+                let copy = path.to_path_buf();
+                self.tell(&text, "Trash copy", move |ui| ui.trash_copy(&copy));
+            }
+            Err(err) => show_error(&self.window, &format!("The copy could not be merged: {err:#}")),
+        }
+    }
+
+    /// Saves the active tab and moves the copy at `path`, which was merged
+    /// into it, to the trash.
+    fn trash_copy(&self, path: &Path) {
+        let path = path.to_path_buf();
+        self.save_tab_then(self.tab_id(self.active_tab.get()), move |ui| {
+            if let Err(err) = gio::File::for_path(&path).trash(gio::Cancellable::NONE) {
+                show_error(&ui.window, &format!("“{}” could not be moved to the trash: {err}", file_label(&path)));
+            }
+            ui.refresh_browser();
+        });
     }
 
     /// Says once if PDFs are read without the full sandbox on this system.
@@ -624,11 +799,13 @@ impl WindowUi {
     /// The tab `id` was written to its file as `model`: there is nothing
     /// left to recover, and a copy kept for that would soon be older than
     /// the file.
-    fn note_saved(&self, id: Uuid, model: Document) {
+    fn note_saved(&self, id: Uuid, model: Document, seen: Stamp) {
         // One being written right now is dropped by the next autosave tick.
         let writing = self.autosave_busy.load(Ordering::SeqCst);
         self.with_tab(id, |t| {
             t.saved_snapshot = Some(model);
+            t.seen = Some(seen);
+            t.pending = None;
             if !writing {
                 t.autosaved_snapshot = None;
             }
@@ -652,9 +829,9 @@ impl WindowUi {
         let tabs = self.tabs.borrow();
         let tab = &tabs[idx];
         if idx == self.active_tab.get() {
-            self.canvas.differs_from(tab.saved_snapshot.as_ref())
+            self.canvas.differs_from(tab.clean())
         } else {
-            tab.saved_snapshot.as_ref() != Some(&tab.model)
+            tab.clean() != Some(&tab.model)
         }
     }
 
@@ -684,7 +861,7 @@ impl WindowUi {
     /// Writes `model` to `path` on a background thread, then calls
     /// `done` with the outcome back on the main thread; the window stays
     /// responsive meanwhile.
-    fn save_in_background(&self, model: Document, path: PathBuf, done: impl FnOnce(&WindowUi, anyhow::Result<()>) + 'static) {
+    fn save_in_background(&self, model: Document, path: PathBuf, done: impl FnOnce(&WindowUi, anyhow::Result<Stamp>) + 'static) {
         let ui = self.clone();
         glib::spawn_future_local(async move {
             let result = gio::spawn_blocking(move || storage::save(&model, &path))
@@ -700,9 +877,7 @@ impl WindowUi {
 
     /// Whether the active tab's document differs from its last loaded/saved snapshot.
     fn is_dirty(&self) -> bool {
-        let saved = self.tabs.borrow()[self.active_tab.get()]
-            .saved_snapshot
-            .clone();
+        let saved = self.tabs.borrow()[self.active_tab.get()].clean().cloned();
         match (self.canvas.document(), saved) {
             (Some(current), Some(saved)) => current != saved,
             (Some(_), None) => true,
@@ -823,12 +998,46 @@ impl WindowUi {
         let Some(model) = self.tab_document(id) else {
             return;
         };
-        self.save_in_background(model.clone(), path, move |ui, result| match result {
-            Ok(()) => {
-                ui.note_saved(id, model);
-                and_then(ui);
+        // What the file has from elsewhere goes along, or this would undo it.
+        let (base, seen, pending) = {
+            let tabs = self.tabs.borrow();
+            let tab = &tabs[idx];
+            match &tab.pending {
+                Some(p) => (Some(p.theirs.clone()), Some(p.seen), Some((p.base.clone(), p.theirs.clone(), p.kept_twice))),
+                None => (tab.saved_snapshot.clone(), tab.seen, None),
             }
-            Err(err) => show_error(&ui.window, &format!("{err:#}")),
+        };
+        let (ui, ours) = (self.clone(), model.clone());
+        glib::spawn_future_local(async move {
+            let saved = gio::spawn_blocking(move || {
+                let mut kept_twice = 0;
+                let whole = pending.map(|(base, theirs, before)| {
+                    let merged = merge(base.as_ref(), &ours, &theirs);
+                    kept_twice = before + merged.kept_twice;
+                    merged.doc
+                });
+                let mut saved = storage::save_merged(whole.as_ref().unwrap_or(&ours), &path, base.as_ref(), seen)?;
+                let written = saved.merged.take().map(|merged| {
+                    kept_twice += merged.kept_twice;
+                    merged.doc
+                });
+                anyhow::Ok((saved.stamp, written.or(whole).map(|doc| (doc, kept_twice))))
+            })
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("saving stopped unexpectedly")));
+            match saved {
+                Ok((seen, None)) => ui.note_saved(id, model, seen),
+                Ok((seen, Some((theirs, kept_twice)))) => {
+                    ui.note_saved(id, model.clone(), seen);
+                    ui.with_tab(id, |t| t.pending = Some(Pending { base: Some(model), theirs, seen, kept_twice }));
+                    ui.take_pending();
+                }
+                Err(err) => {
+                    show_error(&ui.window, &format!("{err:#}"));
+                    return;
+                }
+            }
+            and_then(&ui);
         });
     }
 
@@ -919,7 +1128,7 @@ impl WindowUi {
     pub(crate) fn create_note(&self, path: &Path) -> anyhow::Result<()> {
         let mut model = Document::new();
         model.insert_blank_page(0, A4.0, A4.1, Color::WHITE, self.canvas.blank_pattern(), self.canvas.pattern_spacing());
-        storage::save(&model, path)
+        storage::save(&model, path).map(drop)
     }
 
     /// Tells the user something went wrong, in a dialog.
@@ -1277,13 +1486,13 @@ impl WindowUi {
             self.switch_to_tab(idx);
             return;
         }
-        let Some(open) = self.read_path(path) else {
+        let Some((open, seen)) = self.read_path(path) else {
             return;
         };
         if force_new_tab || !self.active_tab_is_untouched() {
             self.new_tab();
         }
-        self.show_opened(open, path);
+        self.show_opened(open, seen, path);
     }
 
     /// Opens `path` in place of the active tab's document - or goes to the
@@ -1351,6 +1560,7 @@ impl WindowUi {
         // still named after its file.
         self.sync_title();
         self.sync_beside();
+        self.look_at_file();
     }
 
     /// The tab shown in the split view's reading half, if one is.
@@ -1470,11 +1680,11 @@ impl WindowUi {
         let opened = match self.tab_index_for_path(path) {
             Some(idx) => self.tab_id(idx),
             None => {
-                let Some(open) = self.read_path(path) else {
+                let Some((open, seen)) = self.read_path(path) else {
                     return;
                 };
                 self.new_tab();
-                self.show_opened(open, path);
+                self.show_opened(open, seen, path);
                 self.tab_id(self.active_tab.get())
             }
         };
@@ -1832,7 +2042,7 @@ impl WindowUi {
                 let model = if i == active { live.clone() } else { Some(tab.model.clone()) };
                 let Some(model) = model else { continue };
 
-                if tab.saved_snapshot.as_ref() == Some(&model) {
+                if tab.clean() == Some(&model) {
                     // Saved state on disk is current - a leftover autosave
                     // would only produce a bogus recovery prompt.
                     if tab.autosaved_snapshot.take().is_some() {
@@ -1847,6 +2057,7 @@ impl WindowUi {
                 let meta = AutosaveMeta {
                     original_path: tab.save_path.clone(),
                     label: tab.label.clone(),
+                    seen: tab.seen,
                 };
                 jobs.push((tab.autosave_id, model, meta));
             }
@@ -1883,7 +2094,7 @@ impl WindowUi {
     /// removes it.
     fn recover_autosave(&self, rec: &autosave::Recovered) {
         let open = match OpenDocument::from_inkpdf_path(&rec.file) {
-            Ok(open) => open,
+            Ok((open, _)) => open,
             Err(err) => {
                 show_error(
                     &self.window,
@@ -1905,6 +2116,8 @@ impl WindowUi {
         self.with_active_tab(|t| {
             t.save_path = rec.meta.original_path.clone();
             t.saved_snapshot = None; // recovered = unsaved by definition
+            t.seen = rec.meta.seen;
+            t.pending = None;
             t.autosave_id = rec.id;
             t.autosaved_snapshot = Some(model.clone());
         });
@@ -2114,6 +2327,7 @@ pub fn build(app: &adw::Application) -> WindowUi {
         fold_status: status.set_folded.clone(),
         messages: messages.clone(),
         message: Rc::default(),
+        looking: Rc::default(),
     };
     {
         let ui2 = ui.clone();
@@ -2286,6 +2500,21 @@ pub fn build(app: &adw::Application) -> WindowUi {
     // interval is set in the sidebar's Settings tab (0 = off).
     ui.arm_autosave();
 
+    // Other devices (or programs) may write to the open file as well.
+    {
+        let on_focus = ui.clone();
+        window.connect_is_active_notify(move |window| {
+            if window.is_active() {
+                on_focus.look_at_file();
+            }
+        });
+        let ui = ui.clone();
+        glib::timeout_add_seconds_local(LOOK_EVERY, move || {
+            ui.look_at_file();
+            glib::ControlFlow::Continue
+        });
+    }
+
     // Asks first if any tab has unsaved changes, then persists the current
     // tool defaults when the window actually closes. `confirmed` tracks
     // "user already said yes" across the second, re-triggered close
@@ -2426,6 +2655,7 @@ fn build_main_menu() -> gtk::MenuButton {
     list.append(&item("Export as PDF…", "win.export-pdf"));
     list.append(&line());
     list.append(&item("Insert PDF into this document…", "win.insert-pdf"));
+    list.append(&item("Merge another copy…", "win.merge-copy"));
     list.append(&line());
     // Night mode: on or off, a check mark shows which.
     let night = item("Night mode", "win.night");
@@ -2835,12 +3065,13 @@ pub(crate) fn insert_image_dialog(anchor: &gtk::Button, canvas: &Canvas) {
 fn register_actions(window: &adw::ApplicationWindow, ui: &WindowUi) {
     type Handler = Box<dyn Fn(&WindowUi)>;
     // Their keys come from the keymap (`apply_shortcuts`).
-    let actions: [(&str, Handler); 12] = [
+    let actions: [(&str, Handler); 13] = [
         ("open", Box::new(open_entry)),
         ("save", Box::new(|ui: &WindowUi| ui.save())),
         ("save-as", Box::new(save_dialog)),
         ("export-pdf", Box::new(export_pdf_dialog)),
         ("insert-pdf", Box::new(insert_pdf_dialog)),
+        ("merge-copy", Box::new(merge_copy_dialog)),
         ("settings", Box::new(|ui: &WindowUi| ui.show_settings())),
         ("find", Box::new(|ui: &WindowUi| ui.search_bar.open())),
         ("new-tab", Box::new(|ui: &WindowUi| if !ui.canvas.is_presenting() { ui.new_tab() })),
@@ -3166,6 +3397,24 @@ fn insert_pdf_dialog(ui: &WindowUi) {
     });
 }
 
+/// Asks for another copy of the active document, to bring its changes in.
+fn merge_copy_dialog(ui: &WindowUi) {
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some("inkpdf documents"));
+    filter.add_suffix(FILE_EXTENSION);
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&filter);
+    let dialog = gtk::FileDialog::builder().title("Merge another copy").filters(&filters).modal(true).build();
+    dialog.set_initial_folder(ui.folder_of(ui.active_tab.get()).as_ref());
+    let ui = ui.clone();
+    let parent = ui.window.clone();
+    dialog.open(Some(&parent), gio::Cancellable::NONE, move |result| {
+        if let Some(path) = result.ok().and_then(|file| file.path()) {
+            ui.merge_copy(&path);
+        }
+    });
+}
+
 /// Asks whether the pages of the PDF at `path` go above or below the page in
 /// view, then inserts them there.
 fn ask_insert_position(ui: &WindowUi, path: PathBuf) {
@@ -3222,14 +3471,14 @@ fn save_dialog_then(ui: &WindowUi, tab: Uuid, and_then: impl Fn(&WindowUi) + 'st
         once_replaceable(&ui, &path, FILE_EXTENSION, move |ui, path| {
             let saved = model.clone();
             ui.save_in_background(model, path.clone(), move |ui, result| match result {
-                Ok(()) => {
+                Ok(seen) => {
                     ui.with_tab(tab, |t| {
                         t.save_path = Some(path.clone());
                         t.label = file_label(&path);
                     });
                     ui.note_recent(&path, true);
                     ui.sync_title();
-                    ui.note_saved(tab, saved);
+                    ui.note_saved(tab, saved, seen);
                     and_then(ui);
                 }
                 Err(err) => show_error(&ui.window, &format!("{err:#}")),
@@ -3293,6 +3542,14 @@ fn export_pdf(ui: &WindowUi, path: PathBuf) {
             Err(err) => show_error(&ui.window, &format!("{err:#}")),
         }
     });
+}
+
+/// What is told when `count` things are in the document twice after merging.
+fn kept_twice_text(count: usize) -> String {
+    match count {
+        1 => "Something was changed in both: both versions are there now".to_string(),
+        n => format!("{n} things were changed in both: both versions are there now"),
+    }
 }
 
 /// What the question before closing says of the documents `names`.

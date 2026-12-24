@@ -11,6 +11,13 @@ All notable changes to inkpdf. The format follows
   (`\left(`...`\right)`), limits above and below sums and `\lim`, accents (`\hat`, `\vec`, ...),
   `\text`, `\mathbb` and other alphabets, `\binom`, `\sqrt[3]{x}`, `\boxed`, function names and
   many more symbols.
+- Documents can be shared between devices with Syncthing, Nextcloud, Dropbox and the like: a file
+  changed elsewhere while it is open here is noticed, and its changes are brought in - also into
+  unsaved work, and on saving, which used to overwrite them. If both changed the same thing, both
+  versions are kept. Copies such programs make of a file changed in two places are pointed out and
+  can be merged (also with "Merge another copy…" in the menu).
+- Saving a document with an embedded PDF leaves the PDF where it is in the file, so programs that
+  sync only what changed in a file have little to send. Older versions of inkpdf read such files.
 
 ### Changed
 - Long documents full of notes take far less memory: a step to undo keeps only the page it changed
