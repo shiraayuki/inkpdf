@@ -50,8 +50,8 @@ Website, with an install guide and FAQ: <https://shiraayuki.github.io/inkpdf/>
 
 **Read and present**
 
-- **Handwriting** — search in it, or turn it into a formula. It is read on your device, with
-  models downloaded only if you ask for them.
+- **Search handwriting** — it is read on your device, with a model downloaded only if you ask
+  for it.
 - **Search** and copy text, and the PDF's **table of contents** in the sidebar.
 - **Light and dark** themes, and a **night mode**: dark pages with light ink, for reading
   (exports stay as they are).
@@ -64,8 +64,8 @@ Website, with an install guide and FAQ: <https://shiraayuki.github.io/inkpdf/>
   via Landlock and seccomp on Linux, and via a job object and low integrity on Windows, so a
   malicious or malformed PDF can't do anything with the app's own privileges.
 - **Crash recovery** — unsaved work is saved in the background and offered back after a crash.
-- **No accounts, no telemetry.** The network is only used if you choose to download a handwriting
-  model.
+- **No accounts, no telemetry.** The network is only used if you choose to download the model that
+  reads handwriting.
 
 ## Install
 

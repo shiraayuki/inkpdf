@@ -1,7 +1,6 @@
-//! Reads handwriting: lines of text, to search in, and formulas, as LaTeX.
-//! All of it runs on this device. The two models it takes are downloaded
-//! only when they are asked for (see `Model`), each file checked against
-//! the sum it had when this version was made.
+//! Reads handwriting: lines of text, to search in. It runs on this device.
+//! The model it takes is downloaded only when it is asked for, and checked
+//! against the sum it had when this version was made.
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -17,15 +16,6 @@ use rten_tensor::{NdTensor, NdTensorView};
 /// A stroke's points, as the document holds them.
 pub type Ink = Arc<[(f64, f64)]>;
 
-/// What can be downloaded to read with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Model {
-    /// Lines of (German) text: DE·HTR v2, Apache-2.0.
-    Text,
-    /// Formulas: Pix2Text MFR 1.5, MIT.
-    Formula,
-}
-
 struct ModelFile {
     name: &'static str,
     url: &'static str,
@@ -33,73 +23,35 @@ struct ModelFile {
     sha256: &'static str,
 }
 
-impl Model {
-    fn files(self) -> &'static [ModelFile] {
-        match self {
-            Model::Text => &[ModelFile {
-                name: "de-htr-v2.onnx",
-                url: "https://huggingface.co/naeyn/de-htr-web-v2/resolve/6241c1ff0fd42725e0dc46fcd3217469cac851bb/model-fp32.onnx",
-                len: 40_259_857,
-                sha256: "68b46411b8236b44d0d98865909d217ef13b41f12db769993c67eeb8d6e8c45a",
-            }],
-            Model::Formula => &[
-                ModelFile {
-                    name: "mfr-1.5-tokenizer.json",
-                    url: "https://huggingface.co/breezedeus/pix2text-mfr-1.5/resolve/1cef9f0bdcd6a4c63df7de1311fb0894593340cc/tokenizer.json",
-                    len: 113_168,
-                    sha256: "4ffbeb2143e6a38324bb6111b7a8109530d38a076a8439aa5777535f0a32758a",
-                },
-                ModelFile {
-                    name: "mfr-1.5-decoder.onnx",
-                    url: "https://huggingface.co/breezedeus/pix2text-mfr-1.5/resolve/1cef9f0bdcd6a4c63df7de1311fb0894593340cc/decoder_model.onnx",
-                    len: 32_026_253,
-                    sha256: "917deb98e91a0453c5f234f58a0f32f9fb037de8527c7eb4ed394daf9e692f2a",
-                },
-                ModelFile {
-                    name: "mfr-1.5-encoder.onnx",
-                    url: "https://huggingface.co/breezedeus/pix2text-mfr-1.5/resolve/1cef9f0bdcd6a4c63df7de1311fb0894593340cc/encoder_model.onnx",
-                    len: 87_510_770,
-                    sha256: "080a3f660f08bc9ebcacdd96e34be6b6400f8c7e62d7cd0dd8251badc37f610b",
-                },
-            ],
-        }
-    }
+/// Reads lines of (German) text: DE·HTR v2, Apache-2.0.
+const MODEL: ModelFile = ModelFile {
+    name: "de-htr-v2.onnx",
+    url: "https://huggingface.co/naeyn/de-htr-web-v2/resolve/6241c1ff0fd42725e0dc46fcd3217469cac851bb/model-fp32.onnx",
+    len: 40_259_857,
+    sha256: "68b46411b8236b44d0d98865909d217ef13b41f12db769993c67eeb8d6e8c45a",
+};
 
-    /// The size of the download in bytes.
-    pub fn size(self) -> u64 {
-        self.files().iter().map(|f| f.len).sum()
-    }
+/// The size of the model in bytes.
+pub const MODEL_SIZE: u64 = MODEL.len;
 
-    /// Whether everything it takes is there.
-    pub fn is_installed(self) -> bool {
-        self.files().iter().all(|f| std::fs::metadata(path_of(f)).is_ok_and(|m| m.len() == f.len))
-    }
+/// Whether the model is there.
+pub fn is_installed() -> bool {
+    std::fs::metadata(path_of(&MODEL)).is_ok_and(|m| m.len() == MODEL.len)
+}
 
-    /// Deletes what was downloaded.
-    pub fn remove(self) -> std::io::Result<()> {
-        for file in self.files() {
-            match std::fs::remove_file(path_of(file)) {
-                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
-                _ => {}
-            }
-        }
-        Ok(())
+/// Deletes the model.
+pub fn remove_model() -> std::io::Result<()> {
+    match std::fs::remove_file(path_of(&MODEL)) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
     }
+}
 
-    /// Downloads what isn't there yet, keeping `done` at the number of
-    /// bytes that are, until `cancelled` is set.
-    pub fn download(self, done: &AtomicU64, cancelled: &AtomicBool) -> Result<()> {
-        std::fs::create_dir_all(models_dir()).context("making the folder for it")?;
-        let mut before = 0;
-        for file in self.files() {
-            if !std::fs::metadata(path_of(file)).is_ok_and(|m| m.len() == file.len) {
-                fetch(file, |len| done.store(before + len, Ordering::Relaxed), cancelled)?;
-            }
-            before += file.len;
-            done.store(before, Ordering::Relaxed);
-        }
-        Ok(())
-    }
+/// Downloads the model, keeping `done` at the number of bytes that are
+/// there, until `cancelled` is set.
+pub fn download_model(done: &AtomicU64, cancelled: &AtomicBool) -> Result<()> {
+    std::fs::create_dir_all(models_dir()).context("making the folder for it")?;
+    fetch(&MODEL, |len| done.store(len, Ordering::Relaxed), cancelled)
 }
 
 fn models_dir() -> PathBuf {
@@ -237,7 +189,7 @@ pub struct TextReader {
 
 impl TextReader {
     pub fn load() -> Result<Self> {
-        Ok(Self { model: load(&Model::Text.files()[0])? })
+        Ok(Self { model: load(&MODEL)? })
     }
 
     /// The lines of text in a page's `strokes`, from top to bottom.
@@ -500,98 +452,6 @@ pub fn find(chars: &[(char, f64, f64)], needle: &str) -> Vec<(usize, usize)> {
     places.into_iter().map(|(from, to)| (text[from].0, text[to].0)).collect()
 }
 
-// --- Formulas ----------------------------------------------------------
-
-/// The side of the (square) pictures the formula model takes.
-const FORMULA_SIDE: usize = 384;
-/// Longer formulas than this many pieces are cut off: it has lost its way.
-const FORMULA_LONGEST: usize = 300;
-/// The pieces that begin and end a formula.
-const BEGIN: i32 = 1;
-const END: i32 = 2;
-
-/// Reads formulas.
-pub struct FormulaReader {
-    encoder: rten::Model,
-    decoder: rten::Model,
-    pieces: Vec<String>,
-}
-
-impl FormulaReader {
-    pub fn load() -> Result<Self> {
-        let [tokenizer, decoder, encoder] = Model::Formula.files() else { unreachable!() };
-        let tokenizer: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path_of(tokenizer)).with_context(|| format!("loading {}", tokenizer.name))?)?;
-        let vocabulary = tokenizer["model"]["vocab"].as_object().context("no vocabulary")?;
-        let mut pieces = vec![String::new(); 2048];
-        for (piece, number) in vocabulary {
-            if let Some(slot) = number.as_u64().and_then(|n| pieces.get_mut(n as usize)) {
-                // How it writes a space.
-                *slot = piece.replace('Ġ', " ");
-            }
-        }
-        Ok(Self { encoder: load(encoder)?, decoder: load(decoder)?, pieces })
-    }
-
-    /// The formula written with `strokes`, as LaTeX.
-    pub fn read(&self, strokes: &[Ink]) -> Result<String> {
-        let pixels = formula_picture(&strokes.iter().collect::<Vec<_>>())?;
-        let input = NdTensor::from_fn([1, 3, FORMULA_SIDE, FORMULA_SIDE], |[_, _, y, x]| pixels[y * FORMULA_SIDE + x] * 2.0 - 1.0);
-        let seen: NdTensor<f32, 3> = self.encoder.run_one(input.view().into(), None)?.try_into()?;
-        let node = |name: &str| self.decoder.node_id(name).map_err(|err| anyhow::anyhow!("{err}"));
-        let (ids, states, logits) = (node("input_ids")?, node("encoder_hidden_states")?, node("logits")?);
-        let mut written = vec![BEGIN];
-        while written.len() <= FORMULA_LONGEST {
-            let so_far = NdTensor::from_data([1, written.len()], written.clone());
-            let [output] = self.decoder.run_n(vec![(ids, so_far.view().into()), (states, seen.view().into())], [logits], None)?;
-            let output: NdTensor<f32, 3> = output.try_into()?;
-            let next = likeliest(output.slice((0, output.size(1) - 1))).0 as i32;
-            if next == END {
-                break;
-            }
-            written.push(next);
-        }
-        let latex: String = written[1..].iter().filter_map(|&n| self.pieces.get(n as usize)).map(String::as_str).collect();
-        Ok(tidy(&latex))
-    }
-}
-
-/// The strokes as the formula model is best at reading them: fairly bold,
-/// and with room above and below a long one, which is squeezed into a
-/// square otherwise beyond recognition.
-fn formula_picture(strokes: &[&Ink]) -> Result<Vec<f32>> {
-    let (left, top, right, bottom) = bounds(strokes.iter().flat_map(|s| s.iter()));
-    let unit = (right - left).max(3.0 * (bottom - top)).max(1.0) / 450.0;
-    let room = 10.0 * unit;
-    let width = right - left + 2.0 * room;
-    let height = (bottom - top).max((right - left) / 3.0) + 2.0 * room;
-    let (x, y) = (FORMULA_SIDE as f64 / width, FORMULA_SIDE as f64 / height);
-    let matrix = cairo::Matrix::new(x, 0.0, 0.0, y, (room - left) * x, (height / 2.0 - (top + bottom) / 2.0) * y);
-    picture(strokes, (FORMULA_SIDE, FORMULA_SIDE), matrix, 4.0 * unit)
-}
-
-/// The model's LaTeX without the spaces it puts around everything: `\frac { 1 } { x }` becomes `\frac{1}{x}`.
-fn tidy(latex: &str) -> String {
-    let mut tidy = String::new();
-    let mut chars = latex.trim().chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != ' ' {
-            tidy.push(ch);
-            continue;
-        }
-        while chars.peek() == Some(&' ') {
-            chars.next();
-        }
-        // It ends a command's name, and `\ ` is a space.
-        let name = tidy.rsplit(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default().len();
-        let is_command = tidy[..tidy.len() - name].ends_with('\\');
-        if is_command && (name == 0 || chars.peek().is_some_and(char::is_ascii_alphabetic)) {
-            tidy.push(' ');
-        }
-    }
-    tidy
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,23 +515,8 @@ mod tests {
         assert_eq!(find(&[], "wort"), []);
     }
 
-    #[test]
-    fn latex_is_tidied() {
-        assert_eq!(tidy(r"\frac { d L } { d t } = - k _ { 1 } L"), r"\frac{dL}{dt}=-k_{1}L");
-        assert_eq!(tidy(r" \alpha x + \sin \theta \ a"), r"\alpha x+\sin\theta\ a");
-    }
-
-    #[test]
-    fn a_picture_fills_its_frame() {
-        let pixels = formula_picture(&[&letter(100.0, 200.0), &letter(140.0, 200.0)]).unwrap();
-        assert_eq!(pixels.len(), FORMULA_SIDE * FORMULA_SIDE);
-        let dark: Vec<usize> = (0..pixels.len()).filter(|&i| pixels[i] < 0.5).map(|i| i % FORMULA_SIDE).collect();
-        assert!(dark.iter().min().unwrap() < &20 && dark.iter().max().unwrap() > &(FORMULA_SIDE - 20));
-        assert!(pixels[..FORMULA_SIDE].iter().all(|&p| p == 1.0));
-    }
-
     /// Reads the strokes in the JSON file `INKPDF_TEST_INK` (a list of
-    /// `[name, kind, strokes]`), downloading the models if need be, and
+    /// `[name, strokes]`), downloading the model if need be, and
     /// prints what it says.
     #[test]
     fn real_handwriting_is_read() {
@@ -679,24 +524,18 @@ mod tests {
             eprintln!("INKPDF_TEST_INK not set - skipping");
             return;
         };
-        let samples: Vec<(String, String, Vec<Vec<(f64, f64)>>)> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        for model in [Model::Text, Model::Formula] {
-            let done = AtomicU64::new(0);
-            model.download(&done, &AtomicBool::new(false)).unwrap();
-            assert!(model.is_installed() && done.into_inner() == model.size());
+        let samples: Vec<(String, Vec<Vec<(f64, f64)>>)> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        if !is_installed() {
+            download_model(&AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
         }
-        let (text, formula) = (TextReader::load().unwrap(), FormulaReader::load().unwrap());
+        let text = TextReader::load().unwrap();
         // The words on each page, to see how many of them are found.
         let words: std::collections::BTreeMap<String, Vec<String>> = std::env::var("INKPDF_TEST_WORDS")
             .map(|path| serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap())
             .unwrap_or_default();
-        for (name, kind, strokes) in samples {
+        for (name, strokes) in samples {
             let ink: Vec<Ink> = strokes.into_iter().map(Ink::from).collect();
             let start = std::time::Instant::now();
-            if kind == "formula" {
-                println!("{name}\t{}\t{:?}", formula.read(&ink).unwrap(), start.elapsed());
-                continue;
-            }
             let lines = text.read(&ink).unwrap();
             let is_there = |word: &&String| lines.iter().any(|line| !find(&line.chars, word).is_empty());
             for (page, words) in &words {

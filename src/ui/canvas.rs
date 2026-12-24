@@ -713,14 +713,6 @@ impl Search {
     }
 }
 
-/// Pen strokes picked to be read as a formula (see `Canvas::selected_ink`).
-pub struct SelectedInk {
-    /// The page's id.
-    page: Uuid,
-    ids: Vec<Uuid>,
-    pub ink: Vec<Ink>,
-}
-
 /// The points of `annotation` if it was written with the pen; the
 /// highlighter's strokes can be seen through.
 fn is_ink(annotation: &Annotation) -> Option<&Ink> {
@@ -5654,7 +5646,7 @@ impl Canvas {
             st.searches += 1;
             let id = st.searches;
             let todo: Vec<usize> = (from.min(pages)..pages).chain(0..from.min(pages)).rev().collect();
-            let ink_todo = if handwriting::Model::Text.is_installed() { todo.clone() } else { Vec::new() };
+            let ink_todo = if handwriting::is_installed() { todo.clone() } else { Vec::new() };
             let needle = fold_query(query).into();
             st.search = Some(Search { query: query.to_string(), needle, hits: Vec::new(), current: 0, todo, ink_todo, reveal, id });
             id
@@ -5801,56 +5793,6 @@ impl Canvas {
     pub fn has_handwriting(&self) -> bool {
         let st = self.state.borrow();
         st.doc.as_ref().is_some_and(|doc| doc.pages.iter().any(|page| page.annotations.iter().any(|a| is_ink(a).is_some())))
-    }
-
-    /// The pen strokes among what is selected, to read a formula in them.
-    pub fn selected_ink(&self) -> Option<SelectedInk> {
-        let (page, marks) = self.selected_marks()?;
-        let page = self.state.borrow().doc.as_ref()?.pages.get(page)?.id;
-        let (ids, ink): (Vec<Uuid>, Vec<Ink>) = marks.iter().filter_map(|a| Some((a.id, is_ink(a)?.clone()))).unzip();
-        (!ids.is_empty()).then_some(SelectedInk { page, ids, ink })
-    }
-
-    /// Puts the formula `latex` in place of the strokes `of`, as high or
-    /// wide as they were, as one undo step. Returns `false` if they aren't
-    /// all there any more.
-    pub fn replace_with_formula(&self, of: &SelectedInk, latex: &str) -> bool {
-        self.commit_editing();
-        self.settle_drag();
-        let is_of = |a: &Annotation| of.ids.contains(&a.id);
-        let found = {
-            let st = self.state.borrow();
-            let pages = st.doc.as_ref().map_or(&[][..], |d| &d.pages);
-            pages.iter().position(|p| p.id == of.page).filter(|&i| pages[i].annotations.iter().filter(|a| is_of(a)).count() == of.ids.len())
-        };
-        let Some(index) = found else {
-            return false;
-        };
-        let points = || of.ink.iter().flat_map(|s| s.iter());
-        let edge = |of: fn(&(f64, f64)) -> f64, pick: fn(f64, f64) -> f64| points().map(of).reduce(pick).unwrap_or(0.0);
-        let (left, right) = (edge(|p| p.0, f64::min), edge(|p| p.0, f64::max));
-        let (top, bottom) = (edge(|p| p.1, f64::min), edge(|p| p.1, f64::max));
-        let (width, height) = measure_latex(10.0, latex);
-        let size = (10.0 * ((bottom - top) / height).min((right - left) / width)).clamp(10.0, 60.0);
-        let y = (top + bottom - height * size / 10.0) / 2.0;
-        self.record_change();
-        {
-            let mut st = self.state.borrow_mut();
-            let Some(page) = st.doc.as_mut().and_then(|d| d.pages.get_mut(index)) else {
-                return false;
-            };
-            let first = page.annotations.iter().position(is_of).unwrap_or(0);
-            let layer = page.annotations[first].layer;
-            page.annotations.retain(|a| !is_of(a));
-            let kind = AnnotationKind::Latex(LatexAnnotation { x: left, y: y.max(0.0), size, source: latex.to_string() });
-            let id = Uuid::new_v4();
-            page.annotations.insert(first, Annotation { id, layer, kind });
-            st.selected = None;
-            st.lasso_selected = (st.tool == Tool::Lasso).then(|| (index, vec![id]));
-            st.cache.remove(&index);
-        }
-        self.area.queue_draw();
-        true
     }
 
     /// How much of the document the search has looked through, in percent,

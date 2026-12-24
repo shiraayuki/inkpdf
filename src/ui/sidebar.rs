@@ -13,7 +13,7 @@ use gtk::cairo;
 use adw::prelude::*;
 
 use crate::engine::document::{Layer, PagePattern, SharedPage};
-use crate::engine::handwriting::Model;
+use crate::engine::handwriting;
 use crate::ui::canvas::{Canvas, ContentsEntry, Relative, draw_page_pattern};
 use crate::ui::file_browser::FileBrowser;
 use crate::ui::flare_layout::FlareLayout;
@@ -850,34 +850,28 @@ impl SettingsTab {
         pen.add(&grow);
         page.add(&pen);
 
-        // --- Handwriting: what is downloaded to read it with.
-        let handwriting = adw::PreferencesGroup::builder().title("Handwriting").build();
-        for (model, title) in [(Model::Text, "Search handwriting"), (Model::Formula, "Handwriting to formulas")] {
-            let row = adw::ActionRow::builder().title(title).build();
-            row.set_subtitle(&format!("{} MB, read on this device", model.size() / 1_000_000));
-            let button = text_button("Download");
-            button.set_valign(gtk::Align::Center);
-            row.add_suffix(&button);
-            handwriting.add(&row);
-            let show = {
-                let (ui, button) = (ui.clone(), button.clone());
-                move || {
-                    button.set_label(if model.is_installed() { "Remove" } else { "Download" });
-                    button.set_sensitive(!ui.is_downloading(model));
-                }
-            };
-            show();
-            ui.connect_models_changed(show);
+        // --- Handwriting: the model it is read with.
+        let handwriting_group = adw::PreferencesGroup::builder().title("Handwriting").build();
+        let row = adw::ActionRow::builder().title("Search handwriting").build();
+        row.set_subtitle(&format!("{} MB, read on this device", handwriting::MODEL_SIZE / 1_000_000));
+        let button = text_button("Download");
+        button.set_valign(gtk::Align::Center);
+        row.add_suffix(&button);
+        handwriting_group.add(&row);
+        let show = {
+            let (ui, button) = (ui.clone(), button.clone());
+            move || {
+                button.set_label(if handwriting::is_installed() { "Remove" } else { "Download" });
+                button.set_sensitive(!ui.is_downloading());
+            }
+        };
+        show();
+        ui.connect_model_changed(show);
+        {
             let ui = ui.clone();
-            button.connect_clicked(move |_| {
-                if model.is_installed() {
-                    ui.remove_model(model);
-                } else {
-                    ui.offer_model(model, |_| {});
-                }
-            });
+            button.connect_clicked(move |_| if handwriting::is_installed() { ui.remove_model() } else { ui.offer_model() });
         }
-        page.add(&handwriting);
+        page.add(&handwriting_group);
 
         // --- Selection
         let selection = adw::PreferencesGroup::builder().title("Selection").build();
