@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -17,15 +17,22 @@ const MAGIC: &[u8; 8] = b"INKPDF\x00\x02";
 
 /// Writes a document to `path` (`.inkpdf`): see `to_bytes`. Written to a
 /// temporary file beside it first and then renamed over it, so a crash
-/// or a full disk mid-save never leaves a broken file behind.
+/// or a full disk mid-save never leaves a broken file behind. A link is
+/// followed to the file it leads to, and that keeps who may read it.
 pub fn save(doc: &Document, path: &Path) -> Result<()> {
+    let path = &link_target(path);
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_file_name(format!(".{name}.{}-{n}.tmp", std::process::id()));
     let written = (|| -> Result<()> {
-        let mut file = File::create(&temp).with_context(|| format!("creating {}", temp.display()))?;
+        let kept = std::fs::metadata(path).ok().map(|m| m.permissions());
+        let mut file = create_temp(&temp, kept.is_some()).with_context(|| format!("creating {}", temp.display()))?;
         write_to(doc, &mut file)?;
+        if let Some(kept) = kept {
+            // Some file systems (FAT) have none to set.
+            file.set_permissions(kept).ok();
+        }
         file.sync_all().context("writing document")?;
         std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))
     })();
@@ -33,6 +40,34 @@ pub fn save(doc: &Document, path: &Path) -> Result<()> {
         std::fs::remove_file(&temp).ok();
     }
     written
+}
+
+/// Where `path` leads if it is a link, also to a file that isn't there
+/// (yet); else `path` itself.
+fn link_target(path: &Path) -> PathBuf {
+    let mut target = path.to_path_buf();
+    // As many links in a row as Linux follows.
+    for _ in 0..40 {
+        match std::fs::read_link(&target) {
+            Ok(next) => target = target.parent().unwrap_or(Path::new("")).join(next),
+            Err(_) => return target,
+        }
+    }
+    path.to_path_buf()
+}
+
+/// A new file to write to; `private` if only its owner may read it until
+/// it gets the permissions of the one it replaces.
+fn create_temp(path: &Path, private: bool) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    options.open(path)
 }
 
 /// A document as `.inkpdf` bytes: see `write_to`.
@@ -196,6 +231,30 @@ mod tests {
         std::fs::remove_file(&path).ok();
 
         assert_eq!(doc, loaded);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_links_and_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("inkpdf-links-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        let file = dir.join("real/notes.inkpdf");
+        let link = dir.join("link.inkpdf");
+        symlink("real/notes.inkpdf", &link).unwrap();
+
+        // The link leads nowhere yet: the file is made where it points.
+        save(&Document::new(), &link).unwrap();
+        assert!(link.is_symlink() && !file.is_symlink());
+        assert_eq!(load(&file).unwrap(), Document::new());
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        save(&sample(), &link).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(load(&file).unwrap().pages.len(), 2);
+        assert_eq!(std::fs::read_dir(dir.join("real")).unwrap().count(), 1, "no temporary file is left");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

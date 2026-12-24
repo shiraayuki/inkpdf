@@ -35,6 +35,8 @@ All notable changes to inkpdf. The format follows
   front.
 - Undoing leaves nothing selected that is no longer there.
 - Text typed past the bottom of a page moves up instead of being cut off.
+- Saving through a link writes the file it leads to instead of replacing the link, and a file only
+  you may read stays that way.
 
 ## [0.3.0] - 2026-12-22
 

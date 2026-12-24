@@ -40,6 +40,9 @@ fn meta_path(dir: &Path, id: Uuid) -> PathBuf {
 /// mid-write can never corrupt the previous snapshot.
 pub fn write(dir: &Path, id: Uuid, doc: &Document, meta: &AutosaveMeta) -> Result<()> {
     std::fs::create_dir_all(dir)?;
+    // They may be of documents that only their owner may read.
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).ok();
 
     let tmp = dir.join(format!("{id}.inkpdf.tmp"));
     storage::save(doc, &tmp)?;
