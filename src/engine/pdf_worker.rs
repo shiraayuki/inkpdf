@@ -105,7 +105,7 @@ pub fn spawn_export_worker(doc: &Document, path: &Path) -> Result<()> {
 /// normally - exits once the parent closes its end of the pipe (the tab
 /// closed, or the app quit).
 pub fn run_render_worker() -> ! {
-    sandbox::apply();
+    let unprotected = sandbox::apply().err();
 
     let mut stdin = stdin().lock();
     // Rust's stdout writes out at every newline - in a page's pixels, every
@@ -128,7 +128,7 @@ pub fn run_render_worker() -> ! {
                             (0..n).map(|i| d.page(i as i32).map(|p| p.size()).unwrap_or((595.0, 842.0))).collect();
                         doc = Some(d);
                         has_type3 = None;
-                        RenderResponse::Loaded { page_sizes }
+                        RenderResponse::Loaded { page_sizes, unprotected: unprotected.clone() }
                     }
                     Err(e) => RenderResponse::Error(format!("could not open PDF: {e}")),
                 };
@@ -425,7 +425,9 @@ fn render_to_memory(
 /// it, decoded), replies, and exits.
 pub fn run_export_worker(dest: PathBuf) -> ! {
     let file = std::fs::File::create(&dest).with_context(|| format!("could not write {}", dest.display()));
-    sandbox::apply();
+    if let Err(missing) = sandbox::apply() {
+        eprintln!("[pdf worker] exporting without the full sandbox: {missing}");
+    }
 
     let result: Result<()> = (|| {
         let file = file?;
@@ -554,7 +556,7 @@ mod tests {
     /// a real subprocess (applying Landlock/seccomp in this test process
     /// itself would permanently restrict every other test sharing it).
     #[test]
-    fn sandbox_blocks_write_and_exec_but_not_read() {
+    fn sandbox_blocks_all_but_reading_what_the_system_brings() {
         let output = Command::new(worker_exe_path())
             .arg(SANDBOX_SELFTEST_ARG)
             .output()
@@ -563,6 +565,13 @@ mod tests {
 
         assert!(stdout.contains("write: blocked"), "sandbox should block writing outside granted dirs: {stdout}");
         assert!(stdout.contains("exec: blocked"), "sandbox should block executing new processes: {stdout}");
-        assert!(stdout.contains("read: allowed"), "sandbox should still allow plain reads: {stdout}");
+        assert!(stdout.contains("read: allowed"), "sandbox should still allow reading the system's files: {stdout}");
+        assert!(stdout.contains("sandbox: applied"), "{stdout}");
+        if cfg!(target_os = "linux") {
+            assert!(stdout.contains("private: blocked"), "sandbox should block reading the user's files: {stdout}");
+            assert!(stdout.contains("network: blocked"), "sandbox should block the network: {stdout}");
+        }
+        let private = stdout.lines().find_map(|l| l.strip_prefix("private file: ")).expect("where the file is");
+        std::fs::remove_file(private).ok();
     }
 }

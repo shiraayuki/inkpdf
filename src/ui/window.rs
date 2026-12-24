@@ -596,6 +596,29 @@ impl WindowUi {
         self.canvas.set_open_document(open);
         self.show_title(Some(path));
         self.note_recent(path, true);
+        self.warn_if_unprotected();
+    }
+
+    /// Says once if PDFs are read without the full sandbox on this system.
+    fn warn_if_unprotected(&self) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        let Some(missing) = crate::engine::pdf::unprotected() else {
+            return;
+        };
+        if SAID.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.tell("PDFs are opened with less protection on this system", "Details", move |ui| {
+            let dialog = gtk::AlertDialog::builder()
+                .message("Less protection from malicious PDFs")
+                .detail(format!(
+                    "inkpdf reads PDFs in a separate program part that is shut off from your files. \
+                     Not all of that could be set up here: {missing}.\n\nOpen only PDFs you trust."
+                ))
+                .modal(true)
+                .build();
+            dialog.show(Some(&ui.window));
+        });
     }
 
     /// The tab `id` was written to its file as `model`: there is nothing

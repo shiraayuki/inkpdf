@@ -26,14 +26,11 @@ use windows_sys::Win32::System::SystemServices::{SE_GROUP_INTEGRITY, SECURITY_MA
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::core::BOOL;
 
-/// Applies both layers.
-pub fn apply() {
-    if let Err(e) = confine_to_job() {
-        eprintln!("[pdf worker] job limits not applied, continuing without them: {e}");
-    }
-    if let Err(e) = lower_integrity() {
-        eprintln!("[pdf worker] integrity not lowered, continuing without it: {e}");
-    }
+/// Applies both layers; says what is missing if one can't be.
+pub fn apply() -> Result<(), String> {
+    let job = confine_to_job().map_err(|e| format!("starting programs is not restricted ({e})"));
+    let integrity = lower_integrity().map_err(|e| format!("writing files is not restricted ({e})"));
+    job.and(integrity)
 }
 
 /// A Windows call's outcome as a `Result`.

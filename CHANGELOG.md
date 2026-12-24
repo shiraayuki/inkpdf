@@ -51,6 +51,11 @@ All notable changes to inkpdf. The format follows
   in the document's folder.
 - A broken or malicious .inkpdf file can no longer hang inkpdf with ruling lines no distance apart,
   and pictures that claim to be enormous aren't decoded.
+- On Linux, the separate program part that reads PDFs can no longer read your files or reach the
+  network, so that a malicious PDF which takes it over finds nothing to steal. If the system can't
+  shut it off, inkpdf says so.
+- A PDF that hangs or crashes that part no longer hangs or closes inkpdf, and a document made of
+  very many PDFs no longer starts a process for each.
 
 ## [0.3.0] - 2026-12-22
 

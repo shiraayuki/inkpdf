@@ -40,7 +40,13 @@ pub struct OutlineEntry {
 
 #[derive(Serialize, Deserialize)]
 pub enum RenderResponse {
-    Loaded { page_sizes: Vec<(f64, f64)> },
+    /// `unprotected`: what of the sandbox could not be set up, if anything
+    /// (see `engine::sandbox`).
+    Loaded {
+        page_sizes: Vec<(f64, f64)>,
+        #[serde(default)]
+        unprotected: Option<String>,
+    },
     /// Premultiplied ARGB32 pixels, `stride` bytes per row (matches
     /// `cairo::Format::ARgb32`/`ImageSurface::stride`): in the shared
     /// memory handed over just before this message (see `engine::ipc`), or
@@ -88,6 +94,10 @@ pub enum ExportResponse {
 /// unbounded amount of memory just by claiming a huge length.
 const MAX_MESSAGE_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// The longest header the app takes from a render worker: a page's text
+/// with a box for each letter is the longest there is.
+const MAX_REPLY_HEADER: u64 = 128 * 1024 * 1024;
+
 /// Writes `header` (JSON) then `blob` (raw bytes), each length-prefixed.
 pub fn write_message<H: Serialize, W: Write>(w: &mut W, header: &H, blob: &[u8]) -> Result<()> {
     let json = serde_json::to_vec(header).context("serializing worker message header")?;
@@ -101,10 +111,20 @@ pub fn write_message<H: Serialize, W: Write>(w: &mut W, header: &H, blob: &[u8])
 
 /// Reads back a `(header, blob)` pair written by `write_message`.
 pub fn read_message<H: for<'de> Deserialize<'de>, R: Read>(r: &mut R) -> Result<(H, Vec<u8>)> {
+    read_capped(r, MAX_MESSAGE_BYTES, MAX_MESSAGE_BYTES)
+}
+
+/// `read_message` for what a worker answers the app: with at most
+/// `max_blob` raw bytes.
+pub fn read_reply<H: for<'de> Deserialize<'de>, R: Read>(r: &mut R, max_blob: u64) -> Result<(H, Vec<u8>)> {
+    read_capped(r, MAX_REPLY_HEADER, max_blob)
+}
+
+fn read_capped<H: for<'de> Deserialize<'de>, R: Read>(r: &mut R, max_header: u64, max_blob: u64) -> Result<(H, Vec<u8>)> {
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf).context("reading worker message header length")?;
     let header_len = u32::from_le_bytes(len_buf) as u64;
-    if header_len > MAX_MESSAGE_BYTES {
+    if header_len > max_header {
         bail!("worker message header implausibly large ({header_len} bytes)");
     }
     let mut header_buf = vec![0u8; header_len as usize];
@@ -114,7 +134,7 @@ pub fn read_message<H: for<'de> Deserialize<'de>, R: Read>(r: &mut R) -> Result<
     let mut blob_len_buf = [0u8; 8];
     r.read_exact(&mut blob_len_buf).context("reading worker message blob length")?;
     let blob_len = u64::from_le_bytes(blob_len_buf);
-    if blob_len > MAX_MESSAGE_BYTES {
+    if blob_len > max_blob {
         bail!("worker message blob exceeds the size cap ({blob_len} bytes)");
     }
     let mut blob = vec![0u8; blob_len as usize];

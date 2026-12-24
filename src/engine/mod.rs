@@ -114,8 +114,8 @@ mod tests {
         assert_eq!(reopened.model.pages.len(), 3);
         let pdf = reopened.pdf.expect("renderers rebuilt from the embedded bytes");
         assert_eq!(pdf.n_sources(), 2);
-        assert_eq!(pdf.source_page_sizes(0), &[(200.0, 300.0)]);
-        assert_eq!(pdf.source_page_sizes(1), &[(400.0, 100.0), (400.0, 120.0)]);
+        assert_eq!(pdf.source_page_sizes(0)[..], [(200.0, 300.0)]);
+        assert_eq!(pdf.source_page_sizes(1)[..], [(400.0, 100.0), (400.0, 120.0)]);
         // A page of the inserted PDF renders through its own renderer.
         assert!(pdf.render_page_argb(1, 1, 400, 120, 1.0).is_ok());
     }
