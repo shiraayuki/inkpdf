@@ -46,6 +46,7 @@ impl OpenDocument {
                     margins: document::Margins::default(),
                     annotations: Vec::new(),
                 }
+                .into()
             })
             .collect();
 

@@ -17,7 +17,7 @@ use crate::engine::OpenDocument;
 use crate::engine::document::{
     A4, Annotation, AnnotationKind, Color, DEFAULT_PATTERN_SPACING, Document, ImageAnnotation, Layer, Margins,
     layer_editable, layer_rank, painted,
-    FillChange, LatexAnnotation, MarkdownAnnotation, Page, PageKind, PagePattern, PdfSource, ShapeAnnotation, ShapeFill,
+    FillChange, LatexAnnotation, MarkdownAnnotation, Page, PageKind, SharedPage, PagePattern, PdfSource, ShapeAnnotation, ShapeFill,
     LineStyle, ShapeKind, StrokeAnnotation, TextAnnotation, TextRun, TextStyle,
 };
 use crate::engine::storage;
@@ -549,7 +549,7 @@ enum Draw {
     },
     /// Erasing: `baseline` is the page snapshot before this drag, recorded on commit
     /// if anything was actually removed.
-    Erase { baseline: Vec<Page>, changed: bool },
+    Erase { baseline: Vec<SharedPage>, changed: bool },
 }
 
 /// Max snapshots kept per direction (older ones are dropped).
@@ -560,8 +560,8 @@ const HISTORY_LIMIT: usize = 100;
 /// cheap even for large documents.
 #[derive(Default)]
 struct History {
-    undo: Vec<Vec<Page>>,
-    redo: Vec<Vec<Page>>,
+    undo: Vec<Vec<SharedPage>>,
+    redo: Vec<Vec<SharedPage>>,
     slide: Slide,
 }
 
@@ -579,7 +579,7 @@ enum Slide {
 
 impl History {
     /// Records `snapshot` as a new undo point and invalidates the redo stack.
-    fn record(&mut self, snapshot: Vec<Page>) {
+    fn record(&mut self, snapshot: Vec<SharedPage>) {
         self.slide = Slide::None;
         self.undo.push(snapshot);
         if self.undo.len() > HISTORY_LIMIT {
@@ -590,7 +590,7 @@ impl History {
 
     /// Records `snapshot` for a change made with a slider, unless this is
     /// a further one of the same slide.
-    fn record_slide(&mut self, snapshot: Vec<Page>) {
+    fn record_slide(&mut self, snapshot: Vec<SharedPage>) {
         match self.slide {
             Slide::Recorded => {}
             Slide::Pressed => {
@@ -611,11 +611,11 @@ impl History {
 
     /// The pages a step (redo if `forward`, else undo) just left: the top
     /// of the opposite stack.
-    fn peek_opposite(&self, forward: bool) -> Option<&Vec<Page>> {
+    fn peek_opposite(&self, forward: bool) -> Option<&Vec<SharedPage>> {
         if forward { &self.undo } else { &self.redo }.last()
     }
 
-    fn step(&mut self, current: Vec<Page>, forward: bool) -> Option<Vec<Page>> {
+    fn step(&mut self, current: Vec<SharedPage>, forward: bool) -> Option<Vec<SharedPage>> {
         let (from, to) = if forward {
             (&mut self.redo, &mut self.undo)
         } else {
@@ -868,7 +868,7 @@ struct EdgeDrag {
     bottom: bool,
     start: Margins,
     least: (f64, f64),
-    before: Vec<Page>,
+    before: Vec<SharedPage>,
 }
 
 /// How far past a page's right or bottom edge a press grabs it (pixels).
@@ -1139,7 +1139,7 @@ struct State {
     history: History,
     /// Page snapshot taken when the current edit session began, so the whole
     /// session (typing + styling) collapses into one undo entry on commit.
-    edit_baseline: Option<Vec<Page>>,
+    edit_baseline: Option<Vec<SharedPage>>,
     /// The active tool (drives drawing, erasing, and the cursor).
     tool: Tool,
     /// In-progress pen stroke / shape / erase gesture.
@@ -2041,7 +2041,8 @@ impl Canvas {
         if let (Some(op), Some(doc)) = (st.crop.as_ref(), st.doc.as_ref()) {
             let mut whole = doc.clone();
             if let Some(page) = whole.pages.get_mut(op.page) {
-                page.annotations.insert(op.index.min(page.annotations.len()), op.annotation.clone());
+                let at = op.index.min(page.annotations.len());
+                page.annotations.insert(at, op.annotation.clone());
             }
             return other != Some(&whole);
         }
@@ -2668,8 +2669,9 @@ impl Canvas {
             let has_marks = doc.pages.iter().flat_map(|p| &p.annotations).any(|a| layer_rank(&doc.layers, a.layer) == rank);
             let snapshot = has_marks.then(|| doc.pages.clone());
             let layers = doc.layers.clone();
-            for page in &mut doc.pages {
-                page.annotations.retain(|a| layer_rank(&layers, a.layer) != rank);
+            let on_layer = |a: &Annotation| layer_rank(&layers, a.layer) == rank;
+            for page in doc.pages.iter_mut().filter(|p| p.annotations.iter().any(on_layer)) {
+                page.annotations.retain(|a| !on_layer(a));
             }
             doc.layers.retain(|l| l.id != id);
             if let Some(snapshot) = snapshot {
@@ -3760,10 +3762,8 @@ impl Canvas {
             f(&mut state.blank_pattern, &mut state.blank_pattern_spacing);
             if is_blank {
                 let (pattern, spacing) = (st.blank_pattern, st.blank_pattern_spacing);
-                if let Some(Page {
-                    kind: PageKind::Blank { pattern: p, pattern_spacing: s, .. },
-                    ..
-                }) = st.doc.as_mut().and_then(|d| d.pages.get_mut(idx))
+                if let Some(page) = st.doc.as_mut().and_then(|d| d.pages.get_mut(idx))
+                    && let PageKind::Blank { pattern: p, pattern_spacing: s, .. } = &mut page.kind
                 {
                     *p = pattern;
                     *s = spacing;
@@ -3787,7 +3787,7 @@ impl Canvas {
             state.blank_pattern = pattern;
             state.blank_pattern_spacing = spacing;
             if let Some(doc) = state.doc.as_mut() {
-                for page in &mut doc.pages {
+                for page in doc.pages.iter_mut().filter(|p| matches!(p.kind, PageKind::Blank { .. })) {
                     if let PageKind::Blank { pattern: p, pattern_spacing: s, .. } = &mut page.kind {
                         *p = pattern;
                         *s = spacing;
@@ -4139,7 +4139,8 @@ impl Canvas {
             _ => {
                 let mut st = self.state.borrow_mut();
                 if let Some(p) = st.doc.as_mut().and_then(|d| d.pages.get_mut(page)) {
-                    p.annotations.insert(index.min(p.annotations.len()), annotation);
+                    let at = index.min(p.annotations.len());
+                    p.annotations.insert(at, annotation);
                 }
                 return;
             }
@@ -5455,7 +5456,7 @@ impl Canvas {
             let doc = st.doc.as_ref()?;
             let page = doc.pages.get(index)?;
             // The text of the page with picked-out text stays.
-            let keep = st.pdf_selection.and_then(|s| doc.pages.get(s.page)).and_then(text_key);
+            let keep = st.pdf_selection.and_then(|s| doc.pages.get(s.page)).and_then(|p| text_key(p));
             (text_key(page)?, page.background_rect(), keep)
         };
         if let Some(text) = self.state.borrow_mut().page_texts.get(&key) {
@@ -5572,7 +5573,7 @@ impl Canvas {
     fn hits_on_page(&self, index: usize, needle: &str) -> Vec<Vec<Rect>> {
         let key = {
             let st = self.state.borrow();
-            st.doc.as_ref().and_then(|d| d.pages.get(index)).and_then(text_key)
+            st.doc.as_ref().and_then(|d| d.pages.get(index)).and_then(|p| text_key(p))
         };
         let Some((source, page_index, ..)) = key else {
             return Vec::new();
@@ -5924,7 +5925,8 @@ impl Canvas {
         let put_back = |canvas: &Self, annotation: Annotation| {
             let mut st = canvas.state.borrow_mut();
             if let Some(p) = st.doc.as_mut().and_then(|d| d.pages.get_mut(page)) {
-                p.annotations.insert(index.min(p.annotations.len()), annotation);
+                let at = index.min(p.annotations.len());
+                p.annotations.insert(at, annotation);
             }
         };
         put_back(self, annotation);
@@ -6116,12 +6118,12 @@ impl Canvas {
     }
 
     /// Copy of page `index` as it is right now (for change detection).
-    pub fn page_snapshot(&self, index: usize) -> Option<Page> {
+    pub fn page_snapshot(&self, index: usize) -> Option<SharedPage> {
         self.state.borrow().doc.as_ref()?.pages.get(index).cloned()
     }
 
     /// Whether page `index` still equals `page`.
-    pub fn page_matches(&self, index: usize, page: &Page) -> bool {
+    pub fn page_matches(&self, index: usize, page: &SharedPage) -> bool {
         self.state.borrow().doc.as_ref().and_then(|d| d.pages.get(index)) == Some(page)
     }
 
@@ -6132,7 +6134,7 @@ impl Canvas {
         &self,
         index: usize,
         width: i32,
-    ) -> impl std::future::Future<Output = Option<(Page, cairo::ImageSurface)>> + use<> {
+    ) -> impl std::future::Future<Output = Option<(SharedPage, cairo::ImageSurface)>> + use<> {
         let request = {
             let st = self.state.borrow();
             st.doc.as_ref().and_then(|d| d.pages.get(index)).filter(|page| width > 0 && page.width > 0.0).map(|page| {
@@ -7271,14 +7273,14 @@ fn restyle_kind(kind: &AnnotationKind, change: Restyle) -> AnnotationKind {
 
 /// Where page `index` starts (its top-left corner) in a drawing area
 /// `area_w` wide, at zoom `z`.
-fn page_origin(pages: &[Page], tops: &[f64], z: f64, area_w: f64, index: usize) -> Option<(f64, f64)> {
+fn page_origin(pages: &[SharedPage], tops: &[f64], z: f64, area_w: f64, index: usize) -> Option<(f64, f64)> {
     Some(((area_w - pages.get(index)?.width * z) / 2.0, *tops.get(index)?))
 }
 
 /// The page nearest to `point` (drawing area coordinates, in an area
 /// `area_w` wide, at zoom `z`) and the point on it, in points -
 /// which may lie beside the page or in the gap after it.
-fn page_spot(pages: &[Page], tops: &[f64], z: f64, area_w: f64, (x, y): (f64, f64)) -> Option<(usize, f64, f64)> {
+fn page_spot(pages: &[SharedPage], tops: &[f64], z: f64, area_w: f64, (x, y): (f64, f64)) -> Option<(usize, f64, f64)> {
     let i = page_slot(tops, y)?;
     let left = (area_w - pages.get(i)?.width * z) / 2.0;
     Some((i, (x - left) / z, (y - tops[i]) / z))
@@ -7290,7 +7292,7 @@ fn content_size(st: &State) -> (f64, f64) {
 
 /// Where each of `pages`' top edges is in the drawing area at zoom `z`
 /// (they are stacked `PAGE_GAP` apart), then where the content ends.
-fn page_tops(pages: &[Page], z: f64) -> Vec<f64> {
+fn page_tops(pages: &[SharedPage], z: f64) -> Vec<f64> {
     let mut tops = Vec::with_capacity(pages.len() + 1);
     let mut top = PAGE_GAP;
     for page in pages {
@@ -7303,7 +7305,7 @@ fn page_tops(pages: &[Page], z: f64) -> Vec<f64> {
 
 /// Where each of `pages`' top edges is while presenting (see `Presenting`):
 /// page `i` centered in the `i`-th view-high band; then where the bands end.
-fn presenting_tops(pages: &[Page], z: f64, view_h: f64) -> Vec<f64> {
+fn presenting_tops(pages: &[SharedPage], z: f64, view_h: f64) -> Vec<f64> {
     let mut tops: Vec<f64> = pages
         .iter()
         .enumerate()
@@ -7348,7 +7350,7 @@ fn fitting_zoom(fit: Fit, size: (f64, f64), view: (f64, f64), side_room: f64) ->
 }
 
 /// The zoom that fits each of `pages` whole into a `view`.
-fn presenting_zoom(pages: &[Page], (view_w, view_h): (f64, f64)) -> f64 {
+fn presenting_zoom(pages: &[SharedPage], (view_w, view_h): (f64, f64)) -> f64 {
     let widest = pages.iter().map(|p| p.width).fold(1.0, f64::max);
     let highest = pages.iter().map(|p| p.height).fold(1.0, f64::max);
     (view_w / widest).min(view_h / highest).clamp(MIN_ZOOM, MAX_ZOOM)
@@ -7363,7 +7365,7 @@ fn page_slot(tops: &[f64], y: f64) -> Option<usize> {
 }
 
 /// Maps a widget-space click to a page index and page-local point (in PDF points).
-fn hit_test(pages: &[Page], tops: &[f64], zoom: f64, width: f64, x: f64, y: f64) -> Option<(usize, f64, f64)> {
+fn hit_test(pages: &[SharedPage], tops: &[f64], zoom: f64, width: f64, x: f64, y: f64) -> Option<(usize, f64, f64)> {
     let i = page_slot(tops, y)?;
     let (page, top) = (pages.get(i)?, tops[i]);
     let (pw, ph) = (page.width * zoom, page.height * zoom);
@@ -9680,7 +9682,7 @@ fn marks_to_bytes(marks: Vec<Annotation>) -> anyhow::Result<Vec<u8>> {
 }
 
 fn marks_from_bytes(bytes: &[u8]) -> anyhow::Result<Vec<Annotation>> {
-    Ok(storage::from_bytes(bytes)?.pages.into_iter().flat_map(|page| page.annotations).collect())
+    Ok(storage::from_bytes(bytes)?.pages.into_iter().flat_map(|mut page| std::mem::take(&mut page.annotations)).collect())
 }
 
 async fn read_marks(clipboard: &gdk::Clipboard) -> anyhow::Result<Vec<Annotation>> {
@@ -11179,7 +11181,7 @@ mod tests {
             margins: Margins::default(),
         };
         set_margins(&mut page, Margins { left: 0.0, top: 0.0, right: 50.0, bottom: 50.0 });
-        doc.pages.push(page);
+        doc.pages.push(page.into());
         render_document_to_pdf_local(&doc, &path).expect("export should succeed");
         let bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).ok();
@@ -11396,7 +11398,7 @@ mod tests {
         assert!(!points.is_empty(), "stroke must still work on the event after the pause");
     }
 
-    fn a4_page() -> Page {
+    fn a4_page() -> SharedPage {
         Page {
             kind: PageKind::Blank {
                 color: Color::WHITE,
@@ -11408,9 +11410,10 @@ mod tests {
             margins: Margins::default(),
             annotations: vec![],
         }
+        .into()
     }
 
-    fn text_page(x: f64, y: f64, content: &str) -> Page {
+    fn text_page(x: f64, y: f64, content: &str) -> SharedPage {
         let mut page = a4_page();
         page.annotations.push(Annotation {
             id: Uuid::new_v4(),
@@ -11524,7 +11527,7 @@ mod tests {
         };
         page.annotations.push(Annotation { id: Uuid::new_v4(), layer: Uuid::nil(), kind: AnnotationKind::Stroke(stroke) });
         let snapshot = vec![page.clone()];
-        let points = |pages: &[Page]| match &pages[0].annotations[0].kind {
+        let points = |pages: &[SharedPage]| match &pages[0].annotations[0].kind {
             AnnotationKind::Stroke(s) => s.points.clone(),
             _ => unreachable!(),
         };
@@ -12830,7 +12833,7 @@ mod tests {
             height: 100.0,
             margins: Margins::default(),
             annotations: Vec::new(),
-        });
+        }.into());
         render_document_to_pdf_local(&doc, &path).expect("export should succeed");
         let bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).ok();
@@ -13285,7 +13288,7 @@ mod tests {
 
     #[test]
     fn copied_objects_come_back_from_the_clipboard_the_same() {
-        let mut marks = text_page(10.0, 20.0, "Hello").annotations;
+        let mut marks = text_page(10.0, 20.0, "Hello").annotations.clone();
         marks.push(Annotation {
             id: Uuid::new_v4(),
             layer: Uuid::new_v4(),

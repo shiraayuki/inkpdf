@@ -157,7 +157,8 @@ mod tests {
                             }],
                         }),
                     }],
-                },
+                }
+                .into(),
                 Page {
                     kind: PageKind::Blank {
                         color: Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
@@ -168,7 +169,8 @@ mod tests {
                     height: 842.0,
                     margins: Margins::default(),
                     annotations: vec![],
-                },
+                }
+                .into(),
             ],
         }
     }

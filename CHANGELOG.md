@@ -6,6 +6,10 @@ All notable changes to inkpdf. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Long documents full of notes take far less memory: a step to undo keeps only the page it changed
+  (was: a copy of every mark in the document), and drawing in them is quicker for it.
+
 ## [0.3.0] - 2026-12-22
 
 ### Added

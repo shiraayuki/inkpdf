@@ -12,7 +12,7 @@ use std::rc::Rc;
 use gtk::cairo;
 use adw::prelude::*;
 
-use crate::engine::document::{Layer, Page, PagePattern};
+use crate::engine::document::{Layer, PagePattern, SharedPage};
 use crate::ui::canvas::{Canvas, ContentsEntry, Relative, draw_page_pattern};
 use crate::ui::file_browser::FileBrowser;
 use crate::ui::flare_layout::FlareLayout;
@@ -1107,7 +1107,7 @@ struct ThumbCache {
 }
 
 struct ThumbEntry {
-    page: Page,
+    page: SharedPage,
     surface: cairo::ImageSurface,
     used: u64,
 }
@@ -1132,7 +1132,7 @@ impl ThumbCache {
         Some(entry.surface.clone())
     }
 
-    fn insert(&mut self, index: usize, page: Page, surface: cairo::ImageSurface) {
+    fn insert(&mut self, index: usize, page: SharedPage, surface: cairo::ImageSurface) {
         self.clock += 1;
         self.bytes += surface_bytes(&surface);
         let entry = ThumbEntry { page, surface, used: self.clock };
@@ -1684,17 +1684,18 @@ fn pattern_thumbnail(pattern: PagePattern) -> gtk::DrawingArea {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::document::{Color, Margins, PageKind};
+    use crate::engine::document::{Color, Margins, Page, PageKind};
 
     #[test]
     fn thumbnails_are_kept_up_to_a_number_of_bytes_least_recently_shown_first() {
-        let page = Page {
+        let page: SharedPage = Page {
             kind: PageKind::Blank { color: Color::WHITE, pattern: PagePattern::Plain, pattern_spacing: 20.0 },
             width: 595.0,
             height: 842.0,
             margins: Margins::default(),
             annotations: vec![],
-        };
+        }
+        .into();
         // Each a quarter of the budget.
         let side = ((THUMB_CACHE_BYTES / 4 / 4) as f64).sqrt() as i32;
         let surface = || cairo::ImageSurface::create(cairo::Format::ARgb32, side, side).unwrap();

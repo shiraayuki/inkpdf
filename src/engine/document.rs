@@ -540,6 +540,42 @@ impl Page {
     }
 }
 
+/// A page as a document holds it: shared with the undo history, the saved
+/// and autosaved snapshots and the caches until it is changed, and only then
+/// copied. So a step to undo costs a pointer a page, not a copy of every
+/// mark in the document, and pages nobody touched compare at once.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(transparent)]
+pub struct SharedPage(Arc<Page>);
+
+impl From<Page> for SharedPage {
+    fn from(page: Page) -> Self {
+        Self(Arc::new(page))
+    }
+}
+
+impl std::ops::Deref for SharedPage {
+    type Target = Page;
+
+    fn deref(&self) -> &Page {
+        &self.0
+    }
+}
+
+/// Copies the page first if it is shared: only borrow a page mutably to
+/// change it.
+impl std::ops::DerefMut for SharedPage {
+    fn deref_mut(&mut self) -> &mut Page {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl PartialEq for SharedPage {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
 /// The imported PDF, embedded so a saved document stays self-contained.
 /// `bytes` is `Arc`-shared with the runtime poppler handle (`PdfDocument`)
 /// rather than duplicated, since both need their own owner of the same data.
@@ -649,7 +685,7 @@ pub struct Document {
     /// source behind so page references stay valid across undo/redo.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_sources: Vec<PdfSource>,
-    pub pages: Vec<Page>,
+    pub pages: Vec<SharedPage>,
     /// Never empty; the first is drawn at the bottom.
     #[serde(default = "default_layers")]
     pub layers: Vec<Layer>,
@@ -692,12 +728,15 @@ impl Document {
     /// embedded PDF `source` in order.
     pub fn insert_pdf_pages(&mut self, at: usize, source: usize, sizes: &[(f64, f64)]) {
         let at = at.min(self.pages.len());
-        let pages = sizes.iter().enumerate().map(|(page_index, &(width, height))| Page {
-            kind: PageKind::Pdf { page_index, source, turns: 0 },
-            width,
-            height,
-            margins: Margins::default(),
-            annotations: Vec::new(),
+        let pages = sizes.iter().enumerate().map(|(page_index, &(width, height))| {
+            Page {
+                kind: PageKind::Pdf { page_index, source, turns: 0 },
+                width,
+                height,
+                margins: Margins::default(),
+                annotations: Vec::new(),
+            }
+            .into()
         });
         self.pages.splice(at..at, pages);
     }
@@ -718,7 +757,7 @@ impl Document {
             margins: Margins::default(),
             annotations: Vec::new(),
         };
-        self.pages.insert(at.min(self.pages.len()), page);
+        self.pages.insert(at.min(self.pages.len()), page.into());
     }
 }
 
@@ -803,6 +842,21 @@ mod tests {
         doc.insert_blank_page(999, 100.0, 100.0, Color::WHITE, PagePattern::Plain, DEFAULT_PATTERN_SPACING);
         assert_eq!(doc.pages.len(), 3);
         assert_eq!(doc.pages[2].width, 100.0);
+    }
+
+    #[test]
+    fn a_page_is_shared_until_it_is_changed() {
+        let mut doc = Document::new();
+        doc.insert_blank_page(0, 100.0, 100.0, Color::WHITE, PagePattern::Plain, 20.0);
+        doc.insert_blank_page(1, 100.0, 100.0, Color::WHITE, PagePattern::Plain, 20.0);
+        let before = doc.pages.clone();
+        assert!(Arc::ptr_eq(&before[0].0, &doc.pages[0].0));
+        doc.pages[0].width = 200.0;
+        assert_eq!((before[0].width, doc.pages[0].width), (100.0, 200.0), "the snapshot stays as it was");
+        assert!(before[0] != doc.pages[0]);
+        assert!(Arc::ptr_eq(&before[1].0, &doc.pages[1].0), "a page nobody changed is still shared");
+        // Saved as the plain page it is.
+        assert_eq!(serde_json::to_string(&before[0]).unwrap(), serde_json::to_string(&*before[0]).unwrap());
     }
 
     fn pdf(name: &str, bytes: &[u8]) -> PdfSource {
