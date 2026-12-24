@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,6 +22,7 @@ use crate::engine::document::{
 };
 use crate::engine::storage;
 use crate::engine::pdf::{CharBox, OutlineEntry, PageText, PdfDocument, RenderTicket, Urgency};
+use crate::ui::math::{Formula, formula_lines};
 use crate::ui::page_area::PageArea;
 use crate::ui::shortcuts::{Command, Keymap};
 
@@ -7450,7 +7451,7 @@ fn ann_glyphs(t: &TextAnnotation) -> Vec<Glyph> {
 /// fontconfig resolves on Linux; Windows' font system doesn't know them, so
 /// there they are taken to the fonts every Windows has. Files stay the same
 /// on both.
-fn system_family(family: &str) -> &str {
+pub(crate) fn system_family(family: &str) -> &str {
     if cfg!(windows) {
         match family.to_ascii_lowercase().as_str() {
             "sans" | "sans-serif" => return "Segoe UI",
@@ -7472,7 +7473,7 @@ fn apply_glyph_font(c: &cairo::Context, size: f64, style: &TextStyle) {
 
 /// Reference (ascent, line height) at `size` from the default font, so every glyph
 /// on a line shares one baseline regardless of its family or weight.
-fn line_metrics(c: &cairo::Context, size: f64) -> (f64, f64) {
+pub(crate) fn line_metrics(c: &cairo::Context, size: f64) -> (f64, f64) {
     c.select_font_face(system_family("Sans"), cairo::FontSlant::Normal, cairo::FontWeight::Normal);
     c.set_font_size(size);
     match c.font_extents() {
@@ -8610,6 +8611,33 @@ fn read_math_span(glyphs: &[Glyph], start: usize) -> Option<(String, usize)> {
     Some((glyphs[source].iter().map(|g| g.ch).collect(), end - start))
 }
 
+/// The formulas on a line of a text box: where each starts, how many
+/// glyphs it takes up, and it arranged; and how much further than the text
+/// they reach up and down.
+#[derive(Default)]
+struct LineFormulas {
+    found: VecDeque<(usize, usize, Formula)>,
+    beyond: (f64, f64),
+}
+
+/// The formulas on the line that starts at `glyphs[start]`.
+fn line_formulas(c: &cairo::Context, glyphs: &[Glyph], start: usize, size: f64) -> LineFormulas {
+    let mut line = LineFormulas::default();
+    let mut i = start;
+    while i < glyphs.len() && glyphs[i].ch != '\n' {
+        if let Some((source, consumed)) = read_math_span(glyphs, i) {
+            let formula = Formula::new(c, &source, size);
+            let (up, down) = formula.beyond_line(c, size);
+            line.beyond = (line.beyond.0.max(up), line.beyond.1.max(down));
+            line.found.push_back((i, consumed, formula));
+            i += consumed;
+        } else {
+            i += 1;
+        }
+    }
+    line
+}
+
 /// Lays out (and, if `draw`, paints) glyphs with `$...$`/`$$...$$` spans
 /// rendered via the same math engine Markdown boxes use (uniformly italic,
 /// ignoring per-glyph style within the span) instead of as literal
@@ -8624,40 +8652,35 @@ fn layout_and_draw_glyphs_with_math(c: &cairo::Context, x: f64, y: f64, size: f6
     let mut gx = x;
     let mut line_top = y;
     let mut max_width = 0.0_f64;
-    // Tallest math span seen so far on the *current* line, so a fraction
-    // properly pushes the next line down instead of being overlapped by it
-    // (and grows the box's returned height if it's on the last line).
-    let mut line_extra_ascent = 0.0_f64;
-    let mut line_extra_descent = 0.0_f64;
+    // How much further than its text the *current* line's formulas reach: a
+    // fraction pushes its line down, below the one before, and the next line
+    // too (and grows the box's returned height if it's on the last line).
+    let mut formulas = line_formulas(c, glyphs, 0, size);
+    let (mut line_extra_ascent, mut line_extra_descent) = formulas.beyond;
+    line_top += line_extra_ascent;
     let mut i = 0;
     while i < glyphs.len() {
         if glyphs[i].ch == '\n' {
             max_width = max_width.max(gx - x);
-            line_top += line_height + line_extra_ascent + line_extra_descent;
-            line_extra_ascent = 0.0;
-            line_extra_descent = 0.0;
-            gx = x;
             i += 1;
+            line_top += line_height + line_extra_descent;
+            formulas = line_formulas(c, glyphs, i, size);
+            (line_extra_ascent, line_extra_descent) = formulas.beyond;
+            line_top += line_extra_ascent;
+            gx = x;
             continue;
         }
-        if glyphs[i].ch == '$'
-            && let Some((expr, consumed)) = read_math_span(glyphs, i)
+        if formulas.found.front().is_some_and(|(at, ..)| *at == i)
+            && let Some((_, consumed, formula)) = formulas.found.pop_front()
         {
             if draw {
-                // render_math_tokens never sets a color itself (Markdown's
-                // caller sets black once for the whole box); a Text box can
-                // have per-character color, so use the "$"'s own style here -
-                // otherwise a box that's *only* math never sets a color at
-                // all and silently inherits whatever the page background was
-                // last painted with (i.e. renders white-on-white).
+                // Formulas have no color of their own: the "$"'s, or a box of
+                // nothing else would be painted in the paper's.
                 let Color { r, g: gg, b, a } = glyphs[i].style.color;
                 c.set_source_rgba(r, gg, b, a);
+                formula.paint(c, gx, line_top + ascent);
             }
-            let tokens = parse_math(&expr);
-            let (w, ea, ed) = render_math_tokens(c, &tokens, gx, line_top + ascent, size, draw);
-            line_extra_ascent = line_extra_ascent.max(ea);
-            line_extra_descent = line_extra_descent.max(ed);
-            gx += w;
+            gx += formula.width;
             i += consumed;
             continue;
         }
@@ -8670,7 +8693,7 @@ fn layout_and_draw_glyphs_with_math(c: &cairo::Context, x: f64, y: f64, size: f6
         i += 1;
     }
     max_width = max_width.max(gx - x);
-    let total_height = (line_top - y) + line_height + line_extra_ascent + line_extra_descent;
+    let total_height = (line_top - y) + line_height + line_extra_descent;
     (max_width.max(MIN_BOX_WIDTH), total_height)
 }
 
@@ -8744,7 +8767,7 @@ struct MdRun {
 #[derive(Clone, Debug, PartialEq)]
 enum MdPiece {
     Run(MdRun),
-    /// Raw LaTeX-ish source between `$...$`/`$$...$$`, parsed by `parse_math`.
+    /// LaTeX source between `$...$`/`$$...$$` (see `ui::math`).
     Math(String),
 }
 
@@ -8820,7 +8843,7 @@ fn push_md_pieces(cur: &mut MdLine, text: &str, bold: bool, italic: bool, mono: 
 /// Parses Markdown source into simple, layout-ready lines. Headings scale the
 /// line's font size; bold/italic/code map to per-run flags; list items get a
 /// bullet/number prefix; `$...$` spans are pulled out as raw math expressions
-/// for `parse_math`/`render_math_tokens` to typeset separately.
+/// to be typeset separately (see `ui::math`).
 fn parse_markdown_lines(source: &str) -> Vec<MdLine> {
     let mut lines = Vec::new();
     let mut cur = MdLine::empty(1.0);
@@ -8928,288 +8951,6 @@ fn parse_markdown_lines(source: &str) -> Vec<MdLine> {
     lines
 }
 
-/// A single token within a parsed (not yet laid out) math expression.
-#[derive(Debug)]
-enum MathToken {
-    /// Plain math-mode text (rendered in italic, the usual math convention).
-    Text(String),
-    /// Superscript/subscript/fraction/sqrt arguments are themselves parsed
-    /// (not just plain text), so e.g. `\frac{\frac{a}{b}}{c}` nests properly.
-    Sup(Vec<MathToken>),
-    Sub(Vec<MathToken>),
-    Frac(Vec<MathToken>, Vec<MathToken>),
-    Sqrt(Vec<MathToken>),
-}
-
-/// Hard cap on math nesting depth (fractions/sup/sub/sqrt each recurse back
-/// into the parser for their argument). Without this, a pathological input
-/// like `\frac{\frac{\frac{...}}}` - typed live, pasted, or loaded from a
-/// `.inkpdf` - would recurse arbitrarily deep and can blow the stack, which
-/// hard-aborts the process (unlike a normal error, there's no dialog that
-/// can catch it). Past this depth we just stop parsing structure and show
-/// the rest as literal text, same fallback already used for unknown commands.
-const MAX_MATH_NESTING: usize = 32;
-
-/// Best-effort LaTeX math subset: recognizes `\frac{a}{b}`, `\sqrt{x}`,
-/// `^sup`/`^{sup}`, `_sub`/`_{sub}` (all of which may themselves nest -
-/// `{...}` groups are brace-balanced and recursively parsed), and a small
-/// table of `\command` symbols (Greek letters, common operators). This is
-/// NOT a full TeX engine, and anything unrecognized falls back to being
-/// shown as plain (italic) text rather than failing.
-fn parse_math(expr: &str) -> Vec<MathToken> {
-    parse_math_depth(expr, 0)
-}
-
-fn parse_math_depth(expr: &str, depth: usize) -> Vec<MathToken> {
-    if depth >= MAX_MATH_NESTING {
-        return vec![MathToken::Text(expr.to_string())];
-    }
-    let chars: Vec<char> = expr.chars().collect();
-    let mut i = 0usize;
-    let mut plain = String::new();
-    let mut tokens = Vec::new();
-
-    fn flush(plain: &mut String, tokens: &mut Vec<MathToken>) {
-        if !plain.is_empty() {
-            tokens.push(MathToken::Text(std::mem::take(plain)));
-        }
-    }
-
-    // A brace-balanced `{...}` group (returned with the outer braces
-    // stripped, so it can be fed straight back into `parse_math`), or else a
-    // single character.
-    fn read_group(chars: &[char], i: &mut usize) -> String {
-        if chars.get(*i) == Some(&'{') {
-            *i += 1;
-            let start = *i;
-            let mut depth = 1;
-            while *i < chars.len() && depth > 0 {
-                match chars[*i] {
-                    '{' => depth += 1,
-                    '}' => depth -= 1,
-                    _ => {}
-                }
-                if depth > 0 {
-                    *i += 1;
-                }
-            }
-            let s: String = chars[start..*i].iter().collect();
-            if *i < chars.len() {
-                *i += 1; // consume the matching '}'
-            }
-            s
-        } else if *i < chars.len() {
-            let s = chars[*i].to_string();
-            *i += 1;
-            s
-        } else {
-            String::new()
-        }
-    }
-
-    while i < chars.len() {
-        match chars[i] {
-            '\\' => {
-                i += 1;
-                let start = i;
-                while i < chars.len() && chars[i].is_alphabetic() {
-                    i += 1;
-                }
-                let cmd: String = chars[start..i].iter().collect();
-                if cmd == "frac" {
-                    flush(&mut plain, &mut tokens);
-                    let a = parse_math_depth(&read_group(&chars, &mut i), depth + 1);
-                    let b = parse_math_depth(&read_group(&chars, &mut i), depth + 1);
-                    tokens.push(MathToken::Frac(a, b));
-                } else if cmd == "sqrt" {
-                    flush(&mut plain, &mut tokens);
-                    tokens.push(MathToken::Sqrt(parse_math_depth(&read_group(&chars, &mut i), depth + 1)));
-                } else if let Some(sym) = math_symbol(&cmd) {
-                    plain.push_str(sym);
-                } else if !cmd.is_empty() {
-                    // Unknown command: show its name so it stays legible.
-                    plain.push_str(&cmd);
-                } else if i < chars.len() {
-                    match chars[i] {
-                        // Spaces of several widths, and one that takes some away.
-                        ',' | ':' | ';' | ' ' => plain.push(' '),
-                        '!' => {}
-                        // "\<punctuation>" (e.g. "\{"): the escaped char, literally.
-                        ch => plain.push(ch),
-                    }
-                    i += 1;
-                }
-            }
-            '^' => {
-                i += 1;
-                flush(&mut plain, &mut tokens);
-                tokens.push(MathToken::Sup(parse_math_depth(&read_group(&chars, &mut i), depth + 1)));
-            }
-            '_' => {
-                i += 1;
-                flush(&mut plain, &mut tokens);
-                tokens.push(MathToken::Sub(parse_math_depth(&read_group(&chars, &mut i), depth + 1)));
-            }
-            c => {
-                plain.push(c);
-                i += 1;
-            }
-        }
-    }
-    flush(&mut plain, &mut tokens);
-    tokens
-}
-
-fn math_symbol(cmd: &str) -> Option<&'static str> {
-    Some(match cmd {
-        "alpha" => "\u{03b1}",
-        "beta" => "\u{03b2}",
-        "gamma" => "\u{03b3}",
-        "delta" => "\u{03b4}",
-        "epsilon" => "\u{03b5}",
-        "zeta" => "\u{03b6}",
-        "eta" => "\u{03b7}",
-        "theta" => "\u{03b8}",
-        "iota" => "\u{03b9}",
-        "kappa" => "\u{03ba}",
-        "lambda" => "\u{03bb}",
-        "mu" => "\u{03bc}",
-        "nu" => "\u{03bd}",
-        "xi" => "\u{03be}",
-        "pi" => "\u{03c0}",
-        "rho" => "\u{03c1}",
-        "sigma" => "\u{03c3}",
-        "tau" => "\u{03c4}",
-        "phi" => "\u{03c6}",
-        "chi" => "\u{03c7}",
-        "psi" => "\u{03c8}",
-        "omega" => "\u{03c9}",
-        "Gamma" => "\u{0393}",
-        "Delta" => "\u{0394}",
-        "Theta" => "\u{0398}",
-        "Lambda" => "\u{039b}",
-        "Xi" => "\u{039e}",
-        "Pi" => "\u{03a0}",
-        "Sigma" => "\u{03a3}",
-        "Phi" => "\u{03a6}",
-        "Psi" => "\u{03a8}",
-        "Omega" => "\u{03a9}",
-        "infty" => "\u{221e}",
-        "leq" => "\u{2264}",
-        "geq" => "\u{2265}",
-        "neq" => "\u{2260}",
-        "approx" => "\u{2248}",
-        "times" => "\u{00d7}",
-        "cdot" => "\u{00b7}",
-        "pm" => "\u{00b1}",
-        "rightarrow" | "to" => "\u{2192}",
-        "leftarrow" => "\u{2190}",
-        "sum" => "\u{2211}",
-        "prod" => "\u{220f}",
-        "int" => "\u{222b}",
-        "partial" => "\u{2202}",
-        "quad" => "   ",
-        "qquad" => "      ",
-        "nabla" => "\u{2207}",
-        _ => return None,
-    })
-}
-
-/// Lays out (and, if `draw`, paints) a math token stream starting at `(x,
-/// baseline_y)` in page points. Returns (total width, extra ascent, extra
-/// descent) beyond the surrounding line's normal metrics, so tall content
-/// like fractions can grow the line's height. Sup/Sub/Frac/Sqrt recurse into
-/// this same function for their argument(s) - both to render them and (with
-/// `draw=false`, at `(0, 0)`) to measure them - so nesting them arbitrarily
-/// (`\frac{\frac{a}{b}}{c}`, `x^{n^2}`, ...) works, just shrinking further at
-/// each level via `size`.
-fn render_math_tokens(c: &cairo::Context, tokens: &[MathToken], start_x: f64, baseline_y: f64, size: f64, draw: bool) -> (f64, f64, f64) {
-    let mut x = start_x;
-    let mut extra_ascent = 0.0_f64;
-    let mut extra_descent = 0.0_f64;
-    for token in tokens {
-        match token {
-            MathToken::Text(t) => {
-                let w = measure_text(c, t, size, false, true, false);
-                if draw {
-                    draw_text_run(c, x, baseline_y, t, size, false, true, false);
-                }
-                x += w;
-            }
-            MathToken::Sup(inner) => {
-                let sup_size = size * 0.65;
-                let sup_baseline = baseline_y - size * 0.35;
-                let (w, ea, ed) = render_math_tokens(c, inner, x, sup_baseline, sup_size, draw);
-                extra_ascent = extra_ascent.max(size * 0.35 + ea);
-                extra_descent = extra_descent.max((ed - size * 0.35).max(0.0));
-                x += w;
-            }
-            MathToken::Sub(inner) => {
-                let sub_size = size * 0.65;
-                let sub_baseline = baseline_y + size * 0.25;
-                let (w, ea, ed) = render_math_tokens(c, inner, x, sub_baseline, sub_size, draw);
-                extra_descent = extra_descent.max(size * 0.25 + ed);
-                extra_ascent = extra_ascent.max((ea - size * 0.25).max(0.0));
-                x += w;
-            }
-            MathToken::Frac(a, b) => {
-                // Bar sits at "axis height" (roughly where a minus sign
-                // would be); numerator's baseline is lifted clearly above it,
-                // denominator's clearly below - using each side's own font
-                // metrics rather than a fixed offset, so it stays balanced
-                // as frac_size changes with nesting depth.
-                let frac_size = size * 0.72;
-                let (frac_ascent, frac_line_height) = line_metrics(c, frac_size);
-                let frac_descent = frac_line_height - frac_ascent;
-                let (normal_ascent, normal_line_height) = line_metrics(c, size);
-                let normal_descent = normal_line_height - normal_ascent;
-
-                let (w_a, ea_a, _) = render_math_tokens(c, a, 0.0, 0.0, frac_size, false);
-                let (w_b, _, ed_b) = render_math_tokens(c, b, 0.0, 0.0, frac_size, false);
-                let w = w_a.max(w_b) + size * 0.16;
-
-                let bar_y = baseline_y - size * 0.28;
-                let pad = size * 0.05;
-                let num_baseline = bar_y - pad;
-                let den_baseline = bar_y + pad + frac_ascent;
-
-                if draw {
-                    render_math_tokens(c, a, x + (w - w_a) / 2.0, num_baseline, frac_size, true);
-                    render_math_tokens(c, b, x + (w - w_b) / 2.0, den_baseline, frac_size, true);
-                    c.set_line_width((size * 0.04).max(0.5));
-                    c.move_to(x, bar_y);
-                    c.line_to(x + w, bar_y);
-                    let _ = c.stroke();
-                }
-
-                let top = num_baseline - frac_ascent - ea_a;
-                let bottom = den_baseline + frac_descent + ed_b;
-                extra_ascent = extra_ascent.max((baseline_y - top - normal_ascent).max(0.0));
-                extra_descent = extra_descent.max((bottom - baseline_y - normal_descent).max(0.0));
-                x += w;
-            }
-            MathToken::Sqrt(a) => {
-                let (w_a, ea_a, ed_a) = render_math_tokens(c, a, 0.0, 0.0, size, false);
-                let pad = size * 0.15;
-                let radical_w = size * 0.5;
-                if draw {
-                    render_math_tokens(c, a, x + radical_w, baseline_y, size, true);
-                    c.set_line_width((size * 0.04).max(0.5));
-                    c.move_to(x, baseline_y - size * 0.1);
-                    c.line_to(x + radical_w * 0.35, baseline_y + size * 0.15);
-                    c.line_to(x + radical_w * 0.55, baseline_y - size * 0.65);
-                    c.line_to(x + radical_w + w_a + pad, baseline_y - size * 0.65);
-                    let _ = c.stroke();
-                }
-                extra_ascent = extra_ascent.max((size * 0.65 + ea_a).max(0.0));
-                extra_descent = extra_descent.max(ed_a.max(0.0));
-                x += radical_w + w_a + pad;
-            }
-        }
-    }
-    (x - start_x, extra_ascent, extra_descent)
-}
-
 /// Lays out a Markdown box's lines starting at page-local `(x, y)`
 /// (top-left), optionally painting them, and returns the box's total (width,
 /// height). Shared by both measurement (`annotation_bounds`) and rendering
@@ -9243,31 +8984,28 @@ fn layout_and_draw_markdown(c: &cairo::Context, x: f64, y: f64, base_size: f64, 
 
         let indent = (line.quote + line.indent) as f64 * base_size * 1.2;
         let mut content_x = x + indent;
-        let baseline = cursor_y + ascent;
         if draw && line.quote > 0 {
             c.set_source_rgba(QUOTE_TEXT.0, QUOTE_TEXT.1, QUOTE_TEXT.2, 1.0);
         }
 
+        let prefix_x = content_x;
         if let Some(prefix) = &line.prefix {
-            let w = measure_text(c, prefix, size, false, false, false);
-            if draw {
-                draw_text_run(c, content_x, baseline, prefix, size, false, false, false);
-            }
-            content_x += w + base_size * 0.3;
+            content_x += measure_text(c, prefix, size, false, false, false) + base_size * 0.3;
         }
 
-        // Measure first (needed for extra ascent/descent from tall math before
-        // we know this line's baseline is "final"), then draw at that baseline.
+        // Measured first: tall math moves the line's baseline down.
         let mut extra_ascent = 0.0_f64;
         let mut extra_descent = 0.0_f64;
         let mut probe_x = content_x;
+        let mut formulas = Vec::new();
         for piece in &line.pieces {
             match piece {
                 MdPiece::Run(r) => probe_x += measure_text(c, &r.text, size, r.bold, r.italic, r.mono),
                 MdPiece::Math(expr) => {
-                    let tokens = parse_math(expr);
-                    let (w, ea, ed) = render_math_tokens(c, &tokens, probe_x, baseline, size, false);
-                    probe_x += w;
+                    let formula = Formula::new(c, expr, size);
+                    let (ea, ed) = formula.beyond_line(c, size);
+                    probe_x += formula.width;
+                    formulas.push(formula);
                     extra_ascent = extra_ascent.max(ea);
                     extra_descent = extra_descent.max(ed);
                 }
@@ -9276,17 +9014,23 @@ fn layout_and_draw_markdown(c: &cairo::Context, x: f64, y: f64, base_size: f64, 
         max_width = max_width.max(probe_x - x);
 
         if draw {
+            let baseline = cursor_y + extra_ascent + ascent;
+            if let Some(prefix) = &line.prefix {
+                draw_text_run(c, prefix_x, baseline, prefix, size, false, false, false);
+            }
             let mut dx = content_x;
+            let mut formulas = formulas.iter();
             for piece in &line.pieces {
                 match piece {
                     MdPiece::Run(r) => {
                         draw_text_run(c, dx, baseline, &r.text, size, r.bold, r.italic, r.mono);
                         dx += measure_text(c, &r.text, size, r.bold, r.italic, r.mono);
                     }
-                    MdPiece::Math(expr) => {
-                        let tokens = parse_math(expr);
-                        let (w, ..) = render_math_tokens(c, &tokens, dx, baseline, size, true);
-                        dx += w;
+                    MdPiece::Math(_) => {
+                        if let Some(formula) = formulas.next() {
+                            formula.paint(c, dx, baseline);
+                            dx += formula.width;
+                        }
                     }
                 }
             }
@@ -9316,10 +9060,9 @@ fn measure_markdown(size: f64, source: &str) -> (f64, f64) {
 
 // --- end Markdown rendering ---------------------------------------------
 
-/// Lays out (and, if `draw`, paints) a dedicated LaTeX box: each
-/// newline-separated line of `source` is a full math expression (no `$...$`
-/// wrapper needed - the whole box is math mode), stacked vertically. Shares
-/// `parse_math`/`render_math_tokens` with Markdown's inline math.
+/// Lays out (and, if `draw`, paints) a dedicated LaTeX box: each line of
+/// `source` (see `formula_lines`) is a full math expression (no `$...$`
+/// wrapper needed - the whole box is math mode), stacked vertically.
 fn layout_and_draw_latex(c: &cairo::Context, x: f64, y: f64, size: f64, source: &str, draw: bool) -> (f64, f64) {
     if draw {
         c.set_source_rgba(0.0, 0.0, 0.0, 1.0);
@@ -9327,10 +9070,13 @@ fn layout_and_draw_latex(c: &cairo::Context, x: f64, y: f64, size: f64, source: 
     let (ascent, line_height) = line_metrics(c, size);
     let mut cursor_y = y;
     let mut max_width = 0.0_f64;
-    for line in source.split('\n') {
-        let tokens = parse_math(line);
-        let (w, ea, ed) = render_math_tokens(c, &tokens, x, cursor_y + ascent, size, draw);
-        max_width = max_width.max(w);
+    for line in formula_lines(source) {
+        let formula = Formula::new(c, &line, size);
+        let (ea, ed) = formula.beyond_line(c, size);
+        if draw {
+            formula.paint(c, x, cursor_y + ea + ascent);
+        }
+        max_width = max_width.max(formula.width);
         cursor_y += line_height + ea + ed;
     }
     (max_width.max(MIN_BOX_WIDTH), (cursor_y - y).max(line_height))
@@ -12692,7 +12438,7 @@ mod tests {
 
     #[test]
     fn text_box_that_is_only_math_still_renders_visibly() {
-        // Regression: render_math_tokens never sets a color itself, so a box
+        // Regression: a formula never sets a color itself, so a box
         // whose *entire* content is a math span (no plain glyph rendered
         // first to set one) used to inherit whatever the page background was
         // last painted with and render white-on-white.
@@ -12993,8 +12739,6 @@ mod tests {
         assert_eq!(pieces("kostet 5$ bis 10$ mehr").concat().concat(), "kostet 5$ bis 10$ mehr");
         assert_eq!(pieces("`echo $A$B`"), [["echo $A$B"]]);
         assert_eq!(pieces("```\nfoo $x$\n\nbar\n```\nend"), [["foo $x$"], [" "], ["bar"], ["end"]]);
-        let MathToken::Text(spaced) = &parse_math("x\\,dx")[0] else { unreachable!() };
-        assert_eq!(spaced, "x dx");
     }
 
     #[test]
@@ -13011,70 +12755,6 @@ mod tests {
             })
             .collect();
         assert_eq!(joined, "cost: $5 please");
-    }
-
-    #[test]
-    fn parse_math_handles_frac_sup_sub_and_symbols() {
-        let tokens = parse_math("\\frac{a}{b} + x^2_i \\alpha");
-        let kinds: Vec<&str> = tokens
-            .iter()
-            .map(|t| match t {
-                MathToken::Text(_) => "text",
-                MathToken::Sup(_) => "sup",
-                MathToken::Sub(_) => "sub",
-                MathToken::Frac(..) => "frac",
-                MathToken::Sqrt(_) => "sqrt",
-            })
-            .collect();
-        assert_eq!(kinds, vec!["frac", "text", "sup", "sub", "text"]);
-        let MathToken::Frac(a, b) = &tokens[0] else { unreachable!() };
-        let MathToken::Text(a) = &a[0] else { unreachable!() };
-        let MathToken::Text(b) = &b[0] else { unreachable!() };
-        assert_eq!((a.as_str(), b.as_str()), ("a", "b"));
-        let MathToken::Text(last) = &tokens[4] else { unreachable!() };
-        assert!(last.contains('\u{03b1}'), "\\alpha should resolve to the Greek letter, got {last:?}");
-    }
-
-    #[test]
-    fn parse_math_nests_fractions_and_superscripts() {
-        let tokens = parse_math("\\frac{\\frac{a}{b}}{c}");
-        assert_eq!(tokens.len(), 1);
-        let MathToken::Frac(num, den) = &tokens[0] else { unreachable!() };
-        // The numerator is itself a fraction, not a mangled literal string.
-        assert!(matches!(num[0], MathToken::Frac(..)), "numerator should be a nested Frac, got {num:?}");
-        let MathToken::Frac(inner_num, inner_den) = &num[0] else { unreachable!() };
-        let MathToken::Text(inner_num) = &inner_num[0] else { unreachable!() };
-        let MathToken::Text(inner_den) = &inner_den[0] else { unreachable!() };
-        assert_eq!((inner_num.as_str(), inner_den.as_str()), ("a", "b"));
-        let MathToken::Text(den) = &den[0] else { unreachable!() };
-        assert_eq!(den.as_str(), "c");
-
-        let tokens = parse_math("x^{n^2}");
-        // tokens[0] is the plain "x" before the "^"; tokens[1] is the superscript.
-        let MathToken::Sup(inner) = &tokens[1] else { unreachable!() };
-        assert!(matches!(inner[1], MathToken::Sup(_)), "nested superscript should parse as Sup, got {inner:?}");
-    }
-
-    #[test]
-    fn parse_math_caps_pathological_nesting_instead_of_recursing_forever() {
-        // 500 nested \frac{...} would blow the stack without a depth cap.
-        let mut expr = "x".to_string();
-        for _ in 0..500 {
-            expr = format!("\\frac{{{expr}}}{{y}}");
-        }
-        // Must return without crashing; the exact fallback shape isn't the point.
-        let tokens = parse_math(&expr);
-        assert!(!tokens.is_empty());
-
-        // Rendering (which recurses over the parsed tree) must also survive.
-        with_scratch(|c| render_math_tokens(c, &tokens, 0.0, 0.0, 16.0, false), (0.0, 0.0, 0.0));
-    }
-
-    #[test]
-    fn parse_math_falls_back_to_literal_for_unknown_commands() {
-        let tokens = parse_math("\\nope");
-        let MathToken::Text(t) = &tokens[0] else { unreachable!() };
-        assert_eq!(t, "nope", "unknown commands still render as legible text");
     }
 
     #[test]

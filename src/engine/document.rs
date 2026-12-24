@@ -388,7 +388,7 @@ pub struct MarkdownAnnotation {
 /// A box dedicated to a single LaTeX-math expression (no `$...$` delimiters
 /// needed - the whole box is math mode). `source` may contain several
 /// newline-separated expressions, stacked. Same basic subset as Markdown's
-/// inline math (see `parse_math`), just without needing a Markdown wrapper.
+/// inline math (see `ui::math`), just without needing a Markdown wrapper.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct LatexAnnotation {
     pub x: f64,

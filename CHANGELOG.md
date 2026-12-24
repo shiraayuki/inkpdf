@@ -6,6 +6,12 @@ All notable changes to inkpdf. The format follows
 
 ## [Unreleased]
 
+### Added
+- Formulas know much more LaTeX: matrices, `cases`, `aligned` and `array`, brackets that grow
+  (`\left(`...`\right)`), limits above and below sums and `\lim`, accents (`\hat`, `\vec`, ...),
+  `\text`, `\mathbb` and other alphabets, `\binom`, `\sqrt[3]{x}`, `\boxed`, function names and
+  many more symbols.
+
 ### Changed
 - Long documents full of notes take far less memory: a step to undo keeps only the page it changed
   (was: a copy of every mark in the document), and drawing in them is quicker for it.
@@ -14,6 +20,8 @@ All notable changes to inkpdf. The format follows
   rendered.
 
 ### Fixed
+- A high formula no longer runs into the line above it, `x_i^2` has both at the same place instead of
+  one after the other, and the braces of a `{...}` group aren't shown.
 - The last pages of very long documents (some thousand pages) are there when zoomed in; they stayed
   blank.
 - Page numbers of three and more digits are no longer cut off in the bottom right corner.
