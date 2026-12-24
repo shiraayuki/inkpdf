@@ -44,10 +44,14 @@ Website, with an install guide and FAQ: <https://shiraayuki.github.io/inkpdf/>
   document beside another.
 - **Own file format** (`.inkpdf`) — gzip-compressed JSON that embeds the source PDF, so a saved
   file is fully self-contained, and the original PDF is never written to.
+- **Made to be synced** — a file changed on another device is merged with what you have open,
+  not overwritten; conflicting copies left by Syncthing, Nextcloud or Dropbox can be merged too.
 - **PDF export** — flattens the pages and every annotation into a real, standalone PDF.
 
 **Read and present**
 
+- **Handwriting** — search in it, or turn it into a formula. It is read on your device, with
+  models downloaded only if you ask for them.
 - **Search** and copy text, and the PDF's **table of contents** in the sidebar.
 - **Light and dark** themes, and a **night mode**: dark pages with light ink, for reading
   (exports stay as they are).
@@ -60,7 +64,8 @@ Website, with an install guide and FAQ: <https://shiraayuki.github.io/inkpdf/>
   via Landlock and seccomp on Linux, and via a job object and low integrity on Windows, so a
   malicious or malformed PDF can't do anything with the app's own privileges.
 - **Crash recovery** — unsaved work is saved in the background and offered back after a crash.
-- **No network access**, no accounts, no telemetry.
+- **No accounts, no telemetry.** The network is only used if you choose to download a handwriting
+  model.
 
 ## Install
 

@@ -2,6 +2,7 @@
 
 pub mod autosave;
 pub mod document;
+pub mod handwriting;
 pub mod ipc;
 pub mod merge;
 pub mod pdf;

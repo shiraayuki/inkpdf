@@ -437,6 +437,7 @@ pub fn build(canvas: &Canvas, overlay: &gtk::Overlay, palettes: &SharedPalettes)
             };
             let paste = page.clone();
             let any = page.has_selection();
+            let written = page.selected_ink().is_some();
             show_menu_at(
                 &page.root,
                 Some(at),
@@ -448,6 +449,9 @@ pub fn build(canvas: &Canvas, overlay: &gtk::Overlay, palettes: &SharedPalettes)
                     ("Paste", page.can_paste(), Box::new(move || paste.paste(Some(spot)))),
                     ("Duplicate", any, action(Canvas::duplicate_selection)),
                     ("Delete", any, action(Canvas::delete_selection)),
+                    ("Convert to formula", written, action(|canvas| {
+                        canvas.root.activate_action("win.read-formula", None).ok();
+                    })),
                 ],
             );
         });

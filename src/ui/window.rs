@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
@@ -13,6 +13,7 @@ use crate::engine::OpenDocument;
 use crate::engine::autosave::{self, AutosaveMeta};
 use crate::engine::document::{A4, Color, Document, FILE_EXTENSION, FillRecord, PagePattern};
 use crate::engine::pdf::PdfDocument;
+use crate::engine::handwriting::{FormulaReader, Model};
 use crate::engine::merge::merge;
 use crate::engine::storage::{self, Stamp};
 use crate::ui::canvas::{Caches, Canvas, Fit, Relative, SnapGrid, ViewPosition, Zoom};
@@ -535,6 +536,10 @@ pub struct WindowUi {
     message: Rc<RefCell<Option<adw::Toast>>>,
     /// Whether a file is being looked at for changes (see `look_at_file`).
     looking: Rc<Cell<bool>>,
+    /// The model being downloaded, if one is.
+    downloading: Rc<Cell<Option<Model>>>,
+    /// Told whenever a model was downloaded or removed.
+    models_listeners: Rc<RefCell<Vec<Rc<dyn Fn()>>>>,
 }
 
 impl WindowUi {
@@ -557,6 +562,133 @@ impl WindowUi {
             before.dismiss();
         }
         self.messages.add_toast(toast);
+    }
+
+    /// Runs `f` whenever a model to read handwriting with was downloaded or
+    /// removed.
+    pub(crate) fn connect_models_changed(&self, f: impl Fn() + 'static) {
+        self.models_listeners.borrow_mut().push(Rc::new(f));
+    }
+
+    fn models_changed(&self) {
+        let listeners = self.models_listeners.borrow().clone();
+        for listener in listeners {
+            listener();
+        }
+    }
+
+    pub(crate) fn is_downloading(&self, model: Model) -> bool {
+        self.downloading.get() == Some(model)
+    }
+
+    /// Deletes the downloaded `model`.
+    pub(crate) fn remove_model(&self, model: Model) {
+        if let Err(err) = model.remove() {
+            show_error(&self.window, &format!("It could not be removed: {err}"));
+        }
+        self.models_changed();
+    }
+
+    /// Asks whether to download `model` and does so, then goes on with
+    /// `and_then`.
+    pub(crate) fn offer_model(&self, model: Model, and_then: impl Fn(&WindowUi) + 'static) {
+        if self.downloading.get().is_some() {
+            self.say("A download is still running");
+            return;
+        }
+        let (message, use_of, of) = match model {
+            Model::Text => ("Search handwriting?", "To find words in handwriting", "DE·HTR v2, made for German, Apache-2.0 license"),
+            Model::Formula => ("Read handwritten formulas?", "To turn handwriting into formulas", "Pix2Text MFR 1.5, MIT license"),
+        };
+        let dialog = gtk::AlertDialog::builder()
+            .message(message)
+            .detail(format!(
+                "{use_of}, inkpdf needs a model of {} MB ({of}). It is downloaded once, from huggingface.co. \
+                 The reading is done on this device: your notes don't leave it.",
+                model.size() / 1_000_000
+            ))
+            .buttons(["Cancel", "Download"])
+            .cancel_button(0)
+            .default_button(1)
+            .modal(true)
+            .build();
+        let ui = self.clone();
+        dialog.choose(Some(&self.window), gio::Cancellable::NONE, move |choice| {
+            if choice == Ok(1) {
+                ui.download_model(model, and_then);
+            }
+        });
+    }
+
+    fn download_model(&self, model: Model, and_then: impl Fn(&WindowUi) + 'static) {
+        if self.downloading.get().is_some() {
+            return;
+        }
+        self.downloading.set(Some(model));
+        self.models_changed();
+        let (done, cancelled) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        let toast = adw::Toast::builder().title("Downloading…").button_label("Cancel").timeout(0).build();
+        {
+            let cancelled = cancelled.clone();
+            toast.connect_button_clicked(move |_| cancelled.store(true, Ordering::Relaxed));
+        }
+        self.show_toast(toast.clone());
+        let ui = self.clone();
+        {
+            let (ui, done, toast) = (ui.clone(), done.clone(), toast.clone());
+            glib::timeout_add_local(Duration::from_millis(300), move || {
+                if ui.downloading.get().is_none() {
+                    return glib::ControlFlow::Break;
+                }
+                toast.set_title(&format!("Downloading… {} %", 100 * done.load(Ordering::Relaxed) / model.size()));
+                glib::ControlFlow::Continue
+            });
+        }
+        glib::spawn_future_local(async move {
+            let stop = cancelled.clone();
+            let result = gio::spawn_blocking(move || model.download(&done, &stop))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("it stopped unexpectedly")));
+            ui.downloading.set(None);
+            toast.dismiss();
+            ui.models_changed();
+            match result {
+                Ok(()) => and_then(&ui),
+                Err(_) if cancelled.load(Ordering::Relaxed) => {}
+                Err(err) => show_error(&ui.window, &format!("The download failed: {err:#}")),
+            }
+        });
+    }
+
+    /// Turns the selected pen strokes into a formula.
+    fn read_formula(&self) {
+        let Some(written) = self.canvas.selected_ink() else {
+            return;
+        };
+        if !Model::Formula.is_installed() {
+            self.offer_model(Model::Formula, WindowUi::read_formula);
+            return;
+        }
+        let toast = adw::Toast::builder().title("Reading the formula…").timeout(0).build();
+        self.show_toast(toast.clone());
+        let epoch = self.canvas.doc_epoch();
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            let ink = written.ink.clone();
+            let read = gio::spawn_blocking(move || FormulaReader::load()?.read(&ink))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("it stopped unexpectedly")));
+            toast.dismiss();
+            match read {
+                Ok(latex) if latex.trim().is_empty() => ui.say("No formula could be made out"),
+                Ok(latex) => {
+                    if ui.canvas.doc_epoch() == epoch && ui.canvas.replace_with_formula(&written, &latex) {
+                        ui.tell("Check the formula: signs are misread at times", "Undo", |ui| ui.canvas.undo());
+                    }
+                }
+                Err(err) => show_error(&ui.window, &format!("The formula could not be read: {err:#}")),
+            }
+        });
     }
 
     /// The keyboard shortcuts in force.
@@ -2328,6 +2460,8 @@ pub fn build(app: &adw::Application) -> WindowUi {
         messages: messages.clone(),
         message: Rc::default(),
         looking: Rc::default(),
+        downloading: Rc::default(),
+        models_listeners: Rc::default(),
     };
     {
         let ui2 = ui.clone();
@@ -2499,6 +2633,14 @@ pub fn build(app: &adw::Application) -> WindowUi {
     // Crash-recovery autosave: a periodic timer snapshots unsaved tabs. The
     // interval is set in the sidebar's Settings tab (0 = off).
     ui.arm_autosave();
+
+    {
+        let button = ui.search_bar.handwriting.clone();
+        let offering = ui.clone();
+        button.connect_clicked(move |_| offering.offer_model(Model::Text, |_| {}));
+        let listening = ui.clone();
+        ui.connect_models_changed(move || listening.search_bar.again());
+    }
 
     // Other devices (or programs) may write to the open file as well.
     {
@@ -2726,11 +2868,26 @@ struct StatusChip {
 struct SearchBar {
     widget: gtk::Box,
     entry: gtk::SearchEntry,
+    /// Offers what it takes to look through handwriting too.
+    handwriting: gtk::Button,
+    canvas: Canvas,
 }
 
 impl SearchBar {
+    /// Shows the offer if there is handwriting that isn't looked through.
+    fn refresh(&self) {
+        self.handwriting.set_visible(!Model::Text.is_installed() && self.canvas.has_handwriting());
+    }
+
+    /// Searches once more, with what can be read now.
+    fn again(&self) {
+        self.refresh();
+        self.canvas.search(&self.entry.text());
+    }
+
     /// Shows the bar and puts the cursor in it, the text selected.
     fn open(&self) {
+        self.refresh();
         self.widget.set_visible(true);
         self.entry.grab_focus();
         self.entry.select_region(0, -1);
@@ -2746,6 +2903,9 @@ fn build_search_bar(canvas: &Canvas) -> SearchBar {
     let previous = icon_button("go-up-symbolic", "Previous match");
     let next = icon_button("go-down-symbolic", "Next match");
     let close = icon_button("window-close-symbolic", "Close search");
+    let handwriting = text_button("Handwriting…");
+    handwriting.set_tooltip_text(Some("Look through handwriting as well"));
+    handwriting.set_valign(gtk::Align::Center);
     for button in [&previous, &next, &close] {
         button.add_css_class("rl-small");
         button.set_valign(gtk::Align::Center);
@@ -2760,6 +2920,7 @@ fn build_search_bar(canvas: &Canvas) -> SearchBar {
     widget.set_margin_end(12);
     widget.append(&entry);
     widget.append(&count);
+    widget.append(&handwriting);
     widget.append(&previous);
     widget.append(&next);
     widget.append(&close);
@@ -2830,7 +2991,7 @@ fn build_search_bar(canvas: &Canvas) -> SearchBar {
     }
     close.connect_clicked(move |_| hide());
 
-    SearchBar { widget, entry }
+    SearchBar { widget, entry, handwriting, canvas: canvas.clone() }
 }
 
 fn build_status_chip(canvas: &Canvas) -> StatusChip {
@@ -3065,13 +3226,14 @@ pub(crate) fn insert_image_dialog(anchor: &gtk::Button, canvas: &Canvas) {
 fn register_actions(window: &adw::ApplicationWindow, ui: &WindowUi) {
     type Handler = Box<dyn Fn(&WindowUi)>;
     // Their keys come from the keymap (`apply_shortcuts`).
-    let actions: [(&str, Handler); 13] = [
+    let actions: [(&str, Handler); 14] = [
         ("open", Box::new(open_entry)),
         ("save", Box::new(|ui: &WindowUi| ui.save())),
         ("save-as", Box::new(save_dialog)),
         ("export-pdf", Box::new(export_pdf_dialog)),
         ("insert-pdf", Box::new(insert_pdf_dialog)),
         ("merge-copy", Box::new(merge_copy_dialog)),
+        ("read-formula", Box::new(WindowUi::read_formula)),
         ("settings", Box::new(|ui: &WindowUi| ui.show_settings())),
         ("find", Box::new(|ui: &WindowUi| ui.search_bar.open())),
         ("new-tab", Box::new(|ui: &WindowUi| if !ui.canvas.is_presenting() { ui.new_tab() })),

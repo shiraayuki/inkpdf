@@ -22,6 +22,7 @@ use crate::engine::document::{
 };
 use crate::engine::storage;
 use crate::engine::pdf::{CharBox, OutlineEntry, PageText, PdfDocument, RenderTicket, Urgency};
+use crate::engine::handwriting::{self, Ink, TextReader};
 use crate::engine::merge::{Merged, merge};
 use crate::ui::fonts;
 use crate::ui::math::{Formula, formula_lines};
@@ -685,10 +686,59 @@ struct Search {
     current: usize,
     /// The pages still to look through, the next one last.
     todo: Vec<usize>,
+    /// The pages whose handwriting is still to look through, likewise.
+    ink_todo: Vec<usize>,
     /// Whether to scroll to the first hit found.
     reveal: bool,
     /// Tells this search from the ones before it.
     id: u64,
+}
+
+impl Search {
+    /// Adds the hits `found` on `page`; returns whether to scroll to the
+    /// current one, which is the first there is then.
+    fn add(&mut self, page: usize, found: Vec<Vec<Rect>>) -> bool {
+        if found.is_empty() {
+            return false;
+        }
+        // The pages are looked through from where the search began, so the
+        // first page with hits holds the hit to start at.
+        let at = self.hits.partition_point(|(p, _)| *p < page);
+        let first = self.hits.is_empty();
+        if !first && at <= self.current {
+            self.current += found.len();
+        }
+        self.hits.splice(at..at, found.into_iter().map(|rects| (page, rects)));
+        first && self.reveal
+    }
+}
+
+/// Pen strokes picked to be read as a formula (see `Canvas::selected_ink`).
+pub struct SelectedInk {
+    /// The page's id.
+    page: Uuid,
+    ids: Vec<Uuid>,
+    pub ink: Vec<Ink>,
+}
+
+/// The points of `annotation` if it was written with the pen; the
+/// highlighter's strokes can be seen through.
+fn is_ink(annotation: &Annotation) -> Option<&Ink> {
+    match &annotation.kind {
+        AnnotationKind::Stroke(stroke) if stroke.color.a > 0.9 => Some(&stroke.points),
+        _ => None,
+    }
+}
+
+/// What is written on `page`, where it can be seen.
+fn handwriting_on(page: &Page, layers: &[Layer]) -> Vec<Ink> {
+    page.annotations.iter().filter(|a| crate::engine::document::layer_visible(layers, a.layer)).filter_map(is_ink).cloned().collect()
+}
+
+/// Whether two lists hold the very same strokes (they are never changed in
+/// place).
+fn same_ink(a: &[Ink], b: &[Ink]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b))
 }
 
 /// How long a search looks through pages at a time, before letting the
@@ -1136,6 +1186,11 @@ struct State {
     /// How many searches were started (see `Search::id`).
     searches: u64,
     search: Option<Search>,
+    /// The handwriting read so far, by page (`Page::id`), with the strokes
+    /// it was read from; cleared with the document.
+    ink_texts: HashMap<Uuid, (Vec<Ink>, Rc<Vec<handwriting::Line>>)>,
+    /// Whether handwriting is being read for the search.
+    reading_ink: bool,
     crop: Option<CropOp>,
     /// The tables of contents of the embedded PDFs read so far, by source.
     outlines: HashMap<usize, Rc<Vec<OutlineEntry>>>,
@@ -1497,6 +1552,8 @@ impl Canvas {
             page_texts: TextCache::default(),
             search_texts: HashMap::new(),
             searches: 0,
+            ink_texts: HashMap::new(),
+            reading_ink: false,
             search: None,
             crop: None,
             outlines: HashMap::new(),
@@ -1981,6 +2038,7 @@ impl Canvas {
             st.pdf = open.pdf;
             st.page_texts.clear();
             st.search_texts.clear();
+            st.ink_texts.clear();
             st.outlines.clear();
             st.pdf_selection = None;
             st.pdf_selecting = false;
@@ -5595,13 +5653,15 @@ impl Canvas {
             let pages = st.doc.as_ref().map_or(0, |d| d.pages.len());
             st.searches += 1;
             let id = st.searches;
-            let todo = (from.min(pages)..pages).chain(0..from.min(pages)).rev().collect();
+            let todo: Vec<usize> = (from.min(pages)..pages).chain(0..from.min(pages)).rev().collect();
+            let ink_todo = if handwriting::Model::Text.is_installed() { todo.clone() } else { Vec::new() };
             let needle = fold_query(query).into();
-            st.search = Some(Search { query: query.to_string(), needle, hits: Vec::new(), current: 0, todo, reveal, id });
+            st.search = Some(Search { query: query.to_string(), needle, hits: Vec::new(), current: 0, todo, ink_todo, reveal, id });
             id
         };
         self.area.queue_draw();
         self.search_on(id);
+        self.search_ink();
     }
 
     /// Goes on with search `id` bit by bit until every page was looked
@@ -5637,20 +5697,8 @@ impl Canvas {
                 (page, search.needle.clone())
             };
             let found = self.hits_on_page(page, &needle);
-            if !found.is_empty() {
-                let mut st = self.state.borrow_mut();
-                let Some(search) = st.search.as_mut() else {
-                    return false;
-                };
-                // The pages are looked through from where the search began,
-                // so the first page with hits holds the hit to start at.
-                let at = search.hits.partition_point(|(p, _)| *p < page);
-                if search.hits.is_empty() {
-                    reveal = search.reveal;
-                } else if at <= search.current {
-                    search.current += found.len();
-                }
-                search.hits.splice(at..at, found.into_iter().map(|rects| (page, rects)));
+            if let Some(search) = self.state.borrow_mut().search.as_mut() {
+                reveal |= search.add(page, found);
             }
             if Instant::now() >= until {
                 break true;
@@ -5664,11 +5712,153 @@ impl Canvas {
         more
     }
 
+    /// Looks through the handwriting for the search under way, whichever
+    /// that is by then, reading it page by page in the background.
+    fn search_ink(&self) {
+        if std::mem::replace(&mut self.state.borrow_mut().reading_ink, true) {
+            return;
+        }
+        let canvas = self.clone();
+        glib::spawn_future_local(async move {
+            let mut reader: Option<Arc<TextReader>> = None;
+            while let Some((page, id, ink)) = canvas.next_ink() {
+                let known = canvas.state.borrow().ink_texts.get(&id).filter(|(of, _)| same_ink(of, &ink)).map(|(_, lines)| lines.clone());
+                let lines = match known {
+                    Some(lines) => lines,
+                    None if ink.is_empty() => Rc::default(),
+                    None => {
+                        let (strokes, loaded) = (ink.clone(), reader.take());
+                        let read = gio::spawn_blocking(move || {
+                            let reader = loaded.map_or_else(|| TextReader::load().map(Arc::new), Ok)?;
+                            let lines = reader.read(&strokes)?;
+                            anyhow::Ok((reader, lines))
+                        });
+                        let lines = match read.await.unwrap_or_else(|_| Err(anyhow::anyhow!("it stopped unexpectedly"))) {
+                            Ok((loaded, lines)) => {
+                                reader = Some(loaded);
+                                Rc::new(lines)
+                            }
+                            Err(err) => {
+                                eprintln!("inkpdf: reading handwriting failed: {err:#}");
+                                if let Some(search) = canvas.state.borrow_mut().search.as_mut() {
+                                    search.ink_todo.clear();
+                                }
+                                break;
+                            }
+                        };
+                        canvas.state.borrow_mut().ink_texts.insert(id, (ink, lines.clone()));
+                        lines
+                    }
+                };
+                canvas.found_in_ink(page, id, &lines);
+            }
+            canvas.state.borrow_mut().reading_ink = false;
+            canvas.notify_search(canvas.search_found());
+        });
+    }
+
+    /// The next page to look through the handwriting of: its index, id and
+    /// strokes. It stays the next one until `found_in_ink`.
+    fn next_ink(&self) -> Option<(usize, Uuid, Vec<Ink>)> {
+        let mut st = self.state.borrow_mut();
+        let State { doc, search, .. } = &mut *st;
+        let (doc, search) = (doc.as_ref()?, search.as_mut()?);
+        loop {
+            let index = *search.ink_todo.last()?;
+            if let Some(page) = doc.pages.get(index) {
+                return Some((index, page.id, handwriting_on(page, &doc.layers)));
+            }
+            search.ink_todo.pop();
+        }
+    }
+
+    /// Adds what the search looks for in `lines`, the handwriting on page
+    /// `index`, unless another page is there or looked for by now.
+    fn found_in_ink(&self, index: usize, id: Uuid, lines: &[handwriting::Line]) {
+        let reveal = {
+            let mut st = self.state.borrow_mut();
+            let State { doc, search, .. } = &mut *st;
+            let is_there = doc.as_ref().and_then(|d| d.pages.get(index)).is_some_and(|p| p.id == id);
+            let Some(search) = search.as_mut().filter(|s| is_there && s.ink_todo.last() == Some(&index)) else {
+                return;
+            };
+            search.ink_todo.pop();
+            let hits = lines.iter().flat_map(|line| {
+                handwriting::find(&line.chars, &search.query).into_iter().map(|(first, last)| vec![line.box_of(first, last)])
+            });
+            let hits = hits.collect();
+            search.add(index, hits)
+        };
+        if reveal {
+            self.reveal_search_hit();
+        }
+        self.area.queue_draw();
+        self.notify_search(self.search_found());
+    }
+
+    /// Whether there is handwriting in the document, which a search only
+    /// looks through with the model for it.
+    pub fn has_handwriting(&self) -> bool {
+        let st = self.state.borrow();
+        st.doc.as_ref().is_some_and(|doc| doc.pages.iter().any(|page| page.annotations.iter().any(|a| is_ink(a).is_some())))
+    }
+
+    /// The pen strokes among what is selected, to read a formula in them.
+    pub fn selected_ink(&self) -> Option<SelectedInk> {
+        let (page, marks) = self.selected_marks()?;
+        let page = self.state.borrow().doc.as_ref()?.pages.get(page)?.id;
+        let (ids, ink): (Vec<Uuid>, Vec<Ink>) = marks.iter().filter_map(|a| Some((a.id, is_ink(a)?.clone()))).unzip();
+        (!ids.is_empty()).then_some(SelectedInk { page, ids, ink })
+    }
+
+    /// Puts the formula `latex` in place of the strokes `of`, as high or
+    /// wide as they were, as one undo step. Returns `false` if they aren't
+    /// all there any more.
+    pub fn replace_with_formula(&self, of: &SelectedInk, latex: &str) -> bool {
+        self.commit_editing();
+        self.settle_drag();
+        let is_of = |a: &Annotation| of.ids.contains(&a.id);
+        let found = {
+            let st = self.state.borrow();
+            let pages = st.doc.as_ref().map_or(&[][..], |d| &d.pages);
+            pages.iter().position(|p| p.id == of.page).filter(|&i| pages[i].annotations.iter().filter(|a| is_of(a)).count() == of.ids.len())
+        };
+        let Some(index) = found else {
+            return false;
+        };
+        let points = || of.ink.iter().flat_map(|s| s.iter());
+        let edge = |of: fn(&(f64, f64)) -> f64, pick: fn(f64, f64) -> f64| points().map(of).reduce(pick).unwrap_or(0.0);
+        let (left, right) = (edge(|p| p.0, f64::min), edge(|p| p.0, f64::max));
+        let (top, bottom) = (edge(|p| p.1, f64::min), edge(|p| p.1, f64::max));
+        let (width, height) = measure_latex(10.0, latex);
+        let size = (10.0 * ((bottom - top) / height).min((right - left) / width)).clamp(10.0, 60.0);
+        let y = (top + bottom - height * size / 10.0) / 2.0;
+        self.record_change();
+        {
+            let mut st = self.state.borrow_mut();
+            let Some(page) = st.doc.as_mut().and_then(|d| d.pages.get_mut(index)) else {
+                return false;
+            };
+            let first = page.annotations.iter().position(is_of).unwrap_or(0);
+            let layer = page.annotations[first].layer;
+            page.annotations.retain(|a| !is_of(a));
+            let kind = AnnotationKind::Latex(LatexAnnotation { x: left, y: y.max(0.0), size, source: latex.to_string() });
+            let id = Uuid::new_v4();
+            page.annotations.insert(first, Annotation { id, layer, kind });
+            st.selected = None;
+            st.lasso_selected = (st.tool == Tool::Lasso).then(|| (index, vec![id]));
+            st.cache.remove(&index);
+        }
+        self.area.queue_draw();
+        true
+    }
+
     /// How much of the document the search has looked through, in percent,
     /// while it is still at it.
     pub fn search_progress(&self) -> Option<usize> {
         let st = self.state.borrow();
-        let left = st.search.as_ref()?.todo.len();
+        let search = st.search.as_ref()?;
+        let left = search.todo.len().max(search.ink_todo.len());
         let pages = st.doc.as_ref()?.pages.len().max(1);
         (left > 0).then(|| 100 * pages.saturating_sub(left) / pages)
     }

@@ -13,13 +13,14 @@ use gtk::cairo;
 use adw::prelude::*;
 
 use crate::engine::document::{Layer, PagePattern, SharedPage};
+use crate::engine::handwriting::Model;
 use crate::ui::canvas::{Canvas, ContentsEntry, Relative, draw_page_pattern};
 use crate::ui::file_browser::FileBrowser;
 use crate::ui::flare_layout::FlareLayout;
 use crate::ui::canvas::SnapGrid;
 use crate::ui::style;
 use crate::ui::widgets::{
-    PAD, ROW_GAP, ShapeIcon, draw_shape_icon, drawn_icon, flare, hint, icon_button, figures, outline_button, section, segmented, separator, setting_row, stepper, tab_column,
+    PAD, ROW_GAP, ShapeIcon, draw_shape_icon, drawn_icon, flare, hint, icon_button, figures, outline_button, section, segmented, separator, setting_row, stepper, tab_column, text_button,
 };
 use crate::ui::shortcuts::{self, Command};
 use crate::ui::window::{WindowUi, add_secondary_click, set_dark, show_menu};
@@ -848,6 +849,35 @@ impl SettingsTab {
         };
         pen.add(&grow);
         page.add(&pen);
+
+        // --- Handwriting: what is downloaded to read it with.
+        let handwriting = adw::PreferencesGroup::builder().title("Handwriting").build();
+        for (model, title) in [(Model::Text, "Search handwriting"), (Model::Formula, "Handwriting to formulas")] {
+            let row = adw::ActionRow::builder().title(title).build();
+            row.set_subtitle(&format!("{} MB, read on this device", model.size() / 1_000_000));
+            let button = text_button("Download");
+            button.set_valign(gtk::Align::Center);
+            row.add_suffix(&button);
+            handwriting.add(&row);
+            let show = {
+                let (ui, button) = (ui.clone(), button.clone());
+                move || {
+                    button.set_label(if model.is_installed() { "Remove" } else { "Download" });
+                    button.set_sensitive(!ui.is_downloading(model));
+                }
+            };
+            show();
+            ui.connect_models_changed(show);
+            let ui = ui.clone();
+            button.connect_clicked(move |_| {
+                if model.is_installed() {
+                    ui.remove_model(model);
+                } else {
+                    ui.offer_model(model, |_| {});
+                }
+            });
+        }
+        page.add(&handwriting);
 
         // --- Selection
         let selection = adw::PreferencesGroup::builder().title("Selection").build();

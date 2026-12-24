@@ -11,6 +11,11 @@ All notable changes to inkpdf. The format follows
   (`\left(`...`\right)`), limits above and below sums and `\lim`, accents (`\hat`, `\vec`, ...),
   `\text`, `\mathbb` and other alphabets, `\binom`, `\sqrt[3]{x}`, `\boxed`, function names and
   many more symbols.
+- The search finds handwriting too, and what is written by hand can be turned into a formula (select
+  it, right-click, "Convert to formula"). Both read on your device; the models they take (40 and
+  120 MB) are downloaded from huggingface.co only when you ask for them, and can be removed in the
+  settings. The one for text is made for German. The Flatpak may use the network now, for that
+  download.
 - Documents can be shared between devices with Syncthing, Nextcloud, Dropbox and the like: a file
   changed elsewhere while it is open here is noticed, and its changes are brought in - also into
   unsaved work, and on saving, which used to overwrite them. If both changed the same thing, both
